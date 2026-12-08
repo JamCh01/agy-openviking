@@ -9,24 +9,24 @@ use serde_json::json;
 
 use crate::client::{ClientError, OvClient};
 use crate::config::{self, ResolvedConfig};
-use crate::startup::{self, PER_REQUEST_TIMEOUT};
+use crate::startup;
 use crate::wire::{CommonHookInput, InjectOutput};
 
-/// Below the 5 s hook timeout; the reads run in parallel, each bounded by `PER_REQUEST_TIMEOUT`.
-const SESSION_START_BUDGET: Duration = Duration::from_secs(4);
-
-/// Executes `SessionStart` within `SESSION_START_BUDGET`.
+/// Executes `SessionStart` within `sessionStartTimeoutMs` (default 10 s, below the 30 s hook
+/// timeout); the reads run in parallel, each given the budget less half a second.
 pub async fn run(raw_stdin: &str) -> InjectOutput {
-    match tokio::time::timeout(SESSION_START_BUDGET, Box::pin(run_inner(raw_stdin))).await {
+    let parsed: CommonHookInput = serde_json::from_str(raw_stdin).unwrap_or_default();
+    let cfg = ResolvedConfig::load(parsed.effective_workspace().map(Path::new));
+    let budget = Duration::from_millis(cfg.session_start_timeout_ms);
+    match tokio::time::timeout(budget, Box::pin(run_inner(parsed, cfg))).await {
         Ok(output) => output,
         Err(_) => InjectOutput::empty(),
     }
 }
 
-async fn run_inner(raw_stdin: &str) -> InjectOutput {
-    let parsed: CommonHookInput = serde_json::from_str(raw_stdin).unwrap_or_default();
-    let ws_path = parsed.effective_workspace().map(Path::new);
-    let cfg = ResolvedConfig::load(ws_path);
+async fn run_inner(parsed: CommonHookInput, cfg: ResolvedConfig) -> InjectOutput {
+    let request_timeout =
+        Duration::from_millis(cfg.session_start_timeout_ms.saturating_sub(500).max(500));
 
     if !cfg.enabled {
         cfg.log_debug(
@@ -37,6 +37,12 @@ async fn run_inner(raw_stdin: &str) -> InjectOutput {
         return InjectOutput::empty();
     }
 
+    // agy runs SessionStart for every subagent too. A subagent works from its parent's task;
+    // the startup block would cost each one several thousand tokens of context.
+    if parsed.is_subagent() {
+        cfg.log_debug("hook.session_start", "subagent_skip", json!({}));
+        return InjectOutput::empty();
+    }
     start_idle_sweep(
         &cfg,
         parsed.conversation_id.as_deref(),
@@ -55,9 +61,9 @@ async fn run_inner(raw_stdin: &str) -> InjectOutput {
     };
 
     let (health_res, status_res, startup) = tokio::join!(
-        client.health(PER_REQUEST_TIMEOUT),
-        client.system_status(PER_REQUEST_TIMEOUT),
-        startup::build(&client, &cfg),
+        client.health(request_timeout),
+        client.system_status(request_timeout),
+        startup::build(&client, &cfg, request_timeout),
     );
 
     let mut root_key_403 = cfg.root_key_warning.clone();
@@ -133,7 +139,7 @@ async fn run_inner(raw_stdin: &str) -> InjectOutput {
     cfg.log_debug(
         "hook.session_start",
         "injected",
-        json!({ "chars": message.len(), "peer": cfg.peer_id, "startup": stats }),
+        json!({ "chars": message.chars().count(), "peer": cfg.peer_id, "startup": stats }),
     );
     InjectOutput::new_system(message)
 }

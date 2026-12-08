@@ -58,6 +58,8 @@ struct StatusReport {
     auto_capture: bool,
     capture_tool_calls: bool,
     commit_token_threshold: u64,
+    /// The commit rule in words, e.g. `server commits at 100000 tokens / 1800 s idle`.
+    commit_rule: String,
     usage_view: String,
     usage_output: String,
     auto_commit_on_compact: bool,
@@ -94,6 +96,7 @@ pub async fn run(args: StatusArgs) -> i32 {
         auto_capture: cfg.auto_capture,
         capture_tool_calls: cfg.capture_tool_calls,
         commit_token_threshold: cfg.commit_token_threshold,
+        commit_rule: crate::doctor::commit_rule(&cfg),
         usage_view: cfg.usage_view.clone(),
         usage_output: cfg.usage_output.clone(),
         auto_commit_on_compact: cfg.auto_commit_on_compact,
@@ -218,7 +221,7 @@ fn render(r: &StatusReport) -> String {
         || "never".to_string(),
         |last| {
             format!(
-                "{} {}, {} chars, {} ms",
+                "{} {}, {} chars, {} ms{}",
                 if last.outcome.is_empty() {
                     "recorded"
                 } else {
@@ -226,7 +229,11 @@ fn render(r: &StatusReport) -> String {
                 },
                 describe_age(last.timestamp_ms),
                 last.injected_chars,
-                last.latency_ms
+                last.latency_ms,
+                last.via
+                    .as_deref()
+                    .filter(|via| *via != "context")
+                    .map_or_else(String::new, |via| format!(", via {via}"))
             )
         },
     );
@@ -240,22 +247,25 @@ fn render(r: &StatusReport) -> String {
         || "never".to_string(),
         |last| {
             format!(
-                "{} captured, {} queued, {} rejected, commit {}{} {}",
+                "{} captured, {} queued, {} rejected, commit {}{}{} {}",
                 last.turns_captured,
                 last.turns_queued,
                 last.turns_failed,
                 last.commit,
                 last.pending_tokens
                     .map_or_else(String::new, |p| format!(" ({p}/{})", last.commit_threshold)),
+                last.commit_policy
+                    .as_deref()
+                    .map_or_else(String::new, |p| format!(", policy {p}")),
                 describe_age(last.timestamp_ms)
             )
         },
     );
     lines.push(format!(
-        "  capture   {} · tool calls {} · commit at {} tokens · last: {capture}",
+        "  capture   {} · tool calls {} · {} · last: {capture}",
         on_off(r.auto_capture),
         on_off(r.capture_tool_calls),
-        r.commit_token_threshold
+        r.commit_rule
     ));
     let inject = r.last_inject.as_ref().map_or_else(
         || "never".to_string(),
@@ -311,6 +321,7 @@ mod tests {
             auto_capture: true,
             capture_tool_calls: true,
             commit_token_threshold: 20_000,
+            commit_rule: "server commits at 20000 tokens / 1800 s idle".into(),
             usage_view: "summary".into(),
             usage_output: "notice".into(),
             auto_commit_on_compact: true,
@@ -331,12 +342,15 @@ mod tests {
                 pending_tokens: Some(4210),
                 commit_threshold: 20_000,
                 commit: "pending".into(),
+                commit_policy: Some("kept".into()),
                 error: None,
             }),
         };
         let text = render(&report);
         assert!(text.contains("UNREACHABLE: connection refused"), "{text}");
-        assert!(text.contains("3 captured, 0 queued, 0 rejected, commit pending (4210/20000)"));
+        assert!(text.contains(
+            "3 captured, 0 queued, 0 rejected, commit pending (4210/20000), policy kept"
+        ));
         assert!(text.contains("queue     2 pending"));
         let _: Value = serde_json::to_value(&report).unwrap();
     }

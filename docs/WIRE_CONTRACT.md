@@ -89,14 +89,25 @@ This document locks the verified public HTTP REST, MCP Streamable HTTP, configur
     "dedup_turns": 5,
     "purpose": "coding",
     "score_threshold": 0.35,
-    "query_expansion": "off"
+    "query_expansion": "off",
+    "events_time_decay_protection": "30d"
   }
   ```
+  - `events_time_decay_protection` (`recallEventsDecayProtection`, default `30d`; `off` omits it) keeps event memories at full score for that long after their last update. The server's search models reject unknown fields, so it is sent only to `mode: "context"` (accepted since at least 0.5.4.1), never to the legacy `find` fallback.
   - `query_expansion` is sent as configured (`recallQueryExpansion`: `auto` or `off`). Unset, it is `off` while `recallTimeoutMs` (default 3800, at most 25000) is below 10 s, because the server's expansion step has a 5 s fuse that the hook budget cannot wait for. With a longer budget the field is omitted and the server default applies. The `PreInvocation` hook timeout in `hooks.json` is 30 s; the plugin's own deadline governs.
   - Explicit recall limits set six weighted source quotas with one slot per source. The server applies its coding preset when quotas are omitted. Optional `max_tokens` (64–32000) and `rewrite` (true or "auto") control assembly.
   - Optional `"peer_scope": "actor"` when `recallPeerScope == "actor"`.
   - Optional `"exclude_uris": [...]` when configured (up to 200 entries).
-  - Note: `mode: "context"` does **not** accept `target_uri` (server returns `400 INVALID_ARGUMENT`). If an older OpenViking server rejects `mode: "context"` (`400`/`422` unknown field), `ov-agy` falls back to `POST /api/v1/search/find` over `viking://~/memories` and `viking://~/skills` if neither actor-only scope nor URI exclusions are configured.
+  - Note: `mode: "context"` does **not** accept `target_uri` (server returns `400 INVALID_ARGUMENT`).
+- **Fallback chain** (the upstream shared flow): when the context search answers `404`, `405` or `5xx`, or a `400`/`422` whose body names a field the server does not know (`extra`, `unexpected`, or `mode` as a whole word), `ov-agy` tries the steps below in order, all within `recallTimeoutMs`; a step starts only with at least 250 ms left. Any other error (`401`/`403`, `429`, another `400`/`422`, transport errors and timeouts) ends recall for the turn, and so does a fallback while `recallExcludeUris` is set, because neither step can honour it. With `recallPeerScope: "actor"` the preset gets `peer_scope` and `find` is never tried, so recall never searches wider than configured.
+  1. `POST /api/v1/search/recall`, deprecated, whose request model forbids extra fields:
+     ```json
+     {"query": "...", "quotas": {"events": 3, "entities": 2, "preferences": 1, "experiences": 0}, "max_chars": 6400, "min_score": 0.35, "render": true}
+     ```
+     `quotas` spreads `recallLimit` over events, entities and preferences at 10:10:3 with one slot each at least, as upstream's `scaleQuotas` does; `max_chars` is `recallMaxTokens` (server default 1600) times four, at least 1000; `"peer_scope": "actor"` is added for an actor-scoped recall. The reply is read like a context reply (`rendered`, else `entries`, whose category may be named `type` and whose text may be `summary`).
+  2. `POST /api/v1/search/find` over `viking://~/memories` and `viking://~/skills` with `limit: recallLimit` each. The hits of both are merged by `score` (best first, each URI once), and the best `recallLimit` are listed one per line as `- [kind] uri: abstract`, the abstract collapsed to one line and clipped to 500 characters (upstream's `recallMaxContentChars` default); `read` expands the URI. The list stays within the budget of step 1 (`recallMaxTokens` times four, at least 1000 characters): a hit whose line no longer fits keeps only its URI, and one that does not fit even so is left out. A context reply that carries raw list hits instead of a rendered block is listed the same way.
+  - `last-recall.json` records the path that answered as `via` (`context`, `recall` or `find`); `doctor` warns and `status` notes when it was a fallback.
+- **Injection**: the block is `<openviking-context>` headed by a provenance line: the user's own saved history, rules and indexed resources as recorded at the time, internal context rather than an external source or established fact, with live instructions taking precedence.
 - **Response (`mode: "context"`)**:
   ```json
   {
@@ -126,20 +137,28 @@ This document locks the verified public HTTP REST, MCP Streamable HTTP, configur
 
 ### 2.4 Session Capture & Commit
 - The worker reads completed messages from the full transcript when available and holds its cursor before an in-progress turn. Offline operations replay from `wal/<scope>/pending.jsonl` for the same URL, account, user, key and peer. The legacy `wal/pending.jsonl` is retained for manual recovery.
-- **Tool parts**: a `PLANNER_RESPONSE` step's `tool_calls` (`[{name, args}]`, no ids) are answered by the next k `GENERIC` steps in call order (verified on 2954 of 2955 recorded steps). Each finished call becomes one part on the assistant message, in the combined form the sessions API documents:
+- **Tool parts**: a `PLANNER_RESPONSE` step's `tool_calls` (`[{name, args}]`, no ids) are answered by the next k result steps: `GENERIC` in the agy CLI, or the typed `RUN_COMMAND`, `VIEW_FILE`, `CODE_ACTION` and `LIST_DIRECTORY` of other Antigravity builds. They usually come in call order, but a call that fails at once (`INVALID`) can have its result written before the others, so results are matched by step index: call i of the planner step at index p is answered by step p + 1 + i, and results without a usable index fill the calls left over in step order. Each finished call becomes one part on the assistant message, in the combined form the sessions API documents:
   ```json
   {"type": "tool", "tool_id": "agy-<step_index>-<k>", "tool_name": "read_file", "tool_status": "completed", "tool_input": {"Path": "/repo/a.rs"}, "tool_output": "..."}
   ```
-  - `tool_output` is the `GENERIC` content without its `Created At:` / `Completed At:` lines; `ERROR` or `CANCELED` steps set `tool_status: "error"`.
+  - `tool_output` is the result content without its `Created At:` / `Completed At:` lines (or the step's `error` when the content is empty). Any terminal status other than `DONE` (`ERROR`, `CANCELED`, `INVALID`), or a non-empty `error`, sets `tool_status: "error"`; a backgrounded command that stays `RUNNING` is sent as `running`.
   - `call_mcp_tool` reports the inner tool: OpenViking's own server keeps bare names (`find`, `read`, ...) so the server recognizes them, other servers are named `<ServerName>/<ToolName>`, and `tool_input` is the MCP `Arguments`.
   - `finish` is control flow and never a tool part; its `result` (the only output of structured and subagent runs) is appended to the assistant text.
   - Until every result is written the cursor stays before the step. When the idle sweep finalizes a conversation, an unanswered step at the end of the file is emitted with the results it has.
   - Text parts are sent verbatim and tool output up to `captureToolMaxChars` (default 1,000,000; the server externalizes large output). Longer values keep their head and tail around `[… N characters omitted by ov-agy …]`. `captureFilters` substitutions also rewrite tool inputs and outputs; only the text decides drop/keep.
+- **Message fields**: each message carries `turn_id`, the transcript step index of its user or planner step, and `created_at`, that step's time, when the transcript has them (both survive the offline queue). `captureAssistantTurns: false` sends user messages only; `captureMode: "keyword"` sends a batch only when one of its user messages matches the upstream trigger list (asking to remember, preferences, decisions, personal facts, contact details, in English and Chinese), and a dropped batch still advances the cursor.
 - **Batching**: messages go to `POST /api/v1/sessions/{session_id}/messages/batch` (`{"messages": [...]}`, at most 100). A 404/405 falls back to one `POST .../messages` per message, which also creates a missing session. A non-retryable rejection retries that batch one message at a time, so a single bad message does not cost the others. A retryable failure queues the remainder.
-- **Commit policy**: after sending, the worker reads `pending_tokens` from `GET /api/v1/sessions/{session_id}` and commits when it reaches `commitTokenThreshold` (default 20000), as the Codex and Claude Code plugins do. Without session meta it estimates tokens as uncommitted bytes / 4. `commitEveryTurns`, when set, adds a message-count trigger.
-- **Idle sweep**: agy has no `SessionEnd`. `SessionStart` therefore starts a detached `ov-agy sweep` at most once per 10 minutes, skipping the conversation that is starting. The sweep:
+- **Commit policy** (as in the upstream plugins since OpenViking 0.5.8): between boundaries the server commits. Once a message has reached the session, the worker sets its policy with `PATCH /api/v1/sessions/{session_id}/config`:
+
+  ```json
+  {"auto_commit_policy": {"pending_token_threshold": 100000, "message_count_threshold": 0,
+    "idle_timeout_seconds": 1800, "keep_recent_count": 0, "min_commit_interval_seconds": 0}}
+  ```
+
+  `pending_token_threshold` is `commitTokenThreshold`, `message_count_threshold` is `commitEveryTurns` (or 0), and `idle_timeout_seconds` is `commitIdleSeconds` (0 = off, else at least 300). The server checks the thresholds after every message write; the idle timeout needs `memory.session_auto_commit.enabled` on the server. The accepted policy is recorded in the conversation state and sent again only when the configuration changes. On a 404/405 (a server before 0.4.14) the state is marked `commit_policy_unsupported`, and the worker falls back to reading `pending_tokens` from `GET /api/v1/sessions/{session_id}` (or estimating uncommitted bytes / 4) and committing at the thresholds itself. The plugin always commits at a compaction (`autoCommitOnCompact`).
+- **Idle sweep**: `SessionStart` starts a detached `ov-agy sweep` at most once per 10 minutes, skipping the conversation that is starting. The sweep:
   - replays the starting workspace's queue;
-  - finalizes every conversation idle for `OPENVIKING_AGY_IDLE_TTL_MS` (default 30 minutes) that still has uncommitted messages or an unread transcript tail: it catches up from the recorded transcript and commits with that conversation's own workspace and pinned peer;
+  - as a fallback for servers whose idle scheduler is off, finalizes every conversation idle for `commitIdleSeconds` + 30 minutes that still has uncommitted messages or an unread transcript tail: it catches up from the recorded transcript and commits with that conversation's own workspace and pinned peer. When nothing new is sent and `GET /api/v1/sessions/{session_id}` reports `pending_tokens: 0`, the server already committed, so only the local counter is cleared (`commit: "skipped"`). `commitIdleSeconds: 0` turns this fallback off as well;
   - retires committed state and per-conversation lock files untouched for 30 days.
 
   States written before this version record no transcript path and are committed but never caught up, because their cursor may refer to the other transcript serialization.
@@ -185,16 +204,16 @@ This document locks the verified public HTTP REST, MCP Streamable HTTP, configur
   - `application/json`: single-line compact JSON + `\n` written to `stdout` and flushed immediately.
   - `text/event-stream`: parsed via `eventsource-stream`; each non-empty JSON-RPC `data` event is compacted onto a single line + `\n` and flushed immediately.
 - **Concurrency**: `initialize` and notifications are forwarded in order on the reader. Every request with both a `method` and an `id` runs on its own task, at most 16 at once, so a slow `search` does not hold up a parallel `read` or a `notifications/cancelled`. Replies carry their ids and may be written out of order; each reply is one atomic line. A message with an `id` but no `method` is the host's reply to a server request and is forwarded without expecting an answer.
-- **Session Recovery (`404 Not Found`)**:
-  - When a non-`initialize` request with a cached `initialize` payload receives HTTP `404`, `ov-agy` clears `mcp-session-id`, replays `initialize` + `notifications/initialized` once to acquire a fresh `mcp-session-id`, and retries the original request once. Concurrent requests that hit the same expired session replace it only once.
-  - Anything that replaces the session (404 recovery, a roots change to another identity, new credentials) waits for the requests still in flight on the old one.
+- **Session Recovery (`400` / `404`)**:
+  - When a non-`initialize` request with a cached `initialize` payload receives HTTP `400` or `404` (the upstream proxy treats both as an expired session), `ov-agy` clears `mcp-session-id`, replays `initialize` + `notifications/initialized` once to acquire a fresh `mcp-session-id`, and retries the original request once. Concurrent requests that hit the same expired session replace it only once.
+  - Anything that replaces the session (400/404 recovery, a roots change to another identity, new credentials) waits for the requests still in flight on the old one.
 - **Credential Reload (`401` / `403`)**: the proxy remembers the size and modification time of `ovcli.conf` and `ov.conf`. When a request or `initialize` is rejected with 401/403 and either file changed since it was read (`ov config switch`, `ov-agy setup`), the proxy reloads the configuration for the current workspace, reconnects with the new identity and retries once. Unchanged files leave the error to the host.
 - **Error Frames** (written with the request's `id`):
 
   | Code | Cause |
   | :--- | :--- |
   | `-32001` | Transport failure, 401, or 403. The 403 message names `server.root_api_key` as the cause only when the configured key matches it; otherwise it mentions both the root key and a gateway rule. |
-  | `-32002` | Any other HTTP status, a 404 that recovery could not fix, or a non-JSON-RPC 200 body (for example an SSO login page). |
+  | `-32002` | Any other HTTP status, a 400 or 404 that recovery could not fix, or a non-JSON-RPC 200 body (for example an SSO login page). |
   | `-32004` | The request outlived the 60 s request timeout; the server may still finish it. |
   | `-32700` / `-32600` | A stdin line that is not JSON, or not a JSON-RPC object or array. |
 - **Shutdown**:
@@ -237,7 +256,9 @@ All `agy` hook payloads use `camelCase` JSON on `stdin` and expect a single JSON
 
 ### 5.1 `SessionStart` & `PreInvocation`
 - agy 1.5.16 restores history on ACP `session/load`. The next prompt sends `PreInvocation` without another `SessionStart`. It can recall newly stored memories.
-- `SessionStart` injects an `<openviking-session>` status block and `<openviking-context source="startup">` (profiles, memory index, skill catalog, capped at `sessionStartMaxBytes`), records it in `<plugin data>/last-inject.md`, and starts the idle sweep.
+- `SessionStart` injects an `<openviking-session>` status block and `<openviking-context source="startup">` (profiles, memory index, skill catalog, capped at `sessionStartMaxBytes`), records it in `<plugin data>/last-inject.md`, and starts the idle sweep. Building the block is bounded by `sessionStartTimeoutMs` (default 10000, 1000–28000; each request gets that budget less 500 ms), inside the 30 s `hooks.json` timeout.
+- **Subagents**: since 1.5.22 agy runs hooks inside subagents, with `rootConversationId` naming the top-level conversation. When it differs from `conversationId`, `SessionStart` and `PreInvocation` inject nothing and `PostInvocation` shows no source line. `Stop` captures the subagent as its own session `agy-<subagent id>` (recording `root_conversation_id` in its state) unless `skipSubagentSessions` is on; a compaction inside a subagent is committed the same way.
+- After a compaction, when the server reports version 0.5.7 or later on `/health`, a second block `<openviking-context source="session-history">` follows the startup block. It names the session (`agy-<conversationId>`) and the `session_history` MCP tool's `search` / `read` / `overview` actions; agy's MCP calls carry no conversation id, so the model is told to pass `session` itself. Capture strips the block like every `<openviking-context>`.
 - **`PreInvocation` additional `stdin` fields**: `invocationNum` (zero-based integer, recall only on 0), `initialNumSteps` (integer).
 - **`stdout` (Context Injected)**:
   ```json
@@ -254,6 +275,7 @@ All `agy` hook payloads use `camelCase` JSON on `stdin` and expect a single JSON
 - **`stdout` (No-Op / Error Fallback)**: `{}`
 
 ### 5.2 `PreToolUse` (`hook pre-tool`)
+- The hook always answers with an explicit decision: `deny` for a `viking://` location, `ask` otherwise. agy before 1.5.25 denied a call whose hook returned no decision or timed out; since 1.5.25 a failing user or plugin hook fails open, and only `{"decision": "deny"}` blocks. An explicit `ask` behaves the same on both.
 - **`stdin`**:
   ```json
   {
@@ -269,13 +291,14 @@ All `agy` hook payloads use `camelCase` JSON on `stdin` and expect a single JSON
   ```
   *(Flat aliases `toolName` and `toolInput` are also accepted for test/harness compatibility.)*
 - **`stdout`**:
-  - A location argument (key ending in `path`, `file`, `directory`, `folder` or their plurals) beginning with `viking://` (case-insensitive):
+  - A location argument (key ending in `path`, `file`, `directory`, `folder` or their plurals; in an array, any element) beginning with `viking://` (case-insensitive):
     ```json
     {
       "decision": "deny",
-      "reason": "Paths starting with viking:// are OpenViking URIs, not local files. Use the OpenViking MCP tools instead: read, list, tree, glob, grep, find or search (save a skill with add_skill)."
+      "reason": "viking:// URIs are OpenViking virtual paths, not local filesystem paths.\nUse the OpenViking MCP read tool instead.\nExample: read(uri=\"viking://~/memories/foo.md\")"
     }
     ```
+    The reason follows the upstream guard and names the OpenViking MCP tool for the call: `read` for reads, `write` for writes, `edit` for replacements and edits (`sed` only as a whole word), `list` for listings, `glob` for `find_by_name` and other find or glob tools (a bare name pattern such as `*.md` becomes `**/*.md`, since `find_by_name` searches recursively), `grep` for `grep_search`, and `search` (with `target_uri`) for other search tools. A write or edit under a skills root (`viking://~/skills`, `viking://user/<id>/skills`, `viking://agent/skills`) points to `add_skill` instead, because the user's skills are read-only to `write` and `edit` and a plain write under the shared root skips installation: `data` for the root, a skill directory or its `SKILL.md`, `path` for any other file, plus `target_uri="viking://agent/skills"` for shared skills. Examples use the server's parameter names (`grep` takes `pattern` as a list) and JSON-quote the values they copy from the call, clipped to 120 characters.
   - Every other call, including unparseable input and `OPENVIKING_MEMORY_ENABLED=0`: `{"decision": "ask"}`.
   - Verified against agy 1.5.16: `{}` and `{"decision": ""}` deny the tool call, and a hook that times out fails it. `ask` is neutral: with `always-proceed` and in interactive Auto mode the call proceeds without a prompt, exactly as without the hook. `allow` auto-approves and would bypass the user's own `ask` rules, so it is never emitted.
   - Hook-side tool names come from agy step types, not from the model-facing tool list. The agy CLI toolset reports `read_file {Path}`, `write_file {Path, Content}` and `edit_file {Path, Target, Replacement}`, while listing and search go through `run_command`, which the guard does not match. The Antigravity app's `view_file`, `write_to_file`, `replace_file_content`, `multi_replace_file_content`, `list_dir`, `grep_search` and `find_by_name` stay in the matcher.
@@ -301,7 +324,7 @@ All `agy` hook payloads use `camelCase` JSON on `stdin` and expect a single JSON
     "continuationActive": false
   }
   ```
-- **Behavior**: When `fullyIdle == true` and `terminationReason` is not `"error"` / `"ERROR"`, spawns `ov-agy worker` detached with `Stdio::null()` streams and immediately writes `{}\n` to `stdout`.
+- **Behavior**: When `terminationReason` is not `"error"` / `"ERROR"`, whatever `fullyIdle` says, spawns `ov-agy worker` detached with `Stdio::null()` streams and immediately writes `{}\n` to `stdout`, as the upstream plugin captures on every Stop. A Stop that leaves background work running loses nothing: results still running stay behind the cursor until a later Stop. In a subagent the worker gets `--root-conversation-id`; with `skipSubagentSessions` the Stop is skipped.
 
 ---
 
@@ -313,7 +336,7 @@ Files in the plugin data directory (`OPENVIKING_PLUGIN_DATA`, by default `~/.gem
 | :--- | :--- | :--- |
 | `state/<conversation>.json` | worker, hooks | Transcript cursor, uncommitted turns and bytes, pinned peer, last checkpoint, recall and usage bookkeeping. |
 | `wal/<scope>/pending.jsonl` | worker | Offline queue for one URL/account/user/key/peer scope; entries expire after `pendingTtlDays` or `pendingMaxRetries`. |
-| `last-recall.json` | `PreInvocation` | `outcome` (`injected`, `no_relevant`, `failed`), latency, query and injected sizes, error. |
+| `last-recall.json` | `PreInvocation` | `outcome` (`injected`, `no_relevant`, `failed`), `via` (`context`, `recall`, `find`), latency, query and injected sizes in characters, error. |
 | `last-capture.json` | worker | `turns_captured`, `turns_queued`, `turns_failed` (rejected for good), `batches`, `pending_tokens`, `commit_threshold`, `commit` (`committed`, `queued`, `failed`, `pending`), error. |
 | `last-inject.md` | `SessionStart`, `PreInvocation` | The last startup or compaction block, headed by `<!-- source=... at=<epoch ms> -->`. |
 

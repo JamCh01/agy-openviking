@@ -8,7 +8,7 @@ use serde_json::json;
 use crate::config::{self, ResolvedConfig};
 use crate::wire::StopInput;
 
-/// Evaluates `Stop` synchronously and spawns `ov-agy worker` with null stdio streams when idle.
+/// Evaluates `Stop` synchronously and spawns `ov-agy worker` with null stdio streams.
 #[must_use]
 pub fn run_sync(raw_stdin: &str) -> &'static str {
     let parsed: StopInput = match serde_json::from_str(raw_stdin) {
@@ -23,16 +23,17 @@ pub fn run_sync(raw_stdin: &str) -> &'static str {
         }
     };
 
-    let fully_idle = parsed.fully_idle.unwrap_or(false);
+    // Every Stop that ends without an error captures what has finished, as upstream does:
+    // results still running stay behind the cursor until a later Stop, so a Stop that leaves
+    // background work running (`fullyIdle: false`) loses nothing by capturing early.
     let is_error_stop = parsed
         .termination_reason
         .as_deref()
         .is_some_and(|reason| reason.trim().eq_ignore_ascii_case("error"));
-
-    if !fully_idle || is_error_stop {
+    if is_error_stop {
         config::debug_log_from_env(
             "hook.stop",
-            "skip_not_idle_or_error",
+            "skip_error",
             json!({
                 "fullyIdle": parsed.fully_idle,
                 "terminationReason": parsed.termination_reason,
@@ -70,6 +71,11 @@ pub fn run_sync(raw_stdin: &str) -> &'static str {
         cfg.log_debug("hook.stop", "bypassed", json!({}));
         return "{}";
     }
+    let subagent = parsed.common.is_subagent();
+    if subagent && cfg.skip_subagent_sessions {
+        cfg.log_debug("hook.stop", "skip_subagent", json!({}));
+        return "{}";
+    }
 
     let Ok(exe_path) = std::env::current_exe() else {
         cfg.log_debug("hook.stop", "current_exe_failed", json!({}));
@@ -93,6 +99,14 @@ pub fn run_sync(raw_stdin: &str) -> &'static str {
 
     if let Some(ws) = parsed.common.effective_workspace() {
         cmd.arg("--cwd").arg(ws);
+    }
+    if let Some(root) = parsed
+        .common
+        .root_conversation_id
+        .as_deref()
+        .filter(|_| subagent)
+    {
+        cmd.arg("--root-conversation-id").arg(root);
     }
 
     cmd.stdin(Stdio::null())

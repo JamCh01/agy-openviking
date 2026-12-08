@@ -35,6 +35,11 @@ pub struct WalEntry {
     pub parts: Vec<OvMessagePart>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub peer_id: Option<String>,
+    /// The message's `turn_id` and `created_at`, so a replayed turn keeps its own time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message_created_at: Option<String>,
     pub created_at_ms: u64,
     /// Replay passes that failed on this entry while it was at the head of the queue.
     #[serde(default, skip_serializing_if = "is_zero")]
@@ -56,6 +61,8 @@ impl WalEntry {
             role: Some(req.role.clone()),
             parts: req.parts.clone(),
             peer_id: req.peer_id.clone(),
+            turn_id: req.turn_id.clone(),
+            message_created_at: req.created_at.clone(),
             created_at_ms: config::now_epoch_ms(),
             retries: 0,
         }
@@ -70,6 +77,8 @@ impl WalEntry {
             role: None,
             parts: Vec::new(),
             peer_id: None,
+            turn_id: None,
+            message_created_at: None,
             created_at_ms: config::now_epoch_ms(),
             retries: 0,
         }
@@ -269,6 +278,8 @@ impl WalStore {
                         role: entry.role.clone().unwrap_or_else(|| "user".to_string()),
                         parts: entry.parts.clone(),
                         peer_id: entry.peer_id.clone(),
+                        turn_id: entry.turn_id.clone(),
+                        created_at: entry.message_created_at.clone(),
                     };
                     client.add_session_message(&entry.session_id, &req).await
                 }

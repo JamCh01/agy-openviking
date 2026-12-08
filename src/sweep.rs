@@ -88,6 +88,7 @@ pub async fn run(args: SweepArgs) -> Result<()> {
                 cwd: state.workspace.as_ref().map(PathBuf::from),
                 finalize: true,
                 from_sweep: true,
+                root_conversation_id: state.root_conversation_id.clone(),
             })
             .await;
             cfg.log_debug(

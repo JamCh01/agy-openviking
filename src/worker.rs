@@ -11,7 +11,9 @@ use crate::client::OvClient;
 use crate::config::{self, ResolvedConfig};
 use crate::hooks::transcript;
 use crate::wal::{WalEntry, WalOp, WalStore};
-use crate::wire::{ConversationState, LastCaptureSnapshot, OvAddMessageRequest};
+use crate::wire::{
+    ConversationState, LastCaptureSnapshot, OvAddMessageRequest, OvAutoCommitPolicy, OvMessagePart,
+};
 
 /// A worker runs detached from the hook, so it can wait for an earlier worker of the same
 /// conversation instead of skipping the final turn.
@@ -108,25 +110,9 @@ pub async fn run(args: WorkerArgs) -> Result<()> {
         }
     }
 
-    // 3. Anti-poisoning sanitization, `captureFilters`, and tool parts.
-    let capture_filters = config::compile_input_filters(&cfg.capture_filters);
+    // 3. Anti-poisoning sanitization, `captureFilters`, tool parts and the capture mode.
     let peer_opt = (!cfg.peer_id.trim().is_empty()).then(|| cfg.peer_id.clone());
-    let payloads: Vec<OvAddMessageRequest> = turns
-        .iter()
-        .filter_map(|turn| {
-            transcript::shape_turn_parts(
-                turn,
-                &capture_filters,
-                cfg.capture_tool_max_chars,
-                cfg.capture_tool_calls,
-            )
-            .map(|parts| OvAddMessageRequest {
-                role: turn.role.clone(),
-                parts,
-                peer_id: peer_opt.clone(),
-            })
-        })
-        .collect();
+    let payloads = build_payloads(&cfg, &turns, peer_opt.as_ref());
 
     let ov_session_id = format!("agy-{}", args.conversation_id);
     let mut uncommitted = initial_state.uncommitted_turns;
@@ -170,20 +156,76 @@ pub async fn run(args: WorkerArgs) -> Result<()> {
     uncommitted += sent.delivered + wal_batch.len();
     uncommitted_bytes += sent.delivered_bytes;
 
-    // 5. Commit once enough is pending, or unconditionally when the sweep finalizes.
+    // 5. Between boundaries the server commits by the session's auto-commit policy, set once
+    //    the session exists. A compaction or the sweep (`finalize`) commits here.
+    let policy = commit_policy(&cfg);
+    let policy_key = serde_json::to_string(&policy).unwrap_or_default();
+    let mut policy_outcome = None;
+    let mut policy_unsupported = initial_state.commit_policy_unsupported;
+    let mut policy_stored = initial_state.commit_policy.clone();
+    let session_exists = sent.delivered > 0 || initial_state.total_captured_turns > 0;
+    if !offline && session_exists && !policy_unsupported {
+        if policy_stored.as_deref() == Some(policy_key.as_str()) {
+            policy_outcome = Some("kept");
+        } else {
+            match client.set_commit_policy(&ov_session_id, &policy).await {
+                Ok(true) => {
+                    policy_stored = Some(policy_key.clone());
+                    policy_outcome = Some("set");
+                }
+                Ok(false) => {
+                    policy_unsupported = true;
+                    policy_outcome = Some("unsupported");
+                }
+                Err(err) => {
+                    cfg.log_debug(
+                        "worker",
+                        "commit_policy_error",
+                        json!({ "error": err.to_string() }),
+                    );
+                    policy_outcome = Some("failed");
+                }
+            }
+        }
+    } else if policy_unsupported {
+        policy_outcome = Some("unsupported");
+    }
+
     let mut commit = "pending";
     let mut pending_tokens = None;
     if uncommitted > 0 {
-        let due = if args.finalize || cfg.commit_every_turns.is_some_and(|n| uncommitted >= n) {
+        let due = if args.finalize {
             true
+        } else if policy_unsupported || policy_outcome == Some("failed") {
+            // An older server holds no policy, so the worker applies the thresholds itself.
+            if cfg.commit_every_turns.is_some_and(|n| uncommitted >= n) {
+                true
+            } else {
+                let pending = pending_tokens_estimate(
+                    &client,
+                    &cfg,
+                    &ov_session_id,
+                    offline,
+                    uncommitted_bytes,
+                )
+                .await;
+                pending_tokens = Some(pending);
+                pending >= cfg.commit_token_threshold
+            }
         } else {
-            let pending =
-                pending_tokens_estimate(&client, &cfg, &ov_session_id, offline, uncommitted_bytes)
-                    .await;
-            pending_tokens = Some(pending);
-            pending >= cfg.commit_token_threshold
+            false
         };
-        if due {
+        if due && args.finalize && sent.delivered == 0 && wal_batch.is_empty() && !offline {
+            // Nothing new went out: the server's threshold or idle commit may have taken it.
+            if let Ok(meta) = client.session_meta(&ov_session_id).await {
+                if meta.pending_tokens == Some(0) {
+                    commit = "skipped";
+                    uncommitted = 0;
+                    uncommitted_bytes = 0;
+                }
+            }
+        }
+        if due && commit == "pending" {
             commit =
                 commit_or_queue(&client, &cfg, &ov_session_id, &mut offline, &mut wal_batch).await;
             if commit != "failed" {
@@ -213,6 +255,11 @@ pub async fn run(args: WorkerArgs) -> Result<()> {
             state.uncommitted_turns = uncommitted;
             state.uncommitted_bytes = uncommitted_bytes;
             state.total_captured_turns += sent.delivered + queued_msgs;
+            state.commit_policy.clone_from(&policy_stored);
+            state.commit_policy_unsupported = policy_unsupported;
+            if let Some(ref root) = args.root_conversation_id {
+                state.root_conversation_id = Some(root.clone());
+            }
         },
     )?;
 
@@ -228,6 +275,7 @@ pub async fn run(args: WorkerArgs) -> Result<()> {
         pending_tokens,
         commit_threshold: cfg.commit_token_threshold,
         commit: commit.to_string(),
+        commit_policy: policy_outcome.map(str::to_string),
         error: sent.last_error.clone(),
     };
     if config::ensure_private_dir(&cfg.state_dir).is_ok() {
@@ -245,10 +293,65 @@ pub async fn run(args: WorkerArgs) -> Result<()> {
             "new_offset": cursor.offset,
             "uncommitted_turns": uncommitted,
             "finalize": args.finalize,
+            "commit": commit,
+            "commit_policy": policy_outcome,
         }),
     );
 
     Ok(())
+}
+
+/// The messages a batch of turns becomes: sanitized, filtered and shaped, with the step index
+/// as `turn_id` and the step's time as `created_at`. Keyword mode keeps a batch only when the
+/// user said something worth remembering; a batch it drops is settled, so the cursor still
+/// moves past it.
+fn build_payloads(
+    cfg: &ResolvedConfig,
+    turns: &[transcript::RawTranscriptTurn],
+    peer: Option<&String>,
+) -> Vec<OvAddMessageRequest> {
+    let capture_filters = config::compile_input_filters(&cfg.capture_filters);
+    let payloads: Vec<OvAddMessageRequest> = turns
+        .iter()
+        .filter(|turn| cfg.capture_assistant_turns || turn.role == "user")
+        .filter_map(|turn| {
+            transcript::shape_turn_parts(
+                turn,
+                &capture_filters,
+                cfg.capture_tool_max_chars,
+                cfg.capture_tool_calls && cfg.capture_assistant_turns,
+            )
+            .map(|parts| OvAddMessageRequest {
+                role: turn.role.clone(),
+                parts,
+                peer_id: peer.cloned(),
+                turn_id: turn.step_index.map(|i| i.to_string()),
+                created_at: turn.created_at.clone(),
+            })
+        })
+        .collect();
+    let worth_keeping = |payload: &OvAddMessageRequest| {
+        payload.role == "user"
+            && payload.parts.iter().any(|part| {
+                matches!(part, OvMessagePart::Text { text } if transcript::has_capture_trigger(text))
+            })
+    };
+    if cfg.capture_mode == "keyword" && !payloads.iter().any(worth_keeping) {
+        return Vec::new();
+    }
+    payloads
+}
+
+/// The auto-commit policy this configuration asks the server to hold. Every field is named,
+/// because the server fills a missing one from its own defaults.
+pub fn commit_policy(cfg: &ResolvedConfig) -> OvAutoCommitPolicy {
+    OvAutoCommitPolicy {
+        pending_token_threshold: cfg.commit_token_threshold,
+        message_count_threshold: cfg.commit_every_turns.map_or(0, |n| n as u64),
+        idle_timeout_seconds: cfg.commit_idle_seconds,
+        keep_recent_count: 0,
+        min_commit_interval_seconds: 0,
+    }
 }
 
 struct Cursor {
@@ -464,4 +567,90 @@ async fn commit_or_queue(
     }
     batch.push(WalEntry::commit(session));
     "queued"
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+
+    use super::*;
+    use crate::hooks::transcript::{RawToolUse, RawTranscriptTurn};
+
+    fn cfg(extra: &[(&str, &str)]) -> ResolvedConfig {
+        let home = tempfile::TempDir::new().unwrap();
+        let mut env: HashMap<String, String> = extra
+            .iter()
+            .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+            .collect();
+        env.insert("HOME".into(), home.path().display().to_string());
+        ResolvedConfig::load_with_env(None, &env)
+    }
+
+    fn turns() -> Vec<RawTranscriptTurn> {
+        vec![
+            RawTranscriptTurn {
+                role: "user".into(),
+                text: "Fix the build".into(),
+                step_index: Some(0),
+                created_at: Some("2026-12-09T10:00:00Z".into()),
+                ..RawTranscriptTurn::default()
+            },
+            RawTranscriptTurn {
+                role: "assistant".into(),
+                text: "Fixed.".into(),
+                tools: vec![RawToolUse {
+                    id: "agy-1-0".into(),
+                    name: "run_command".into(),
+                    input: serde_json::json!({"CommandLine": "cargo build"}),
+                    output: "ok".into(),
+                    failed: false,
+                    running: false,
+                }],
+                step_index: Some(1),
+                created_at: Some("2026-12-09T10:00:05Z".into()),
+            },
+        ]
+    }
+
+    #[test]
+    fn messages_carry_the_step_index_and_time() {
+        let payloads = build_payloads(&cfg(&[]), &turns(), None);
+        assert_eq!(payloads.len(), 2);
+        assert_eq!(payloads[0].turn_id.as_deref(), Some("0"));
+        assert_eq!(payloads[1].turn_id.as_deref(), Some("1"));
+        assert_eq!(
+            payloads[1].created_at.as_deref(),
+            Some("2026-12-09T10:00:05Z")
+        );
+        assert!(payloads[1]
+            .parts
+            .iter()
+            .any(|part| matches!(part, OvMessagePart::Tool { .. })));
+    }
+
+    #[test]
+    fn user_only_capture_drops_assistant_turns_and_their_tools() {
+        let payloads = build_payloads(
+            &cfg(&[("OPENVIKING_CAPTURE_ASSISTANT_TURNS", "false")]),
+            &turns(),
+            None,
+        );
+        assert_eq!(payloads.len(), 1);
+        assert_eq!(payloads[0].role, "user");
+    }
+
+    #[test]
+    fn keyword_mode_keeps_a_batch_only_when_the_user_says_something_worth_keeping() {
+        let keyword = cfg(&[("OPENVIKING_CAPTURE_MODE", "keyword")]);
+        assert_eq!(build_payloads(&keyword, &turns(), None).len(), 0);
+        let mut turns = turns();
+        turns[0].text = "Remember that I prefer cargo nextest".into();
+        let payloads = build_payloads(&keyword, &turns, Some(&"peer-a".to_string()));
+        assert_eq!(
+            payloads.len(),
+            2,
+            "the whole batch is kept, answer included"
+        );
+        assert_eq!(payloads[0].peer_id.as_deref(), Some("peer-a"));
+    }
 }

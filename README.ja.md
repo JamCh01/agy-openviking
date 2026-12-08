@@ -42,14 +42,14 @@
 
 | コンポーネント | エントリポイント / パス | 役割と責務の境界 |
 | :--- | :--- | :--- |
-| **MCP プロキシ（`mcp-proxy`）** | `ov-agy mcp-proxy`（`mcp_config.json`） | MCP の `roots/list` で agy のワークスペースを特定し、JSON/SSE リクエストを `{base_url}/mcp` に最大 16 件まで同時に転送します。応答は順不同で返ることがありますが、`initialize` と通知は順序を保ちます。セッション期限切れの HTTP 404 で再初期化します。401/403 を受けると `ovcli.conf` と `ov.conf` を再読み込みし、変更されていれば（`ov config switch`、`ov-agy setup`）新しいキーで 1 回だけ再接続します。60 秒のタイムアウトを超えたリクエストには JSON-RPC エラー `-32004` を返します。 |
-| **`SessionStart` フック** | `sh ./scripts/ov-agy hook session-start` | 接続を確認し、`<openviking-session>` のステータスブロックと `<openviking-context source="startup">`（ユーザーとプロジェクトのプロフィール、メモリ索引、スキル一覧。`sessionStartMaxBytes` の範囲内）を注入します。アイドル掃除も開始します。 |
-| **`PreInvocation` フック** | `sh ./scripts/ov-agy hook pre-invocation` | `lastUserInput` とログから現在のターンを判定し、開発用途のコンテキストを検索します。`transcript_full.jsonl` があれば優先します。`/compact` の後は起動時ブロックを再度注入し（`source="compaction"`）、セッションをコミットします。 |
+| **MCP プロキシ（`mcp-proxy`）** | `ov-agy mcp-proxy`（`mcp_config.json`） | MCP の `roots/list` で agy のワークスペースを特定し、JSON/SSE リクエストを `{base_url}/mcp` に最大 16 件まで同時に転送します。応答は順不同で返ることがありますが、`initialize` と通知は順序を保ちます。上流プラグインと同様に、セッション期限切れの HTTP 400 または 404 で再初期化します。401/403 を受けると `ovcli.conf` と `ov.conf` を再読み込みし、変更されていれば（`ov config switch`、`ov-agy setup`）新しいキーで 1 回だけ再接続します。60 秒のタイムアウトを超えたリクエストには JSON-RPC エラー `-32004` を返します。 |
+| **`SessionStart` フック** | `sh ./scripts/ov-agy hook session-start` | 接続を確認し、`<openviking-session>` のステータスブロックと `<openviking-context source="startup">`（ユーザーとプロジェクトのプロフィール、メモリ索引、スキル一覧。`sessionStartMaxBytes` の範囲内）を注入します。アイドル掃除も開始します。agy はサブエージェント内でもフックを実行します（このときフック入力の `rootConversationId` はトップレベルの会話を指します）。サブエージェントには起動時ブロックを注入しません。 |
+| **`PreInvocation` フック** | `sh ./scripts/ov-agy hook pre-invocation` | `lastUserInput` とログから現在のターンを判定し、開発用途のコンテキストを検索します。`transcript_full.jsonl` があれば優先します。`/compact` の後は起動時ブロックを再度注入し（`source="compaction"`）、セッションをコミットします。`session_history` を備えたサーバー（0.5.7+）では、圧縮後の要約から抜け落ちた詳細の調べ方もモデルに伝えます。リコールではイベントメモリを 30 日間本来のスコアのまま扱い（`events_time_decay_protection`）、サブエージェントと、`/compact` のようにスラッシュコマンドだけのプロンプトはスキップします。サーバーで使えるコンテキスト検索がない場合（404、405、5xx、または未知のフィールドを指摘する 400/422）、リコールは非推奨の `/api/v1/search/recall` プリセットに、次いでメモリとスキルを対象とする `find` にフォールバックします。`OPENVIKING_RECALL_PEER_SCOPE=actor` または `OPENVIKING_RECALL_EXCLUDE_URIS` で絞り込んだリコールは、範囲を広げて検索せずにそこで止まります。注入するブロックでは、リコールしたコンテキストが外部の情報源や確定した事実ではなく、ユーザー自身が保存した履歴であることをモデルに伝えます。 |
 | **`PostInvocation` フック** | `sh ./scripts/ov-agy hook post-invocation` | ターンの最終回答の後に、そのターンで使った OpenViking のソースを示す行（`OpenViking · 3 sources · 2 memories · 1 read` など）をユーザーにのみ表示します（`usageView`）。モデルには見えません。 |
-| **`PreToolUse` フック** | `sh ./scripts/ov-agy hook pre-tool` | パスが `viking://` で始まるローカルファイル操作を拒否します。ファイル本文や検索語では URI を引用できます。それ以外の呼び出しにはすべて `ask` を返し、agy 本来の権限フローに判断を委ねます（agy は decision のない応答を拒否し、`allow` はユーザー自身の権限ルールを迂回してしまうためです）。 |
-| **`Stop` フックと背景 `worker`** | `sh ./scripts/ov-agy hook stop` -> `ov-agy worker` | アイドル時に完了したメッセージを 100 件ずつのバッチで `agy-{conversationId}` に送ります。本文はそのまま送り、各ツール呼び出しはその結果と組にして `tool` part にします。サーバーの未コミット token が `commitTokenThreshold` に達したときにコミットし、該当するオフラインキューも再送します。この回の処理は `last-capture.json` に記録されます。 |
-| **アイドル掃除** | `ov-agy sweep`（`SessionStart` が起動） | agy には `SessionEnd` がないため、新しいセッションの開始時に、30 分以上アイドル状態の会話をコミットし、オフラインキューを再送し、30 日より古い状態を削除します。 |
-| **コマンド** | `scripts/ov-agy doctor` / `status` / `setup` | `doctor` はインストール、設定、サーバー、直近のアクティビティを確認します。`status` はプラグインが現在行っている動作を表示します。`setup` は検証済みの URL とキーを `ovcli.conf` に書き込みます。 |
+| **`PreToolUse` フック** | `sh ./scripts/ov-agy hook pre-tool` | パスが `viking://` で始まるローカルファイル操作を拒否し、代わりに使う OpenViking MCP ツール（`read`、`write`、`edit`、`list`、`glob`、`grep` または `search`、スキルへの書き込みには `add_skill`）を、サーバーのパラメーター名で書いた呼び出し例とともに示します。ファイル本文や検索語では URI を引用できます。それ以外の呼び出しにはすべて `ask` を返し、どの agy バージョンでも agy 本来の権限フローに判断を委ねます（1.5.25 より前の agy は decision のない応答を拒否し、1.5.25 以降はフックが失敗しても呼び出しを通し、`allow` はユーザー自身の権限ルールを迂回してしまうためです）。 |
+| **`Stop` フックと背景 `worker`** | `sh ./scripts/ov-agy hook stop` -> `ov-agy worker` | エラーで終わらなかった Stop のたびに、完了したメッセージを 100 件ずつのバッチで `agy-{conversationId}` に送ります。本文はそのまま送り、各ツール呼び出しはその結果と組にして `tool` part にします（まだ実行中のツールの結果は後の Stop まで待ちます）。各メッセージには、ログ上のステップを `turn_id`、そのステップの時刻を `created_at` として付けます。`OPENVIKING_CAPTURE_MODE=keyword` では、ユーザーが何かを覚えておくよう求めているか、好み・決定・個人的な事実を述べているバッチだけを残します。セッションへの最初の書き込みの後にそのセッションの `auto_commit_policy` を設定するため、サーバーは未コミット token が `commitTokenThreshold` に達したとき、または `commitIdleSeconds` の間アイドル状態が続いたときにセッションをコミットします（OpenViking 0.4.14+。それより古いサーバーでは閾値によるコミットをプラグインが行います）。該当するオフラインキューも再送します。この回の処理は `last-capture.json` に記録されます。 |
+| **アイドル掃除** | `ov-agy sweep`（`SessionStart` が起動） | オフラインキューを再送し、30 日より古い状態を削除します。アイドルスケジューラーのないサーバー向けのフォールバックとして、アイドル時間が `commitIdleSeconds` を 30 分超えても未コミットのまま残っている会話をコミットします。ただし、サーバーがすでにコミット済みと報告した場合は除きます。 |
+| **コマンド** | `scripts/ov-agy doctor` / `status` / `setup` | `doctor` はインストール、設定、サーバー、直近のアクティビティを確認し、同じ agy に 2 つ目の OpenViking 連携があれば指摘します。`status` はプラグインが現在行っている動作を表示します。`setup` は検証済みの URL とキーを `ovcli.conf` に書き込みます。 |
 | **サブエージェント** | `agents/viking-navigator.md` | 読み取り専用のバックグラウンド探索サブエージェント（`inheritMcp: true`、`commandExecutionPolicy: off`）。L0 -> L1 -> L2 の順で `viking://` ツリーを調査し、正確な URI 引用付きの要約だけを親エージェントへ返します。 |
 | **スキル群** | `skills/*/SKILL.md` | `openviking-memory`（検索ツールの選択、書き込みのタイミング）、`openviking-skills`（保存済みスキル）、`/ov-doctor`（診断）、`/ov-ingest`（リソースとスキルの取り込み）、`/ov-experience`（知見の検索）、`/ov-rule-search`（コンパイル済みルール）。 |
 | **常駐ルール（Rules）** | `rules/openviking-context.md` | フロントマターで `trigger: always_on` を明示。`viking://` 仮想 URI の境界、`viking://~` ホームエイリアス指定、L0 -> L1 -> L2 の段階的取得、ローカルワークスペース優先の原則を常時適用します。 |
@@ -67,9 +67,9 @@ flowchart LR
 
     AGY -->|"stdin/stdout JSON"| HOOKS
     AGY <-->|"stdio JSON-RPC"| MCP
-    HOOKS -->|"mode=context コンテキスト検索"| OV
-    HOOKS -.->|"fullyIdle 時にデタッチ起動、起動時にアイドル掃除"| WORKER
-    MCP <-->|"JSON & SSE、同時 16 件、404 / 401 復旧"| OV
+    HOOKS -->|"コンテキスト検索、旧 /recall と find へのフォールバック"| OV
+    HOOKS -.->|"Stop ごとにデタッチ起動、起動時にアイドル掃除"| WORKER
+    MCP <-->|"JSON & SSE、同時 16 件、400·404 / 401 復旧"| OV
     WORKER -->|"サニタイズ済み記録 & commit"| OV
     WORKER <-->|"障害時退避 / 復旧時リプレイ"| WAL
 ```
@@ -79,7 +79,7 @@ flowchart LR
 ### 前提条件
 
 1. **Google Antigravity CLI（`agy`）** がインストールされていること（macOS または Linux）。Windows は未検証です。フックと MCP サーバーは `sh ./scripts/ov-agy` を起動するため、Git for Windows の `sh` が `PATH` 上にある必要があります（インストール時に「Use Git and optional Unix tools from the Command Prompt」を選択してください）。
-2. **OpenViking サーバー** が起動していること（ローカル既定 `http://127.0.0.1:1933` またはリモート HTTPS 環境）。`ov-agy` は rustls で TLS を検証し、同梱の Mozilla ルート証明書と OS の証明書ストア（macOS のキーチェーン、Linux の CA バンドル、Windows の証明書ストア。`SSL_CERT_FILE` / `SSL_CERT_DIR` を設定するとストアの代わりにそれを使います）を信頼します。ストアにないプライベート CA は、`OPENVIKING_CA_CERTS` にその PEM ファイルを指定してください。
+2. **OpenViking サーバー** が起動していること（ローカル既定 `http://127.0.0.1:1933` またはリモート HTTPS 環境）。`ov-agy` は rustls で TLS を検証し、同梱の Mozilla ルート証明書と OS の証明書ストア（macOS のキーチェーン、Linux の CA バンドル、Windows の証明書ストア。`SSL_CERT_FILE` / `SSL_CERT_DIR` を設定するとストアの代わりにそれを使います）を信頼します。ストアにないプライベート CA は、`OPENVIKING_CA_CERTS` にその PEM ファイルを指定してください。agy にはセッション終了イベントがないため、アイドル状態の会話はサーバーにコミットさせてください。それには OpenViking 0.4.14 以降で、サーバーの `ov.conf` に `"memory": {"session_auto_commit": {"enabled": true}}` が設定されている必要があります。
 
 ### ワンライナーでのリモートインストール
 
@@ -89,6 +89,9 @@ agy plugin install https://github.com/JamCh01/agy-openviking
 
 agy の `/plugin` マーケットプレイスには Google が選定したカタログしか表示されないため、このプラグインは GitHub リポジトリ（または後述のローカルディレクトリ）からインストールします。
 
+> [!NOTE]
+> OpenViking は公式の Antigravity 連携として `openviking-memory` プラグイン（`curl -fsSL https://openviking.ai/install | bash -s -- --harness antigravity`）も提供しています。インストールするのはどちらか一方だけにしてください。両方を入れると、すべてのターンでリコールとキャプチャが二重に行われて `agy-…` と `ag-…` の 2 つのセッションに記録され、agy にはすべての OpenViking ツールが 2 つずつ表示されます。`ov-agy doctor` は、ユーザー自身の `~/.gemini/config/mcp_config.json` にある OpenViking サーバーも含めて、2 つ目の連携を報告します。公式プラグインは `curl -fsSL https://openviking.ai/install | bash -s -- --uninstall --yes --harness antigravity` で、このプラグインは `agy plugin uninstall openviking` で削除できます。
+
 ローカルのビルド成果物が存在しない初回起動時、`./scripts/ov-agy` は `.antigravity-plugin/plugin.json` から `version` を自動取得し、独立した `mktemp` 一時ディレクトリに対象プラットフォーム向けの事前ビルド済みバイナリ（`aarch64-apple-darwin`、`x86_64-apple-darwin`、`x86_64-unknown-linux-musl`、`aarch64-unknown-linux-musl`、`x86_64-pc-windows-msvc`）をダウンロードします。`checksums.txt` による **SHA-256** 検証を通過した後、同一ディレクトリ内のアトミックな `mv -f` によって `${PLUGIN_DATA}/bin/ov-agy-v<version>` へ配置されるため、`mcp-proxy` と `SessionStart` が同時にコールドスタートしても競合しません。MCP サーバーの起動時はダウンロード完了を待ちますが、フックは待ちません。`PreToolUse` フックがタイムアウトすると agy はツール呼び出しを失敗扱いにするため、バイナリがキャッシュされるまで各フックは即座に応答し（`PreToolUse` は `ask`、それ以外は `{}`）、バックグラウンドでのダウンロードを 1 回だけ開始します。
 
 ### ミラーサーバー・制限付きネットワークでの高速化
@@ -96,7 +99,7 @@ agy の `/plugin` マーケットプレイスには Google が選定したカタ
 社内プロキシ環境や GitHub Releases へのアクセスが制限されている環境では、環境変数 `OPENVIKING_RELEASE_BASE_URL` にミラー先のベース URL（アーカイブと `checksums.txt` の配置先）を指定できます。
 
 ```bash
-export OPENVIKING_RELEASE_BASE_URL="https://mirror.example.com/JamCh01/agy-openviking/releases/download/v0.2.0"
+export OPENVIKING_RELEASE_BASE_URL="https://mirror.example.com/JamCh01/agy-openviking/releases/download/v0.3.0"
 ```
 
 ### ソースコードからのローカルビルド（開発向け）
@@ -144,7 +147,7 @@ printf '%s\n' "$OV_KEY" | ~/.gemini/config/plugins/openviking/scripts/ov-agy set
 
 ### スキル・サブエージェント・CLI 診断の使い方
 
-- **`/ov-doctor`（接続・設定セルフチェック）**：`ov-agy doctor` を実行し、ok/info/warn/fail の検出結果を、問題ごとの修正方法を添えて 4 つのセクションで報告します。プラグインのインストール（マニフェスト、フック、ランチャー、MCP エントリ、agy での有効化）、設定（設定ソース、URL の lint、マスク済みキー、root キーのガード、peer、各種スイッチ、プロキシの環境変数、TLS ルート証明書）、サーバー（キーから解決される ID を併記する `/health`、`/ready`、`/api/v1/system/status`、`viking://~/memories` の読み取り、MCP `tools/list`）、直近のアクティビティ（直近の注入、リコールとキャプチャ、オフラインキュー、デバッグログ内のフックエラー）です。人が読む形式のレポートはチェックが失敗すると終了コード 1 で終了し、`--json` は常に終了コード 0 で `ok` を含みます。`ov-agy status` は代わりに 1 画面の要約を表示します。ターミナルからは次のコマンドを実行します。
+- **`/ov-doctor`（接続・設定セルフチェック）**：`ov-agy doctor` を実行し、ok/info/warn/fail の検出結果を、問題ごとの修正方法を添えて 4 つのセクションで報告します。プラグインのインストール（マニフェスト、フック、ランチャー、MCP エントリ、agy での有効化、ほかの OpenViking 連携）、設定（設定ソース、URL の lint、マスク済みキー、root キーのガード、peer、各種スイッチ、プロキシの環境変数、TLS ルート証明書）、サーバー（キーから解決される ID を併記する `/health`、`/ready`、`/api/v1/system/status`、`viking://~/memories` の読み取り、MCP `tools/list`。このマシン上のサーバーについては、起動を妨げたりアイドル時のコミットを無効のままにしたりする `ov.conf` の設定と、そのポートで何かが待ち受けているかどうか）、直近のアクティビティ（直近の注入、リコールとそれに応答した経路、キャプチャ、オフラインキュー、デバッグログ内のフックエラー）です。人が読む形式のレポートはチェックが失敗すると終了コード 1 で終了し、`--json` は常に終了コード 0 で `ok` を含みます。`ov-agy status` は代わりに 1 画面の要約を表示します。ターミナルからは次のコマンドを実行します。
   ```bash
   ~/.gemini/config/plugins/openviking/scripts/ov-agy doctor
   ~/.gemini/config/plugins/openviking/scripts/ov-agy doctor --json
@@ -193,14 +196,16 @@ printf '%s\n' "$OV_KEY" | ~/.gemini/config/plugins/openviking/scripts/ov-agy set
 | `OPENVIKING_AUTO_RECALL` | `true` | `PreInvocation` での自動コンテキスト検索を有効化。 |
 | `OPENVIKING_AUTO_CAPTURE` | `true` | `Stop` でのバックグラウンド会話キャプチャと、`SessionStart` 時のアイドル掃除を有効化。 |
 | `OPENVIKING_RECALL_LIMIT` | サーバー設定 | 明示した値（1–50）を開発用の 6 分類に配分し、各分類に最低 1 枠を割り当てます。旧 find の既定値は 6 件です。 |
-| `OPENVIKING_RECALL_MAX_TOKENS` | サーバー設定 | コンテキスト検索のトークン予算（64–32000）。 |
+| `OPENVIKING_RECALL_MAX_TOKENS` | サーバー設定 | コンテキスト検索のトークン予算（64–32000）。1 トークンを 4 文字として換算し（未設定時は 1600 トークン）、`/recall` と `find` にフォールバックしたときの注入量の上限にもなります。 |
 | `OPENVIKING_RECALL_REWRITE` | 無効 | サーバーの書き換えを使う場合は `server` または `auto`。書き換えには数十秒のリコール予算が必要です。 |
 | `OPENVIKING_RECALL_TIMEOUT_MS` | `3800` | `PreInvocation` でのリコール要求の時間予算（`1000`–`25000`）。新しいプロンプトのたびに待つため、サーバーが遅い場合にのみ増やしてください。 |
+| `OPENVIKING_RECALL_EVENTS_DECAY_PROTECTION` | `30d` | イベントメモリは最終更新からこの期間は本来のスコアを保ち、その後減衰します（`off`、または `7d` や `12h` などの期間）。 |
 | `OPENVIKING_RECALL_QUERY_EXPANSION` | 予算 10 秒未満では `off` | `auto` または `off`。短い予算ではサーバーのクエリ拡張が終わらないため、モードを指定するか予算を 10 秒以上にしない限り `off` を送ります。 |
 | `OPENVIKING_NO_AUTO_INJECT` | `false` | 起動時ブロック（プロフィール、メモリ索引、スキル一覧）を省略します。プロンプトごとの検索は有効なままです。 |
 | `OPENVIKING_PROFILE_TOKEN_BUDGET` | `10000` | 起動時のプロフィールとメモリ索引に使うトークン数（`500`–`50000`）。 |
 | `OPENVIKING_SKILL_CATALOG` | `true` | 起動時ブロックに `<available-skills>` のスキル一覧を含めます。 |
 | `OPENVIKING_SKILL_CATALOG_TOKEN_BUDGET` | `1200` | スキル一覧に使うトークン数。説明が収まらない場合は名前のみにします。 |
+| `OPENVIKING_SESSION_START_TIMEOUT_MS` | `10000` | フックの 30 秒の制限内で起動時ブロックを組み立てるための時間予算（`1000`–`28000`）。サーバーが遅く、そのままではプロフィールが省かれてしまう場合に増やしてください。 |
 | `OPENVIKING_SESSION_START_MAX_BYTES` | `9500` | 起動時ブロックの UTF-8 バイト数の上限。プロフィール、メモリ索引、スキル一覧のトークン予算を約 4 バイト/トークンで上限内に収まるよう縮めるため、メモリが多いと索引は「+N more」付きで短くなります。それでも推定が上限を超えた場合に限り、メモリ索引、スキル一覧の順に省かれます。 |
 | `OPENVIKING_RECALL_DEDUP_TURNS` | `5` | サーバー側のターン間重複排除ウィンドウ（`0`–`20`）。 |
 | `OPENVIKING_SCORE_THRESHOLD` | `0.35` | 検索ヒットの最小スコア閾値（`0.0`–`1.0`）。 |
@@ -211,10 +216,13 @@ printf '%s\n' "$OV_KEY" | ~/.gemini/config/plugins/openviking/scripts/ov-agy set
 | `OPENVIKING_CAPTURE_FILTERS` | *(空)* | キャプチャ前に適用するマスク・除外フィルタ（`user:` / `assistant:` プレフィックス対応）。 |
 | `OPENVIKING_CAPTURE_TOOL_CALLS` | `true` | ツール呼び出しとその結果（ファイル読み込み、コマンド、MCP 呼び出し）を `tool` part としてキャプチャします。`false` で会話本文のみ送ります。 |
 | `OPENVIKING_CAPTURE_TOOL_MAX_CHARS` | `1000000` | 異常に大きいツール出力に対する上限（`200`–`1000000`）。大きな出力はサーバー側で外部化されます。上限を超える値は先頭と末尾を残し、その間を省略マーカーに置き換えます。 |
-| `OPENVIKING_COMMIT_TOKEN_THRESHOLD` | `20000` | セッションの未コミット token がこの値に達したらコミットします（`1000`–`1000000`）。Codex・Claude Code プラグインと同じ動作です。リポジトリでは `capture.commit_token_threshold` を設定できます。 |
-| `OPENVIKING_COMMIT_EVERY_TURNS` | *(未設定)* | 任意の追加条件：未コミットのメッセージがこの件数に達したときもコミットします（`1`–`1000`）。 |
-| `OPENVIKING_AGY_IDLE_TTL_MS` | `1800000` | agy には `SessionEnd` がないため、次の `SessionStart` がこの時間以上アイドルな会話をコミットします（掃除は 10 分に 1 回まで）。 |
-| `OPENVIKING_IDLE_SWEEP` | `true` | `false` にすると `SessionStart` からのアイドル掃除を止めます。 |
+| `OPENVIKING_CAPTURE_MODE` | `semantic` | `semantic` は完了したすべてのターンをキャプチャします。`keyword` は、バッチ内のユーザーの発言が何かを覚えておくよう求めているか、好み・決定・個人的な事実を述べている場合にのみ、そのバッチをキャプチャします（判定には上流のトリガー一覧を使い、英語と中国語に対応します）。 |
+| `OPENVIKING_CAPTURE_ASSISTANT_TURNS` | `true` | `false` にすると、回答やツール呼び出しを含めず、ユーザーのメッセージだけをキャプチャします。 |
+| `OPENVIKING_COMMIT_TOKEN_THRESHOLD` | `100000` | 未コミット token がこの値に達したセッションをサーバーがコミットします（`1000`–`1000000`）。OpenViking 0.5.8 以降の上流プラグインと同様に、セッションの `auto_commit_policy.pending_token_threshold` として送信します。リポジトリでは `capture.commit_token_threshold` を設定できます。 |
+| `OPENVIKING_COMMIT_IDLE_SECONDS` | `1800` | この時間アイドル状態が続いたセッションをサーバーがコミットします（`0` で無効。`300` 未満の値は `300` として扱います）。サーバーの `ov.conf` で `memory.session_auto_commit.enabled` を有効にする必要があります。`OPENVIKING_AGY_IDLE_TTL_MS` も引き続きフォールバックとして読み込みます。 |
+| `OPENVIKING_COMMIT_EVERY_TURNS` | *(未設定)* | 任意の追加条件で、ポリシーの `message_count_threshold` として送信します（`1`–`1000`）。 |
+| `OPENVIKING_IDLE_SWEEP` | `true` | `false` にすると `SessionStart` からのアイドル掃除（オフラインキューの再送、フォールバックとしてのアイドル時のコミット、古い状態の削除）を止めます。 |
+| `OPENVIKING_SKIP_SUBAGENT_SESSIONS` | `false` | agy のサブエージェントの会話をキャプチャしません。既定では、Claude Code プラグインと同様に、各サブエージェントを独立したセッション（`agy-<subagent id>`）としてキャプチャします。公式の Antigravity 連携はサブエージェントの会話をキャプチャしません。 |
 | `OPENVIKING_AUTO_COMMIT_ON_COMPACT` | `true` | agy が会話を圧縮（compact）したときに、セッションをコミットします。 |
 | `OPENVIKING_RESUME_ARCHIVE_INJECT` | `false` | `/compact` の後に注入するコンテキストへ、最新のセッションアーカイブの概要を追加します。 |
 | `OPENVIKING_RESUME_ARCHIVE_TOKEN_BUDGET` / `OPENVIKING_RESUME_ARCHIVE_MAX_CHARS` | `32000` / `6000` | そのアーカイブ概要のサイズ上限。 |

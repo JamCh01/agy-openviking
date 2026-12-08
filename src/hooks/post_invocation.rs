@@ -34,7 +34,9 @@ pub fn run_sync(raw_stdin: &str) -> InjectOutput {
     else {
         return InjectOutput::empty();
     };
-    if cfg.is_bypassed(Some(conversation_id), parsed.common.effective_workspace()) {
+    if cfg.is_bypassed(Some(conversation_id), parsed.common.effective_workspace())
+        || parsed.common.is_subagent()
+    {
         return InjectOutput::empty();
     }
     let Some(path) = parsed.common.transcript_path.as_deref() else {
