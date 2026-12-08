@@ -448,26 +448,13 @@ fn leaf_entries(parent: &str, entries: Vec<OvFsEntry>) -> Vec<Entry> {
 }
 
 /// Servers without `GET /api/v1/skills` still answer a listing of both skill roots.
-async fn fetch_skills(client: &OvClient) -> Vec<OvSkillItem> {
-    if let Ok(skills) = client
-        .list_skills(SKILL_NODE_LIMIT, PER_REQUEST_TIMEOUT)
-        .await
-    {
+async fn fetch_skills(client: &OvClient, timeout: Duration) -> Vec<OvSkillItem> {
+    if let Ok(skills) = client.list_skills(SKILL_NODE_LIMIT, timeout).await {
         return skills;
     }
     let (own, shared) = tokio::join!(
-        client.list_entries(
-            "viking://~/skills",
-            false,
-            LEGACY_SKILL_LIMIT,
-            PER_REQUEST_TIMEOUT
-        ),
-        client.list_entries(
-            SHARED_SKILLS_ROOT,
-            false,
-            LEGACY_SKILL_LIMIT,
-            PER_REQUEST_TIMEOUT
-        ),
+        client.list_entries("viking://~/skills", false, LEGACY_SKILL_LIMIT, timeout),
+        client.list_entries(SHARED_SKILLS_ROOT, false, LEGACY_SKILL_LIMIT, timeout),
     );
     [("viking://~/skills", own), (SHARED_SKILLS_ROOT, shared)]
         .into_iter()
@@ -491,7 +478,11 @@ async fn fetch_skills(client: &OvClient) -> Vec<OvSkillItem> {
 
 /// Profiles, memory index and skills catalog for the current user and workspace peer, or
 /// `None` when the server holds none of them.
-pub async fn build(client: &OvClient, cfg: &ResolvedConfig) -> Option<StartupBlock> {
+pub async fn build(
+    client: &OvClient,
+    cfg: &ResolvedConfig,
+    timeout: Duration,
+) -> Option<StartupBlock> {
     if !cfg.inject_startup_memories {
         return None;
     }
@@ -511,9 +502,9 @@ pub async fn build(client: &OvClient, cfg: &ResolvedConfig) -> Option<StartupBlo
         );
         async move {
             tokio::join!(
-                client.read_profile(&profile, PER_REQUEST_TIMEOUT),
-                client.list_entries(&pref, true, MEMORY_NODE_LIMIT, PER_REQUEST_TIMEOUT),
-                client.list_entries(&ent, true, MEMORY_NODE_LIMIT, PER_REQUEST_TIMEOUT),
+                client.read_profile(&profile, timeout),
+                client.list_entries(&pref, true, MEMORY_NODE_LIMIT, timeout),
+                client.list_entries(&ent, true, MEMORY_NODE_LIMIT, timeout),
             )
         }
     };
@@ -529,7 +520,7 @@ pub async fn build(client: &OvClient, cfg: &ResolvedConfig) -> Option<StartupBlo
         },
         async {
             if skill_budget > 0 {
-                fetch_skills(client).await
+                fetch_skills(client, timeout).await
             } else {
                 Vec::new()
             }

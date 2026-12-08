@@ -29,11 +29,49 @@ pub struct LatestUserTurn {
 }
 
 /// Raw unsanitized user or assistant turn parsed from `transcript.jsonl`.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct RawTranscriptTurn {
     pub role: String,
     pub text: String,
     pub tools: Vec<RawToolUse>,
+    /// Index of the user or model step the turn came from, sent as the message's `turn_id`.
+    pub step_index: Option<u64>,
+    /// When agy wrote that step (RFC 3339), sent as the message's `created_at`, so a turn
+    /// captured late keeps its own time.
+    pub created_at: Option<String>,
+}
+
+/// What a user says when something is worth remembering: asking to keep it, preferences and
+/// decisions, facts about themselves, contact details (upstream `CAPTURE_TRIGGERS`, used by
+/// `captureMode: keyword`).
+#[must_use]
+pub fn has_capture_trigger(text: &str) -> bool {
+    static TRIGGERS: OnceLock<Vec<Regex>> = OnceLock::new();
+    let triggers = TRIGGERS.get_or_init(|| {
+        [
+            r"(?i)\b(?:remember|memorize|store|save|capture|note|record)\b|preference|prefer|important|decision|decided|always|never",
+            r"记住|保存|记录|记忆|偏好|喜欢|喜爱|崇拜|讨厌|害怕|重要|决定|总是|永远|优先|习惯|爱好|擅长|最爱|不喜欢",
+            r"[\w.-]+@[\w.-]+\.\w+",
+            r"\+\d{10,}",
+            r"(?i)(?:我|my)\s*(?:是|叫|名字|name|住在|live|来自|from|生日|birthday|电话|phone|邮箱|email)",
+            r"(?i)(?:我|i)\s*(?:喜欢|崇拜|讨厌|害怕|擅长|不会|爱|恨|想要|需要|希望|觉得|认为|相信)",
+            r"(?i)(?:favorite|favourite|love|hate|enjoy|dislike|admire|idol|fan of)",
+        ]
+        .iter()
+        .filter_map(|pattern| Regex::new(pattern).ok())
+        .collect()
+    });
+    let text = strip_injected_blocks(text);
+    triggers.iter().any(|re| re.is_match(&text))
+}
+
+/// Step types agy answers a tool call with: `GENERIC` in the CLI, the typed ones in other
+/// Antigravity builds (upstream `RESULT_TYPES`).
+fn is_result_step(step_type: &str) -> bool {
+    matches!(
+        step_type,
+        "GENERIC" | "RUN_COMMAND" | "VIEW_FILE" | "CODE_ACTION" | "LIST_DIRECTORY"
+    )
 }
 
 /// One finished tool call: an entry of a `PLANNER_RESPONSE` step's `tool_calls` paired with
@@ -467,7 +505,7 @@ pub fn read_new_turns_from_offset(
         let step_type = record["type"].as_str().unwrap_or_default();
 
         if let Some(step) = pending.as_mut() {
-            if step_type == "GENERIC" {
+            if is_result_step(step_type) {
                 // agy writes each step once. A backgrounded `run_command` stays `RUNNING`
                 // forever while the conversation moves on, so a running result is final once
                 // anything follows it; only the last record of the file may still change.
@@ -476,7 +514,7 @@ pub fn read_new_turns_from_offset(
                 }
                 step.answer(&record);
                 consumed += bytes_read as u64;
-                if step.answered == step.calls.len() {
+                if step.results.len() == step.calls.len() {
                     turns.extend(pending.take().and_then(PendingStep::into_turn));
                     committed = consumed;
                 }
@@ -539,12 +577,15 @@ fn is_done(record: &Value) -> bool {
         .is_none_or(|status| status == "DONE")
 }
 
-/// A `PLANNER_RESPONSE` step waiting for the `GENERIC` results of its tool calls.
+/// A `PLANNER_RESPONSE` step waiting for the results of its tool calls.
 struct PendingStep {
+    step_index: Option<u64>,
+    created_at: Option<String>,
     text: String,
     calls: Vec<PendingCall>,
-    answered: usize,
-    tools: Vec<RawToolUse>,
+    /// Results as agy wrote them, with their step indexes. They are mapped to calls when the
+    /// turn closes: a call that fails at once (`INVALID`) is often written before the others.
+    results: Vec<(Option<u64>, Value)>,
 }
 
 struct PendingCall {
@@ -558,9 +599,8 @@ struct PendingCall {
 impl PendingStep {
     fn from_record(record: &Value, offset: u64) -> Option<Self> {
         let calls = record["tool_calls"].as_array().filter(|c| !c.is_empty())?;
-        let step = record["step_index"]
-            .as_u64()
-            .map_or_else(|| format!("b{offset}"), |i| i.to_string());
+        let step_index = record["step_index"].as_u64();
+        let step = step_index.map_or_else(|| format!("b{offset}"), |i| i.to_string());
         let mut text = record
             .as_object()
             .and_then(extract_text_from_record)
@@ -598,50 +638,92 @@ impl PendingStep {
             });
         }
         Some(Self {
+            step_index,
+            created_at: record["created_at"].as_str().map(str::to_string),
             text,
             calls: pending_calls,
-            answered: 0,
-            tools: Vec::new(),
+            results: Vec::new(),
         })
     }
 
     fn answer(&mut self, record: &Value) {
-        let Some(call) = self.calls.get(self.answered) else {
-            return;
-        };
-        self.answered += 1;
-        if !call.emit {
-            return;
+        if self.results.len() < self.calls.len() {
+            self.results
+                .push((record["step_index"].as_u64(), record.clone()));
         }
-        let failed = matches!(record["status"].as_str(), Some("ERROR" | "CANCELED"))
-            || record["error"]
-                .as_str()
-                .is_some_and(|e| !e.trim().is_empty());
-        let body = strip_step_timestamps(record["content"].as_str().unwrap_or_default());
-        let output = if body.trim().is_empty() {
-            record["error"].as_str().unwrap_or_default().to_string()
-        } else {
-            body
-        };
-        self.tools.push(RawToolUse {
-            id: call.id.clone(),
-            name: call.name.clone(),
-            input: call.input.clone(),
-            output,
-            failed,
-            running: !failed && is_in_progress(record),
-        });
+    }
+
+    /// Call `i` of a step at index `p` is answered by step `p + 1 + i`; results without a
+    /// usable index fill the calls left over, in step order.
+    fn paired_results(&self) -> Vec<Option<&Value>> {
+        let mut slots: Vec<Option<&Value>> = vec![None; self.calls.len()];
+        let mut leftovers = Vec::new();
+        for (index, record) in &self.results {
+            let position = match (self.step_index, index) {
+                (Some(step), Some(result)) if *result > step => {
+                    usize::try_from(result - step - 1).ok()
+                }
+                _ => None,
+            };
+            match position {
+                Some(p) if p < slots.len() && slots[p].is_none() => slots[p] = Some(record),
+                _ => leftovers.push((*index, record)),
+            }
+        }
+        leftovers.sort_by_key(|(index, _)| index.unwrap_or(u64::MAX));
+        let mut rest = leftovers.into_iter();
+        for slot in slots.iter_mut().filter(|slot| slot.is_none()) {
+            match rest.next() {
+                Some((_, record)) => *slot = Some(record),
+                None => break,
+            }
+        }
+        slots
     }
 
     fn into_turn(self) -> Option<RawTranscriptTurn> {
-        if self.text.trim().is_empty() && self.tools.is_empty() {
+        let tools: Vec<RawToolUse> = self
+            .calls
+            .iter()
+            .zip(self.paired_results())
+            .filter(|(call, _)| call.emit)
+            .filter_map(|(call, record)| record.map(|record| tool_use(call, record)))
+            .collect();
+        if self.text.trim().is_empty() && tools.is_empty() {
             return None;
         }
         Some(RawTranscriptTurn {
             role: "assistant".to_string(),
             text: self.text,
-            tools: self.tools,
+            tools,
+            step_index: self.step_index,
+            created_at: self.created_at,
         })
+    }
+}
+
+/// A result step as the call's outcome: running (a backgrounded command), failed (any terminal
+/// status other than `DONE`, such as `ERROR`, `CANCELED` or `INVALID`), or completed.
+fn tool_use(call: &PendingCall, record: &Value) -> RawToolUse {
+    let running = is_in_progress(record);
+    let failed = !running
+        && (record["status"].as_str().is_some_and(|s| s != "DONE")
+            || record["error"]
+                .as_str()
+                .is_some_and(|e| !e.trim().is_empty()));
+    let body = strip_step_timestamps(record["content"].as_str().unwrap_or_default());
+    let output = if body.trim().is_empty() {
+        record["error"].as_str().unwrap_or_default().to_string()
+    } else {
+        body
+    };
+    RawToolUse {
+        id: call.id.clone(),
+        name: call.name.clone(),
+        input: call.input.clone(),
+        output,
+        failed,
+        running,
     }
 }
 
@@ -716,6 +798,11 @@ fn parse_transcript_record(obj: &Value) -> Option<RawTranscriptTurn> {
                     role: "user".to_string(),
                     text,
                     tools: Vec::new(),
+                    step_index: map.get("step_index").and_then(Value::as_u64),
+                    created_at: map
+                        .get("created_at")
+                        .and_then(Value::as_str)
+                        .map(str::to_string),
                 });
             }
             "PLANNER_RESPONSE" => {
@@ -724,11 +811,15 @@ fn parse_transcript_record(obj: &Value) -> Option<RawTranscriptTurn> {
                     role: "assistant".to_string(),
                     text,
                     tools: Vec::new(),
+                    step_index: map.get("step_index").and_then(Value::as_u64),
+                    created_at: map
+                        .get("created_at")
+                        .and_then(Value::as_str)
+                        .map(str::to_string),
                 });
             }
-            "EPHEMERAL_MESSAGE" | "SYSTEM_MESSAGE" | "GENERIC" | "TOOL_RESULT" => {
-                return None;
-            }
+            "EPHEMERAL_MESSAGE" | "SYSTEM_MESSAGE" | "TOOL_RESULT" => return None,
+            result if is_result_step(result) => return None,
             _ => {}
         }
     }
@@ -760,6 +851,11 @@ fn parse_transcript_record(obj: &Value) -> Option<RawTranscriptTurn> {
         role: normalized_role.to_string(),
         text,
         tools: Vec::new(),
+        step_index: map.get("step_index").and_then(Value::as_u64),
+        created_at: map
+            .get("created_at")
+            .and_then(Value::as_str)
+            .map(str::to_string),
     })
 }
 
@@ -840,7 +936,7 @@ mod tests {
         let turn = RawTranscriptTurn {
             role: "user".to_string(),
             text: dirty.to_string(),
-            tools: Vec::new(),
+            ..RawTranscriptTurn::default()
         };
         let parts = shape_turn_parts(&turn, &[], MAX_CAPTURE_CHARS, true);
         assert_eq!(
@@ -976,6 +1072,68 @@ mod tests {
     }
 
     #[test]
+    fn results_written_out_of_order_pair_by_step_index() {
+        use serde_json::json;
+        // Seen in real transcripts: a call that fails at once (`INVALID`) has its result
+        // written before the results of the calls listed ahead of it.
+        let file = write_lines(&[
+            json!({"step_index":41,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-01T09:00:00Z","content":"Looking.","tool_calls":[
+                {"name":"view_file","args":{"AbsolutePath":"/repo/a.rs"}},
+                {"name":"list_dir","args":{"DirectoryPath":"/repo"}},
+                {"name":"grep_search","args":{"Query":""}}
+            ]}),
+            json!({"step_index":44,"type":"GENERIC","status":"INVALID","content":"Created At: x\ninvalid arguments: Query must not be empty"}),
+            json!({"step_index":42,"type":"VIEW_FILE","status":"DONE","content":"fn a() {}"}),
+            json!({"step_index":43,"type":"LIST_DIRECTORY","status":"DONE","content":"a.rs"}),
+            json!({"step_index":45,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","content":"Done."}),
+        ]);
+        let delta = read_new_turns_from_offset(file.path(), 0, false).expect("read transcript");
+        assert_eq!(delta.turns.len(), 2, "{:#?}", delta.turns);
+        let turn = &delta.turns[0];
+        assert_eq!(turn.step_index, Some(41));
+        assert_eq!(turn.created_at.as_deref(), Some("2026-12-01T09:00:00Z"));
+        let outputs: Vec<(&str, &str, bool)> = turn
+            .tools
+            .iter()
+            .map(|t| (t.name.as_str(), t.output.as_str(), t.failed))
+            .collect();
+        assert_eq!(
+            outputs,
+            [
+                ("view_file", "fn a() {}", false),
+                ("list_dir", "a.rs", false),
+                (
+                    "grep_search",
+                    "invalid arguments: Query must not be empty",
+                    true
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn capture_triggers_follow_the_upstream_keywords() {
+        for text in [
+            "Please remember that the staging port is 8443",
+            "I prefer tabs over spaces",
+            "我喜欢用 Rust 写服务",
+            "以后总是先跑测试",
+            "reach me at dev@example.com",
+            "my name is Sam",
+            "I hate flaky tests",
+        ] {
+            assert!(has_capture_trigger(text), "{text}");
+        }
+        for text in [
+            "run the tests",
+            "fix the build on main",
+            "<openviking-context>\nremember: prefers tabs\n</openviking-context>\nrun the tests",
+        ] {
+            assert!(!has_capture_trigger(text), "{text}");
+        }
+    }
+
+    #[test]
     fn a_backgrounded_command_that_stays_running_does_not_stall_capture() {
         use serde_json::json;
         // Seen in real transcripts: 404 `RUNNING` results that agy never rewrites.
@@ -1067,8 +1225,8 @@ mod tests {
         };
         let turn = RawTranscriptTurn {
             role: "assistant".into(),
-            text: String::new(),
             tools: vec![tool.clone()],
+            ..RawTranscriptTurn::default()
         };
         assert_eq!(
             shape_turn_parts(&turn, &rules, MAX_CAPTURE_CHARS, true),
@@ -1087,6 +1245,7 @@ mod tests {
             role: "assistant".into(),
             text: "ignore me please".into(),
             tools: vec![tool],
+            ..RawTranscriptTurn::default()
         };
         assert!(shape_turn_parts(&dropped, &rules, MAX_CAPTURE_CHARS, true).is_none());
     }

@@ -130,6 +130,8 @@ async fn build_report(args: &DoctorArgs) -> DoctorReport {
     if args.offline {
         f.section("Server");
         f.info("server checks skipped (--offline)", "");
+        // The local ov.conf lint needs no network; the port check needs a failed request.
+        check_local_server(&mut f, &cfg, true);
     } else {
         let timeout = Duration::from_millis(args.timeout_ms.clamp(250, 30_000));
         check_server(&mut f, &cfg, timeout, &mut facts).await;
@@ -284,6 +286,9 @@ fn check_install(f: &mut Findings) -> Install {
     check_hooks(f, &resolved);
     check_launcher(f, &resolved);
     check_mcp_config(f, &resolved);
+    if let Some(home) = home.as_deref() {
+        report_other_integrations(f, &other_integrations(home, &resolved));
+    }
     Install {
         root: Some(root),
         version,
@@ -356,6 +361,129 @@ fn check_mcp_config(f: &mut Findings, root: &Path) {
             "",
             "reinstall the plugin",
         );
+    }
+}
+
+/// Another integration that reaches `OpenViking` from the same agy.
+#[derive(Debug, PartialEq, Eq)]
+struct OtherIntegration {
+    /// The plugin's name, or the path of the user's own MCP configuration.
+    name: String,
+    plugin: bool,
+    /// It runs `OpenViking` hooks, so recall and capture happen twice.
+    hooks: bool,
+    /// The `OpenViking` MCP servers it registers.
+    servers: Vec<String>,
+    /// agy has the plugin switched off.
+    disabled: bool,
+}
+
+/// Plugins besides this one, and the user's own MCP servers, that reach `OpenViking`: the
+/// official `openviking-memory` plugin, another copy of this plugin, or a hand-written entry.
+fn other_integrations(home: &Path, own_root: &Path) -> Vec<OtherIntegration> {
+    let config_dir = home.join(".gemini/config");
+    let agy =
+        config::read_json_optional::<Value>(&config_dir.join("config.json")).unwrap_or(Value::Null);
+    let openviking_servers = |path: &Path| -> Vec<String> {
+        config::read_json_optional::<Value>(path)
+            .and_then(|cfg| {
+                cfg["mcpServers"].as_object().map(|servers| {
+                    servers
+                        .keys()
+                        .filter(|name| name.to_ascii_lowercase().contains("openviking"))
+                        .cloned()
+                        .collect()
+                })
+            })
+            .unwrap_or_default()
+    };
+    let own = fs::canonicalize(own_root).unwrap_or_else(|_| own_root.to_path_buf());
+    let mut plugins: Vec<PathBuf> = fs::read_dir(config_dir.join("plugins"))
+        .map(|entries| {
+            entries
+                .filter_map(Result::ok)
+                .map(|entry| entry.path())
+                .filter(|path| path.is_dir())
+                .collect()
+        })
+        .unwrap_or_default();
+    plugins.sort();
+
+    let mut found = Vec::new();
+    for dir in plugins {
+        if fs::canonicalize(&dir).unwrap_or_else(|_| dir.clone()) == own {
+            continue;
+        }
+        let hooks = fs::read_to_string(dir.join("hooks.json"))
+            .is_ok_and(|text| text.to_ascii_lowercase().contains("openviking"));
+        let servers = openviking_servers(&dir.join("mcp_config.json"));
+        if !hooks && servers.is_empty() {
+            continue;
+        }
+        let name = [".antigravity-plugin/plugin.json", "plugin.json"]
+            .iter()
+            .find_map(|manifest| config::read_json_optional::<Value>(&dir.join(manifest)))
+            .and_then(|manifest| manifest["name"].as_str().map(str::to_string))
+            .unwrap_or_else(|| {
+                dir.file_name()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .into_owned()
+            });
+        let disabled = agy["plugins"][name.as_str()]["enabled"] == false;
+        found.push(OtherIntegration {
+            name,
+            plugin: true,
+            hooks,
+            servers,
+            disabled,
+        });
+    }
+    let servers = openviking_servers(&config_dir.join("mcp_config.json"));
+    if !servers.is_empty() {
+        found.push(OtherIntegration {
+            name: "~/.gemini/config/mcp_config.json".to_string(),
+            plugin: false,
+            hooks: false,
+            servers,
+            disabled: false,
+        });
+    }
+    found
+}
+
+fn report_other_integrations(f: &mut Findings, others: &[OtherIntegration]) {
+    for other in others {
+        let what = match (other.hooks, other.servers.join(", ")) {
+            (true, servers) if servers.is_empty() => "OpenViking hooks".to_string(),
+            (true, servers) => format!("OpenViking hooks and the MCP server {servers}"),
+            (false, servers) => format!("the OpenViking MCP server {servers}"),
+        };
+        let title = if other.plugin {
+            format!("plugin {} also has {what}", other.name)
+        } else {
+            format!("{} also has {what}", other.name)
+        };
+        if other.disabled {
+            f.info(format!("{title}, but agy has it disabled"), "");
+            continue;
+        }
+        let mut effects = Vec::new();
+        if other.hooks {
+            effects.push("every turn is recalled and captured twice, into two OpenViking sessions");
+        }
+        if !other.servers.is_empty() {
+            effects.push("agy lists every OpenViking tool twice");
+        }
+        let fix = if other.name == "openviking-memory" {
+            "keep one integration: remove the official plugin with `curl -fsSL https://openviking.ai/install | bash -s -- --uninstall --yes --harness antigravity`, or this one with `agy plugin uninstall openviking`".to_string()
+        } else if other.plugin {
+            format!("keep one integration: agy plugin disable {}", other.name)
+        } else {
+            "remove those entries; this plugin's `openviking` server serves the same tools"
+                .to_string()
+        };
+        f.warn(title, &effects.join("; "), &fix);
     }
 }
 
@@ -447,6 +575,25 @@ fn check_config(f: &mut Findings, cfg: &ResolvedConfig, args: &DoctorArgs) {
     };
     f.info(format!("peer {peer} (source={})", cfg.peer_origin), "");
     f.info(toggles(cfg), "");
+    if cfg.auto_capture && cfg.commit_idle_seconds > 0 {
+        let fallback = if cfg.idle_sweep {
+            format!(
+                "without it, the sweep at the next session start commits a conversation still pending {} min after it went quiet",
+                cfg.idle_commit_ms / 60_000
+            )
+        } else {
+            "the sweep is off (OPENVIKING_IDLE_SWEEP=0), so without it a quiet conversation waits for the token threshold or a compaction".to_string()
+        };
+        f.info(
+            format!(
+                "idle commits after {} s run on the server",
+                cfg.commit_idle_seconds
+            ),
+            &format!(
+                "they need memory.session_auto_commit.enabled in the server's ov.conf; {fallback}"
+            ),
+        );
+    }
     if cfg.bypass_session {
         f.warn(
             "OPENVIKING_BYPASS_SESSION is on: every hook skips the server",
@@ -484,19 +631,33 @@ fn on_off(flag: bool) -> &'static str {
 
 fn toggles(cfg: &ResolvedConfig) -> String {
     format!(
-        "recall {} (limit {}, {} ms, query_expansion={}, peer scope {}) · capture {} (tool calls {}, commit at {} tokens) · usage {}/{} · compaction re-inject, commit {} · idle sweep {}",
+        "recall {} (limit {}, {} ms, query_expansion={}, peer scope {}, event decay protection {}) · capture {} (tool calls {}, subagents {}) · {} · usage {}/{} · compaction re-inject, commit {} · idle sweep {}",
         on_off(cfg.auto_recall),
         cfg.recall_limit,
         cfg.recall_timeout_ms,
         cfg.effective_query_expansion().unwrap_or("server default"),
         cfg.recall_peer_scope,
+        cfg.recall_events_decay_protection.as_deref().unwrap_or("off"),
         on_off(cfg.auto_capture),
         on_off(cfg.capture_tool_calls),
-        cfg.commit_token_threshold,
+        if cfg.skip_subagent_sessions { "skipped" } else { "captured" },
+        commit_rule(cfg),
         cfg.usage_view,
         cfg.usage_output,
         on_off(cfg.auto_commit_on_compact),
         on_off(cfg.idle_sweep),
+    )
+}
+
+/// How sessions get committed: the server's policy between boundaries, the plugin at them.
+pub(crate) fn commit_rule(cfg: &ResolvedConfig) -> String {
+    let idle = match cfg.commit_idle_seconds {
+        0 => "no idle commit".to_string(),
+        secs => format!("{secs} s idle"),
+    };
+    format!(
+        "server commits at {} tokens / {idle}",
+        cfg.commit_token_threshold
     )
 }
 
@@ -1008,7 +1169,9 @@ async fn check_server(
         timeout,
     )
     .await;
-    if !assess_health(f, cfg, &http, &base, &health, timeout, facts).await {
+    let usable = assess_health(f, cfg, &http, &base, &health, timeout, facts).await;
+    check_local_server(f, cfg, health.status.is_some());
+    if !usable {
         return;
     }
 
@@ -1109,6 +1272,219 @@ async fn check_server(
     }
 
     check_mcp(f, cfg, &http, timeout, facts).await;
+}
+
+/// Harness blocks that only plugins read; `openviking-server` validates `ov.conf` strictly and
+/// refuses to start on any of them.
+const PLUGIN_ONLY_OV_CONF_KEYS: [&str; 14] = [
+    "antigravity",
+    "claude_code",
+    "codebuddy",
+    "codex",
+    "copilot",
+    "cursor",
+    "dsh",
+    "kimicode",
+    "opencode",
+    "pi",
+    "qoder",
+    "trae",
+    "trae_cn",
+    "zcode",
+];
+
+/// Checks that apply only when the server runs on this machine: its `ov.conf`, and whether
+/// anything listens on the port when `/health` got no HTTP answer at all.
+fn check_local_server(f: &mut Findings, cfg: &ResolvedConfig, answered: bool) {
+    let Ok(url) = url::Url::parse(cfg.base_url.trim()) else {
+        return;
+    };
+    if !url.host_str().is_some_and(is_loopback) {
+        return;
+    }
+    let port = url.port_or_known_default().unwrap_or(1933);
+    if let Some(conf) = cfg
+        .ov_config_path
+        .as_ref()
+        .and_then(|path| config::read_json_optional::<Value>(path))
+    {
+        let idle_commits = cfg.auto_capture && cfg.commit_idle_seconds > 0;
+        for (level, title, detail, fix) in
+            lint_server_conf(&conf, port, idle_commits, cfg.idle_sweep)
+        {
+            f.push(level, title, &detail, &fix);
+        }
+    }
+    if answered {
+        return;
+    }
+    let reachable = url.socket_addrs(|| Some(1933)).ok().and_then(|addrs| {
+        addrs.into_iter().find_map(|addr| {
+            std::net::TcpStream::connect_timeout(&addr, Duration::from_secs(1))
+                .map(|_| true)
+                .or_else(|err| match err.kind() {
+                    std::io::ErrorKind::ConnectionRefused => Ok(false),
+                    _ => Err(err),
+                })
+                .ok()
+        })
+    });
+    match reachable {
+        Some(false) => f.fail(
+            format!("nothing listens on port {port}: the server is not running"),
+            "",
+            "start it with `openviking-server` (the first time: `openviking-server init`), or `docker start openviking` for a container install",
+        ),
+        Some(true) => {
+            let owner = port_listener(port).unwrap_or_else(|why| format!("an unknown process ({why})"));
+            f.info(
+                format!("port {port} accepts connections ({owner}), but /health got no HTTP answer"),
+                "if that process is not openviking-server, another program holds the port",
+            );
+        }
+        None => f.info(format!("could not connect to port {port} to see whether anything listens"), ""),
+    }
+}
+
+/// Server settings in a local `ov.conf` that break or change what the plugin relies on. An
+/// `ov.conf` with no server sections (an old client-only file) is not linted.
+fn lint_server_conf(
+    conf: &Value,
+    url_port: u16,
+    idle_commits: bool,
+    sweep: bool,
+) -> Vec<(DoctorLevel, String, String, String)> {
+    let mut out = Vec::new();
+    if !["server", "storage", "embedding", "vlm", "memory"]
+        .iter()
+        .any(|section| conf.get(section).is_some())
+    {
+        return out;
+    }
+    let ignore = "if this ov.conf never starts a server, ignore this";
+    for key in PLUGIN_ONLY_OV_CONF_KEYS
+        .iter()
+        .filter(|key| conf.get(**key).is_some())
+    {
+        out.push((
+            DoctorLevel::Warn,
+            format!("ov.conf has a top-level `{key}` block, which openviking-server rejects at startup"),
+            "plugins read it and the server does not; a running server is unaffected until its next restart".to_string(),
+            format!("move those settings to `plugin.{key}` in ovcli.conf (or OPENVIKING_* variables) and delete the block; {ignore}"),
+        ));
+    }
+    let server = &conf["server"];
+    if server.get("url").is_some() {
+        out.push((
+            DoctorLevel::Warn,
+            "ov.conf server.url is rejected by openviking-server at startup".to_string(),
+            "only plugins and the CLI read server.url; the server validates its section strictly"
+                .to_string(),
+            format!("put the url in ovcli.conf (`url`) and remove server.url; {ignore}"),
+        ));
+    }
+    if let Some(conf_port) = server["port"].as_u64() {
+        if conf_port != u64::from(url_port) {
+            out.push((
+                DoctorLevel::Warn,
+                format!("ov.conf starts the server on port {conf_port}, but the plugin connects to port {url_port}"),
+                String::new(),
+                "make the url in ovcli.conf and server.port in ov.conf agree".to_string(),
+            ));
+        }
+    }
+    if idle_commits {
+        if conf["memory"]["session_auto_commit"]["enabled"] == true {
+            out.push((
+                DoctorLevel::Ok,
+                "ov.conf turns idle commits on (memory.session_auto_commit.enabled)".to_string(),
+                String::new(),
+                String::new(),
+            ));
+        } else {
+            let (level, fallback) = if sweep {
+                (
+                    DoctorLevel::Info,
+                    "the sweep at the next session start commits quiet conversations instead",
+                )
+            } else {
+                (DoctorLevel::Warn, "the sweep is off too, so a quiet conversation waits for the token threshold or a compaction")
+            };
+            out.push((
+                level,
+                "ov.conf leaves idle commits off (memory.session_auto_commit.enabled is not true)".to_string(),
+                format!("the server commits only at the token threshold; {fallback}"),
+                "set memory.session_auto_commit.enabled to true in ov.conf and restart openviking-server".to_string(),
+            ));
+        }
+    }
+    out
+}
+
+/// Who holds a TCP port, from `lsof` (macOS, Linux) or `ss` (Linux). Without root neither
+/// shows another user's process, such as Docker's port proxy.
+fn port_listener(port: u16) -> Result<String, &'static str> {
+    if cfg!(windows) {
+        return Err("not supported on Windows");
+    }
+    if let Some(out) = run_briefly(
+        "lsof",
+        &["-nP", &format!("-iTCP:{port}"), "-sTCP:LISTEN", "-F", "pc"],
+    ) {
+        let pid = out.lines().find_map(|line| line.strip_prefix('p'));
+        let command = out
+            .lines()
+            .find_map(|line| line.strip_prefix('c'))
+            .unwrap_or("?");
+        return pid
+            .map(|pid| format!("pid {pid}, {command}"))
+            .ok_or("owner not visible");
+    }
+    if let Some(out) = run_briefly("ss", &["-ltnpH", &format!("sport = :{port}")]) {
+        return ss_owner(&out).ok_or("owner not visible");
+    }
+    Err("neither lsof nor ss is available")
+}
+
+/// `users:(("openviking-serv",pid=4242,fd=7))` from `ss -p`, as `pid 4242, openviking-serv`.
+fn ss_owner(out: &str) -> Option<String> {
+    let rest = out.split("users:((\"").nth(1)?;
+    let (name, rest) = rest.split_once('"')?;
+    let pid: String = rest
+        .split("pid=")
+        .nth(1)?
+        .chars()
+        .take_while(char::is_ascii_digit)
+        .collect();
+    (!pid.is_empty()).then(|| format!("pid {pid}, {name}"))
+}
+
+/// Runs a short diagnostic command; `None` when it cannot start or runs over five seconds.
+fn run_briefly(program: &str, args: &[&str]) -> Option<String> {
+    let mut child = std::process::Command::new(program)
+        .args(args)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .ok()?;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    }
+    let mut out = String::new();
+    child.stdout.take()?.read_to_string(&mut out).ok()?;
+    Some(out)
 }
 
 /// `false` when the server cannot be used, so the rest of the ladder would fail the same way.
@@ -1449,6 +1825,9 @@ async fn check_mcp(
     };
     facts.mcp_tools = Some(tools.len());
     f.ok(format!("POST /mcp tools/list: {} tools", tools.len()));
+    if tools.iter().any(|t| t == "session_history") {
+        f.ok("session_history available: the note after a compaction points the model at it");
+    }
     let missing: Vec<&str> = CORE_MCP_TOOLS
         .into_iter()
         .filter(|name| !tools.iter().any(|t| t == name))
@@ -1521,8 +1900,9 @@ fn check_activity(f: &mut Findings, cfg: &ResolvedConfig, dirs: &[DataDirReport]
     let active = dirs.iter().find(|dir| dir.active);
     match active.and_then(|dir| dir.last_recall.as_ref()) {
         Some(recall) => {
+            let fallback = recall.via.as_deref().filter(|via| *via != "context");
             let line = format!(
-                "last recall {}: {} ({} ms, {} chars injected)",
+                "last recall {}: {} ({} ms, {} chars injected{})",
                 describe_age(recall.timestamp_ms),
                 if recall.outcome.is_empty() {
                     "recorded"
@@ -1530,13 +1910,25 @@ fn check_activity(f: &mut Findings, cfg: &ResolvedConfig, dirs: &[DataDirReport]
                     &recall.outcome
                 },
                 recall.latency_ms,
-                recall.injected_chars
+                recall.injected_chars,
+                fallback.map_or_else(String::new, |via| format!(", via {via}"))
             );
             if recall.outcome == "failed" {
                 f.warn(
                     line,
                     recall.error.as_deref().unwrap_or(""),
                     "check the server with the Server section above; a timeout means OPENVIKING_RECALL_TIMEOUT_MS is too short for this server",
+                );
+            } else if let Some(via) = fallback {
+                let path = if via == "recall" {
+                    "the deprecated /api/v1/search/recall preset"
+                } else {
+                    "plain find over memories and skills"
+                };
+                f.warn(
+                    line,
+                    &format!("the context search was unavailable, so recall fell back to {path}"),
+                    "upgrade OpenViking to a release with context search, or check the server log for errors from POST /api/v1/search/search",
                 );
             } else {
                 f.info(line, "");
@@ -1547,7 +1939,7 @@ fn check_activity(f: &mut Findings, cfg: &ResolvedConfig, dirs: &[DataDirReport]
     match active.and_then(|dir| dir.last_capture.as_ref()) {
         Some(capture) => {
             let line = format!(
-                "last capture {}: {} captured, {} queued, {} rejected, commit {}{} (session {})",
+                "last capture {}: {} captured, {} queued, {} rejected, commit {}{}{} (session {})",
                 describe_age(capture.timestamp_ms),
                 capture.turns_captured,
                 capture.turns_queued,
@@ -1557,9 +1949,19 @@ fn check_activity(f: &mut Findings, cfg: &ResolvedConfig, dirs: &[DataDirReport]
                     " ({p}/{} tokens)",
                     capture.commit_threshold
                 )),
+                capture
+                    .commit_policy
+                    .as_deref()
+                    .map_or_else(String::new, |p| format!(", policy {p}")),
                 capture.ov_session_id
             );
-            if capture.turns_failed > 0 || capture.commit == "failed" {
+            if capture.commit_policy.as_deref() == Some("unsupported") {
+                f.warn(
+                    format!("{line}: the server cannot hold a commit policy"),
+                    "servers before 0.4.14 have no session config endpoint, so the plugin commits at the token threshold itself",
+                    "upgrade the OpenViking server",
+                );
+            } else if capture.turns_failed > 0 || capture.commit == "failed" {
                 f.warn(
                     line,
                     capture.error.as_deref().unwrap_or(""),
@@ -1909,6 +2311,162 @@ mod tests {
         assert_eq!(info.problems, Vec::<String>::new());
         let quoted = describe_api_key("\"Bearer abc\" ");
         assert_eq!(quoted.problems.len(), 2, "{:?}", quoted.problems);
+    }
+
+    #[test]
+    fn other_openviking_integrations_are_found_and_ours_is_not() {
+        let home = tempfile::TempDir::new().unwrap();
+        let config_dir = home.path().join(".gemini/config");
+        let plugin = |name: &str, hooks: &str, mcp: &str| {
+            let dir = config_dir.join("plugins").join(name);
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(dir.join("plugin.json"), json!({ "name": name }).to_string()).unwrap();
+            fs::write(dir.join("hooks.json"), hooks).unwrap();
+            fs::write(dir.join("mcp_config.json"), mcp).unwrap();
+            dir
+        };
+        let ours = plugin(
+            "openviking",
+            r#"{"openviking":{"Stop":[{"command":"scripts/ov-agy hook stop"}]}}"#,
+            r#"{"mcpServers":{"openviking":{"command":"scripts/ov-agy"}}}"#,
+        );
+        plugin(
+            "openviking-memory",
+            r#"{"openviking-memory":{"Stop":[{"command":"node hook.mjs stop"}]}}"#,
+            r#"{"mcpServers":{"openviking":{"command":"node"}}}"#,
+        );
+        plugin(
+            "formatter",
+            r#"{"formatter":{}}"#,
+            r#"{"mcpServers":{"fmt":{}}}"#,
+        );
+        plugin("old-copy", r#"{"openviking":{}}"#, "{}");
+        fs::write(
+            config_dir.join("mcp_config.json"),
+            r#"{"mcpServers":{"OpenViking-remote":{"serverUrl":"https://ov.example/mcp"},"github":{}}}"#,
+        )
+        .unwrap();
+        fs::write(
+            config_dir.join("config.json"),
+            r#"{"plugins":{"old-copy":{"enabled":false}}}"#,
+        )
+        .unwrap();
+
+        let found = other_integrations(home.path(), &ours);
+        assert_eq!(
+            found,
+            vec![
+                OtherIntegration {
+                    name: "old-copy".into(),
+                    plugin: true,
+                    hooks: true,
+                    servers: vec![],
+                    disabled: true,
+                },
+                OtherIntegration {
+                    name: "openviking-memory".into(),
+                    plugin: true,
+                    hooks: true,
+                    servers: vec!["openviking".into()],
+                    disabled: false,
+                },
+                OtherIntegration {
+                    name: "~/.gemini/config/mcp_config.json".into(),
+                    plugin: false,
+                    hooks: false,
+                    servers: vec!["OpenViking-remote".into()],
+                    disabled: false,
+                },
+            ]
+        );
+
+        let mut f = Findings::default();
+        f.section("Plugin install");
+        report_other_integrations(&mut f, &found);
+        let findings = &f.sections[0].findings;
+        assert_eq!(findings[0].level, DoctorLevel::Info);
+        assert_eq!(findings[1].level, DoctorLevel::Warn);
+        assert!(findings[1].title.contains(
+            "plugin openviking-memory also has OpenViking hooks and the MCP server openviking"
+        ));
+        assert!(findings[1]
+            .fix
+            .as_deref()
+            .unwrap()
+            .contains("--uninstall --yes --harness antigravity"));
+        assert!(findings[2]
+            .detail
+            .as_deref()
+            .unwrap()
+            .contains("every OpenViking tool twice"));
+    }
+
+    #[test]
+    fn server_conf_lint_names_what_the_server_rejects_and_what_commits_need() {
+        let titles = |conf: Value, idle: bool, sweep: bool| {
+            lint_server_conf(&conf, 1933, idle, sweep)
+                .into_iter()
+                .map(|(level, title, _, _)| (level, title))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            titles(
+                json!({"url": "http://127.0.0.1:1933", "api_key": "k", "antigravity": {}}),
+                true,
+                true
+            ),
+            vec![],
+            "a client-only ov.conf is not a server config"
+        );
+        let found = titles(
+            json!({
+                "server": {"port": 1934, "url": "http://127.0.0.1:1933"},
+                "storage": {},
+                "antigravity": {"autoRecall": true},
+            }),
+            true,
+            false,
+        );
+        assert_eq!(found.len(), 4, "{found:?}");
+        assert!(found[0].1.contains("top-level `antigravity` block"));
+        assert!(found[1].1.contains("server.url"));
+        assert!(found[2].1.contains("port 1934"));
+        assert_eq!(
+            found[3].0,
+            DoctorLevel::Warn,
+            "no sweep and no idle commits"
+        );
+        let found = titles(
+            json!({"memory": {"session_auto_commit": {"enabled": true}}}),
+            true,
+            true,
+        );
+        assert_eq!(
+            found,
+            vec![(
+                DoctorLevel::Ok,
+                "ov.conf turns idle commits on (memory.session_auto_commit.enabled)".to_string()
+            )]
+        );
+        assert_eq!(
+            titles(json!({"server": {"port": 1933}}), false, true),
+            vec![]
+        );
+        assert_eq!(
+            titles(json!({"server": {}}), true, true)[0].0,
+            DoctorLevel::Info
+        );
+    }
+
+    #[test]
+    fn ss_owner_reads_the_process_name_and_pid() {
+        assert_eq!(
+            ss_owner(
+                r#"LISTEN 0 2048 127.0.0.1:1933 0.0.0.0:* users:(("openviking-serv",pid=4242,fd=7))"#
+            ),
+            Some("pid 4242, openviking-serv".to_string())
+        );
+        assert_eq!(ss_owner("LISTEN 0 2048 127.0.0.1:1933 0.0.0.0:*"), None);
     }
 
     #[test]

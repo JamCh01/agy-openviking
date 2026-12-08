@@ -732,7 +732,12 @@ async fn forward_once(
         .filter(|s| !s.is_empty())
         .map(str::to_string);
 
-    if status.as_u16() == 404 && had_active_session {
+    // OpenViking answers an unknown session with 404, and some gateways with 400 (as the
+    // upstream proxy assumes); either way one re-initialize is worth a try.
+    if matches!(status.as_u16(), 400 | 404)
+        && had_active_session
+        && req_kind == RequestKind::Regular
+    {
         forwarded.outcome = UpstreamOutcome::NotFoundExpiredSession;
         return Ok(forwarded);
     }

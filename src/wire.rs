@@ -20,9 +20,27 @@ pub struct CommonHookInput {
 
     #[serde(default)]
     pub cwd: Option<String>,
+
+    /// The top-level conversation; agy 1.5.22+ runs hooks inside subagents too, where it
+    /// differs from `conversationId`.
+    #[serde(rename = "rootConversationId", default)]
+    pub root_conversation_id: Option<String>,
 }
 
 impl CommonHookInput {
+    /// Whether this hook runs inside an agy subagent rather than the conversation the user
+    /// is typing in.
+    #[must_use]
+    pub fn is_subagent(&self) -> bool {
+        let id = |v: &Option<String>| {
+            v.as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        };
+        matches!((id(&self.root_conversation_id), id(&self.conversation_id)), (Some(root), Some(own)) if root != own)
+    }
+
     /// Returns the primary workspace path from `workspacePaths[0]`, falling back to `cwd`.
     #[must_use]
     pub fn effective_workspace(&self) -> Option<&str> {
@@ -306,6 +324,9 @@ pub struct OvContextSearchRequest {
     /// `off` skips the server's query-expansion step, which a short hook budget cannot wait for.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub query_expansion: Option<String>,
+    /// Event memories keep their full score this long after their last update (`30d`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub events_time_decay_protection: Option<String>,
 }
 
 /// Fallback request body for `POST /api/v1/search/find` on legacy servers.
@@ -337,6 +358,25 @@ pub struct OvContextEntry {
     pub abstract_text: Option<String>,
     #[serde(default)]
     pub content: Option<String>,
+    /// The deprecated `/recall` preset names the category `type`.
+    #[serde(default, rename = "type")]
+    pub kind: Option<String>,
+    /// The deprecated `/recall` preset may carry a `summary` in place of `text`.
+    #[serde(default)]
+    pub summary: Option<String>,
+}
+
+/// Body of the deprecated `POST /api/v1/search/recall` preset, sent only when the server has
+/// no context search. Its request model forbids extra fields.
+#[derive(Debug, Clone, Serialize)]
+pub struct OvLegacyRecallRequest {
+    pub query: String,
+    pub quotas: Value,
+    pub max_chars: usize,
+    pub min_score: f64,
+    pub render: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub peer_scope: Option<String>,
 }
 
 /// Ranked hit item returned in `mode: "list"` or `find` responses.
@@ -354,6 +394,9 @@ pub struct OvMatchedItem {
     pub overview: Option<String>,
     #[serde(default)]
     pub content: Option<String>,
+    /// Relevance as the server ranked it; hits from several buckets are merged by it.
+    #[serde(default)]
+    pub score: Option<f64>,
 }
 
 /// Unified search result supporting both `mode: "context"` and `mode: "list"` payloads.
@@ -434,6 +477,12 @@ pub struct OvAddMessageRequest {
     pub parts: Vec<OvMessagePart>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub peer_id: Option<String>,
+    /// The agy step the message came from, so the server can tell one turn's messages apart.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn_id: Option<String>,
+    /// When agy wrote that step; a turn captured late keeps its own time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created_at: Option<String>,
 }
 
 /// Request body for `POST /api/v1/sessions/{session_id}/messages/batch` (at most 100).
@@ -465,6 +514,23 @@ pub struct OvSkillItem {
 pub struct OvSessionMeta {
     #[serde(default)]
     pub pending_tokens: Option<u64>,
+}
+
+/// The server-side commit rule a session carries (`auto_commit_policy`): the server checks the
+/// thresholds after every message write, and the idle timeout where its idle scheduler runs.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OvAutoCommitPolicy {
+    pub pending_token_threshold: u64,
+    pub message_count_threshold: u64,
+    pub idle_timeout_seconds: u64,
+    pub keep_recent_count: u64,
+    pub min_commit_interval_seconds: u64,
+}
+
+/// Request body for `PATCH /api/v1/sessions/{session_id}/config`.
+#[derive(Debug, Clone, Serialize)]
+pub struct OvSessionConfigRequest {
+    pub auto_commit_policy: OvAutoCommitPolicy,
 }
 
 /// Request body for `POST /api/v1/sessions`.
@@ -523,6 +589,17 @@ pub struct ConversationState {
     /// Turn whose source summary was already shown.
     #[serde(default)]
     pub usage_reported_turn: Option<u64>,
+    /// The auto-commit policy the server accepted for this session, as JSON; a changed
+    /// configuration sends it again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commit_policy: Option<String>,
+    /// The server has no session config endpoint (older than 0.4.14): the worker commits at
+    /// the token threshold itself.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub commit_policy_unsupported: bool,
+    /// Set for an agy subagent conversation: the conversation it belongs to.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub root_conversation_id: Option<String>,
 }
 
 impl ConversationState {
@@ -554,6 +631,9 @@ pub struct LastRecallSnapshot {
     pub injected_chars: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    /// The server path that answered: `context`, `recall` (the deprecated preset) or `find`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub via: Option<String>,
 }
 
 /// Outcome of the latest capture pass, written to `<plugin data>/last-capture.json`.
@@ -574,8 +654,13 @@ pub struct LastCaptureSnapshot {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pending_tokens: Option<u64>,
     pub commit_threshold: u64,
-    /// `committed`, `queued`, `failed`, or `pending` while below the threshold.
+    /// `committed`, `queued`, `failed`, `skipped` (the server had already committed), or
+    /// `pending`: the server commits by the session's policy.
     pub commit: String,
+    /// The session's auto-commit policy: `set`, `kept`, `unsupported` (an older server; the
+    /// worker commits at the threshold itself) or `failed`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commit_policy: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
 }

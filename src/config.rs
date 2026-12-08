@@ -21,11 +21,20 @@ pub const DEFAULT_RECALL_LIMIT: usize = 6;
 pub const DEFAULT_RECALL_DEDUP_TURNS: u32 = 5;
 pub const DEFAULT_SCORE_THRESHOLD: f64 = 0.35;
 pub const DEFAULT_MIN_QUERY_LENGTH: usize = 3;
-/// Matches Codex and Claude Code: commit once the server reports this many pending tokens.
-pub const DEFAULT_COMMIT_TOKEN_THRESHOLD: u64 = 20_000;
-/// Matches the Codex idle sweep: a conversation untouched this long is committed by the
-/// next `SessionStart`, since agy has no `SessionEnd`.
-pub const DEFAULT_IDLE_COMMIT_MS: u64 = 30 * 60 * 1000;
+/// Upstream default since `OpenViking` 0.5.8: the server commits a session once it holds this
+/// many pending tokens.
+pub const DEFAULT_COMMIT_TOKEN_THRESHOLD: u64 = 100_000;
+/// agy has no `SessionEnd`, so a conversation untouched this long is committed by the server's
+/// idle scheduler (upstream `commitIdleSeconds`).
+pub const DEFAULT_COMMIT_IDLE_SECONDS: u64 = 1_800;
+/// The shortest idle timeout the server accepts (`0` turns idle commits off).
+pub const MIN_COMMIT_IDLE_SECONDS: u64 = 300;
+/// How long past the server's idle window the sweep waits before committing a conversation
+/// itself: the server's idle scheduler scans every ten minutes at a bounded rate.
+pub const IDLE_FALLBACK_GRACE_SECONDS: u64 = 1_800;
+/// Recall keeps event memories at full score this long after their last update (upstream
+/// `recallEventsDecayProtection`).
+pub const DEFAULT_RECALL_EVENTS_DECAY_PROTECTION: &str = "30d";
 /// Guard against pathological tool payloads; the server externalizes large tool output.
 pub const DEFAULT_CAPTURE_TOOL_MAX_CHARS: usize = 1_000_000;
 /// Recall must fit in the `PreInvocation` hook without stalling every new prompt.
@@ -91,14 +100,33 @@ pub struct ResolvedConfig {
     pub capture_filters: Vec<String>,
     pub capture_tool_calls: bool,
     pub capture_tool_max_chars: usize,
+    /// The server commits a session holding this many pending tokens (the session's
+    /// `auto_commit_policy.pending_token_threshold`).
     pub commit_token_threshold: u64,
-    /// Optional message-count trigger; only used when set explicitly.
+    /// Optional message-count trigger, sent as the policy's `message_count_threshold`.
     pub commit_every_turns: Option<usize>,
+    /// The server commits a session idle this long (`0` turns idle commits off). Needs
+    /// `memory.session_auto_commit.enabled` on the server.
+    pub commit_idle_seconds: u64,
+    /// When the sweep commits an idle conversation the server has not committed itself:
+    /// `commit_idle_seconds` plus a grace period, or never when idle commits are off.
     pub idle_commit_ms: u64,
+    /// Capture of agy subagent conversations (hooks carry a `rootConversationId` of their own)
+    /// is skipped.
+    pub skip_subagent_sessions: bool,
+    /// `semantic` sends every finished turn; `keyword` sends a batch only when the user said
+    /// something worth remembering (upstream `captureMode`).
+    pub capture_mode: String,
+    /// `false` sends only what the user wrote: no assistant text, tool calls or results.
+    pub capture_assistant_turns: bool,
+    /// `events_time_decay_protection` for recall, e.g. `30d` or `12h`; `None` when `off`.
+    pub recall_events_decay_protection: Option<String>,
     /// Tokens for the startup profiles and memory index (upstream `profileTokenBudget`).
     pub profile_token_budget: usize,
     pub skill_catalog: bool,
     pub skill_catalog_token_budget: usize,
+    /// How long `SessionStart` waits for the server (upstream allows 25 s on agy).
+    pub session_start_timeout_ms: u64,
     /// UTF-8 cap on the startup block. The token budgets shrink to fit under it (about four
     /// bytes per token), so a large index is trimmed; if an estimate still overshoots, the
     /// index is dropped first, then the catalog.
@@ -701,9 +729,30 @@ impl ResolvedConfig {
             .or_else(|| layer_usize(&layers, &["commitEveryTurns"]))
             .map(|v| v.clamp(1, 1_000));
 
-        let idle_commit_ms = env_u64(env, "OPENVIKING_AGY_IDLE_TTL_MS")
-            .unwrap_or(DEFAULT_IDLE_COMMIT_MS)
-            .clamp(60_000, 7 * 24 * 60 * 60 * 1000);
+        // `OPENVIKING_AGY_IDLE_TTL_MS` predates the server-side idle commit and still counts.
+        let commit_idle_seconds = env_u64(env, "OPENVIKING_COMMIT_IDLE_SECONDS")
+            .or_else(|| layer_u64(&layers, &["commitIdleSeconds"]))
+            .or_else(|| env_u64(env, "OPENVIKING_AGY_IDLE_TTL_MS").map(|ms| ms / 1_000))
+            .unwrap_or(DEFAULT_COMMIT_IDLE_SECONDS);
+        let commit_idle_seconds = match commit_idle_seconds {
+            0 => 0,
+            secs => secs.clamp(MIN_COMMIT_IDLE_SECONDS, 7 * 24 * 60 * 60),
+        };
+        let idle_commit_ms = match commit_idle_seconds {
+            0 => u64::MAX,
+            secs => (secs + IDLE_FALLBACK_GRACE_SECONDS) * 1_000,
+        };
+        let skip_subagent_sessions = env_bool(env, "OPENVIKING_SKIP_SUBAGENT_SESSIONS")
+            .or_else(|| layer_bool(&layers, &["skipSubagentSessions"]))
+            .unwrap_or(false);
+        let capture_mode = env_non_empty(env, "OPENVIKING_CAPTURE_MODE")
+            .or_else(|| layer_str(&layers, &["captureMode"]))
+            .map(|v| v.trim().to_ascii_lowercase())
+            .filter(|v| v == "keyword")
+            .unwrap_or_else(|| "semantic".to_string());
+        let capture_assistant_turns = env_bool(env, "OPENVIKING_CAPTURE_ASSISTANT_TURNS")
+            .or_else(|| layer_bool(&layers, &["captureAssistantTurns"]))
+            .unwrap_or(true);
 
         let bypass_session = env_bool(env, "OPENVIKING_BYPASS_SESSION")
             .or_else(|| layer_bool(&layers, &["bypassSession"]))
@@ -730,6 +779,10 @@ impl ResolvedConfig {
             .or_else(|| layer_usize(&layers, &["skillCatalogTokenBudget"]))
             .unwrap_or(1_200)
             .min(20_000);
+        let session_start_timeout_ms = env_u64(env, "OPENVIKING_SESSION_START_TIMEOUT_MS")
+            .or_else(|| layer_u64(&layers, &["sessionStartTimeoutMs"]))
+            .unwrap_or(10_000)
+            .clamp(1_000, 28_000);
         let session_start_max_bytes = env_usize(env, "OPENVIKING_SESSION_START_MAX_BYTES")
             .or_else(|| layer_usize(&layers, &["sessionStartMaxBytes"]))
             .unwrap_or(9_500)
@@ -782,6 +835,12 @@ impl ResolvedConfig {
             .map(|v| v.trim().to_ascii_lowercase())
             .filter(|v| v == "auto" || v == "off");
 
+        let recall_events_decay_protection = parse_decay_protection(
+            env_non_empty(env, "OPENVIKING_RECALL_EVENTS_DECAY_PROTECTION")
+                .or_else(|| layer_str(&layers, &["recallEventsDecayProtection"])),
+            &mut warnings,
+        );
+
         Self {
             enabled,
             enabled_reason,
@@ -825,10 +884,16 @@ impl ResolvedConfig {
             capture_tool_max_chars,
             commit_token_threshold,
             commit_every_turns,
+            commit_idle_seconds,
             idle_commit_ms,
+            skip_subagent_sessions,
+            capture_mode,
+            capture_assistant_turns,
+            recall_events_decay_protection,
             profile_token_budget,
             skill_catalog,
             skill_catalog_token_budget,
+            session_start_timeout_ms,
             session_start_max_bytes,
             usage_view,
             usage_output,
@@ -965,6 +1030,30 @@ const RESERVED_HEADERS: &[&str] = &[
     "authorization",
     "x-api-key",
 ];
+
+/// `off` disables the protection; otherwise a whole number of days or hours, as the server
+/// accepts it (`30d`, `12h`). Anything else keeps the default and says so.
+fn parse_decay_protection(raw: Option<String>, warnings: &mut Vec<String>) -> Option<String> {
+    let Some(raw) = raw else {
+        return Some(DEFAULT_RECALL_EVENTS_DECAY_PROTECTION.to_string());
+    };
+    let value = raw.trim().to_ascii_lowercase();
+    if matches!(value.as_str(), "off" | "false" | "0" | "none") {
+        return None;
+    }
+    let valid = value.len() > 1
+        && value.ends_with(['d', 'h'])
+        && value[..value.len() - 1].bytes().all(|b| b.is_ascii_digit())
+        && value[..value.len() - 1].parse::<u32>().is_ok_and(|n| n > 0);
+    if valid {
+        Some(value)
+    } else {
+        warnings.push(format!(
+            "Ignored recallEventsDecayProtection {raw:?}: use off or a duration such as 30d or 12h. Using {DEFAULT_RECALL_EVENTS_DECAY_PROTECTION}."
+        ));
+        Some(DEFAULT_RECALL_EVENTS_DECAY_PROTECTION.to_string())
+    }
+}
 
 fn parse_extra_headers(raw: &str, warnings: &mut Vec<String>) -> Vec<(String, String)> {
     let Ok(Value::Object(map)) = serde_json::from_str::<Value>(raw) else {

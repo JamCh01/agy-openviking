@@ -82,6 +82,10 @@ pub struct WorkerArgs {
     /// of waiting for it; not a command-line flag.
     #[arg(skip)]
     pub from_sweep: bool,
+
+    /// The top-level conversation when this one is an agy subagent.
+    #[arg(long = "root-conversation-id")]
+    pub root_conversation_id: Option<String>,
 }
 
 /// Arguments for `ov-agy sweep`.

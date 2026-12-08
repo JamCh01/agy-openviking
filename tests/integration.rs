@@ -17,7 +17,7 @@ use axum::body::Body;
 use axum::extract::{Path as AxumPath, Query, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::{get, patch, post};
 use axum::{Json, Router};
 use serde_json::{json, Value};
 use tempfile::TempDir;
@@ -68,6 +68,13 @@ struct MockServerState {
     batch_calls: AtomicUsize,
     session_meta_enabled: AtomicBool,
     pending_tokens: AtomicUsize,
+    meta_requests: AtomicUsize,
+    /// `PATCH /api/v1/sessions/{id}/config` bodies, by session.
+    session_configs: Mutex<Vec<(String, Value)>>,
+    /// Answer the config endpoint with 404, as servers before 0.4.14 do.
+    session_config_missing: AtomicBool,
+    /// `/health` version; empty means the default mock version.
+    health_version: Mutex<String>,
     captured_messages: Mutex<Vec<CapturedSessionMessage>>,
     committed_sessions: Mutex<Vec<String>>,
     mcp_initialize_calls: AtomicUsize,
@@ -104,6 +111,10 @@ async fn spawn_mock_ov_server(state: Arc<MockServerState>) -> SpawnedServer {
             post(handle_batch_add_messages),
         )
         .route("/api/v1/sessions/{session_id}", get(handle_get_session))
+        .route(
+            "/api/v1/sessions/{session_id}/config",
+            patch(handle_session_config),
+        )
         .route(
             "/api/v1/sessions/{session_id}/commit",
             post(handle_commit_session),
@@ -164,10 +175,11 @@ async fn handle_health(
     headers: HeaderMap,
 ) -> impl IntoResponse {
     record_common_headers(&state, &headers);
+    let version = state.health_version.lock().unwrap().clone();
     Json(json!({
         "status": "ok",
         "healthy": true,
-        "version": "0.5.0-mock",
+        "version": if version.is_empty() { "0.5.0-mock".to_string() } else { version },
         "auth_mode": "api_key",
         "user_id": "alice"
     }))
@@ -343,10 +355,28 @@ async fn handle_batch_add_messages(
     Json(json!({"status": "ok", "result": {"added": messages.len()}})).into_response()
 }
 
+async fn handle_session_config(
+    State(state): State<Arc<MockServerState>>,
+    AxumPath(session_id): AxumPath<String>,
+    Json(body): Json<Value>,
+) -> Response {
+    if state.session_config_missing.load(Ordering::SeqCst) {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    state
+        .session_configs
+        .lock()
+        .unwrap()
+        .push((session_id.clone(), body.clone()));
+    Json(json!({"status": "ok", "result": {"session_id": session_id, "auto_commit_policy": body["auto_commit_policy"]}}))
+        .into_response()
+}
+
 async fn handle_get_session(
     State(state): State<Arc<MockServerState>>,
     AxumPath(session_id): AxumPath<String>,
 ) -> Response {
+    state.meta_requests.fetch_add(1, Ordering::SeqCst);
     if !state.session_meta_enabled.load(Ordering::SeqCst) {
         return StatusCode::NOT_FOUND.into_response();
     }
@@ -1228,14 +1258,17 @@ async fn test_4_worker_sanitization_and_offline_wal() {
         "new delta turn text mismatch"
     );
 
-    let commits = mock_state
-        .committed_sessions
-        .lock()
-        .expect("committed_sessions mutex should not be poisoned")
-        .clone();
+    // `OPENVIKING_COMMIT_EVERY_TURNS` is the server's message-count threshold now.
+    let configs = mock_state.session_configs.lock().unwrap().clone();
+    let policy = configs
+        .iter()
+        .find(|(session, _)| session == "agy-conv-wal-1")
+        .map(|(_, body)| body["auto_commit_policy"].clone())
+        .expect("the session's commit policy must be set once it exists");
+    assert_eq!(policy["message_count_threshold"], 2);
     assert!(
-        commits.contains(&"agy-conv-wal-1".to_string()),
-        "session commit must fire once uncommitted turns reach threshold"
+        mock_state.committed_sessions.lock().unwrap().is_empty(),
+        "between boundaries the server commits, not the plugin"
     );
     assert!(
         !wal_path.exists(),
@@ -2037,6 +2070,11 @@ async fn test_9_review_regressions_hooks_mcp_and_auth_wal() {
     let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let hooks_raw =
         fs::read_to_string(manifest_dir.join("hooks.json")).expect("hooks.json must be readable");
+    let hooks: Value = serde_json::from_str(&hooks_raw).expect("hooks.json must be JSON");
+    let matcher = hooks["openviking"]["PreToolUse"][0]["matcher"]
+        .as_str()
+        .expect("PreToolUse needs a matcher");
+    let matcher = regex::Regex::new(&format!("^(?:{matcher})$")).expect("matcher must compile");
     for required_tool in [
         "view_file",
         "read_file",
@@ -2045,13 +2083,21 @@ async fn test_9_review_regressions_hooks_mcp_and_auth_wal() {
         "replace_file_content",
         "multi_replace_file_content",
         "edit_file",
+        "sed_file",
+        "notebook_edit",
         "list_dir",
         "grep_search",
         "find_by_name",
     ] {
         assert!(
-            hooks_raw.contains(required_tool),
+            matcher.is_match(required_tool),
             "hooks.json PreToolUse matcher must cover {required_tool}"
+        );
+    }
+    for skipped in ["run_command", "call_mcp_tool", "command_status"] {
+        assert!(
+            !matcher.is_match(skipped),
+            "{skipped} needs no URI guard; the hook would only cost time"
         );
     }
 
@@ -2635,6 +2681,176 @@ async fn legacy_find_respects_scope_and_recovers_partial_results() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn recall_falls_back_to_the_legacy_preset_then_to_find() {
+    // Stage 0: the context search fails inside the server and `/recall` answers. Stage 1:
+    // `/recall` is gone too, so `find` answers. Stage 2: the context search rejects the request
+    // itself, which ends recall without touching the older paths.
+    let stage = Arc::new(AtomicUsize::new(0));
+    let recall_bodies = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let finds = Arc::new(AtomicUsize::new(0));
+    let app = Router::new()
+        .route(
+            "/api/v1/search/search",
+            post({
+                let stage = Arc::clone(&stage);
+                move || {
+                    let stage = stage.load(Ordering::SeqCst);
+                    async move {
+                        if stage == 2 {
+                            (
+                                StatusCode::BAD_REQUEST,
+                                Json(json!({"status": "error", "error": {"code": "INVALID_ARGUMENT", "message": "the embedding model rejected the query"}})),
+                            )
+                                .into_response()
+                        } else {
+                            (StatusCode::INTERNAL_SERVER_ERROR, "context assembly failed")
+                                .into_response()
+                        }
+                    }
+                }
+            }),
+        )
+        .route(
+            "/api/v1/search/recall",
+            post({
+                let stage = Arc::clone(&stage);
+                let bodies = Arc::clone(&recall_bodies);
+                move |Json(body): Json<Value>| {
+                    bodies.lock().unwrap().push(body);
+                    let stage = stage.load(Ordering::SeqCst);
+                    async move {
+                        if stage == 0 {
+                            Json(json!({"status": "ok", "result": {"rendered": "legacy recall note：上次决定改用 rustls 原生根证书"}}))
+                                .into_response()
+                        } else {
+                            StatusCode::NOT_FOUND.into_response()
+                        }
+                    }
+                }
+            }),
+        )
+        .route(
+            "/api/v1/search/find",
+            post({
+                let finds = Arc::clone(&finds);
+                move |Json(body): Json<Value>| {
+                    finds.fetch_add(1, Ordering::SeqCst);
+                    async move {
+                        let result = if body["target_uri"] == "viking://~/skills" {
+                            json!({"skills": [{"uri": "viking://user/alice/skills/notes", "context_type": "skill", "abstract": "Keeps notes", "score": 0.9}]})
+                        } else {
+                            json!({"memories": [{"uri": "viking://user/alice/memories/found", "context_type": "memory", "abstract": format!("find note {}", "长".repeat(600)), "score": 0.6}]})
+                        };
+                        Json(json!({"status": "ok", "result": result}))
+                    }
+                }
+            }),
+        );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let temp = TempDir::new().unwrap();
+    let paths = setup_test_ovcli(
+        temp.path(),
+        &format!("http://{}", listener.local_addr().unwrap()),
+        "key",
+    );
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let recall = |conversation: &str| {
+        run_hook_cmd(
+            &["hook", "pre-invocation"],
+            &json!({"conversationId": conversation, "cwd": temp.path(), "lastUserInput": "look up previously recorded notes"}).to_string(),
+            &[
+                ("OPENVIKING_CLI_CONFIG_FILE", paths.cli_conf.to_str().unwrap()),
+                ("OPENVIKING_PLUGIN_DATA", paths.plugin_data.to_str().unwrap()),
+                ("HOME", temp.path().to_str().unwrap()),
+            ],
+        )
+    };
+    let last_recall = || -> Value {
+        serde_json::from_str(
+            &fs::read_to_string(paths.plugin_data.join("last-recall.json")).unwrap(),
+        )
+        .unwrap()
+    };
+
+    let out = recall("stage-0");
+    assert!(out.stdout.contains("legacy recall note"), "{}", out.stdout);
+    assert!(
+        out.stdout
+            .contains("not an external source or established fact"),
+        "recalled history must carry its provenance: {}",
+        out.stdout
+    );
+    assert_eq!(last_recall()["via"], "recall");
+    let injected: Value = serde_json::from_str(&out.stdout).unwrap();
+    let injected = injected["injectSteps"][0]["systemMessage"]["systemMessage"]
+        .as_str()
+        .unwrap();
+    assert_eq!(
+        last_recall()["injected_chars"],
+        injected.chars().count(),
+        "the recorded size counts characters, not UTF-8 bytes"
+    );
+    assert_eq!(finds.load(Ordering::SeqCst), 0);
+    let body = recall_bodies.lock().unwrap()[0].clone();
+    let mut keys: Vec<&str> = body
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(String::as_str)
+        .collect();
+    keys.sort_unstable();
+    assert_eq!(
+        keys,
+        ["max_chars", "min_score", "query", "quotas", "render"],
+        "the legacy preset forbids extra fields: {body}"
+    );
+    assert_eq!(body["render"], true);
+    assert_eq!(body["max_chars"], 6_400);
+    assert_eq!(body["quotas"]["experiences"], 0);
+    assert!(body["quotas"]["events"].as_u64().unwrap() >= 1);
+
+    stage.store(1, Ordering::SeqCst);
+    let out = recall("stage-1");
+    assert_eq!(last_recall()["via"], "find");
+    let skill = out
+        .stdout
+        .find("- [skill] viking://user/alice/skills/notes: Keeps notes")
+        .expect(&out.stdout);
+    let memory = out
+        .stdout
+        .find("- [memory] viking://user/alice/memories/found: find note ")
+        .expect(&out.stdout);
+    assert!(skill < memory, "the better-scored skill comes first");
+    assert!(
+        out.stdout.contains(&format!("{}…", "长".repeat(490)))
+            && !out.stdout.contains(&"长".repeat(491)),
+        "a summary is clipped to 500 characters: {}",
+        out.stdout
+    );
+    assert_eq!(
+        finds.load(Ordering::SeqCst),
+        2,
+        "find covers memories and skills"
+    );
+
+    stage.store(2, Ordering::SeqCst);
+    let before = recall_bodies.lock().unwrap().len();
+    assert_eq!(recall("stage-2").stdout.trim(), "{}");
+    assert_eq!(recall_bodies.lock().unwrap().len(), before);
+    assert_eq!(finds.load(Ordering::SeqCst), 2);
+    let failed = last_recall();
+    assert_eq!(failed["outcome"], "failed");
+    assert!(
+        failed["error"]
+            .as_str()
+            .unwrap()
+            .contains("embedding model"),
+        "{failed}"
+    );
+    server.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn gateway_html_200_is_queued_instead_of_counted_as_delivered() {
     let mock_state = Arc::new(MockServerState::default());
     mock_state
@@ -2830,7 +3046,7 @@ fn run_with(args: &[&str], envs: &[(String, String)]) -> CommandOutput {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn captures_tool_calls_in_batches_and_commits_at_the_token_threshold() {
+async fn captures_tool_calls_in_batches_and_hands_commits_to_the_server_policy() {
     let mock = Arc::new(MockServerState::default());
     mock.batch_enabled.store(true, Ordering::SeqCst);
     mock.session_meta_enabled.store(true, Ordering::SeqCst);
@@ -2899,12 +3115,28 @@ async fn captures_tool_calls_in_batches_and_commits_at_the_token_threshold() {
         messages[2]["parts"][0]["text"],
         "build.rs is empty, so the linker step is missing."
     );
-    assert!(
-        mock.committed_sessions.lock().unwrap().is_empty(),
-        "100 pending tokens stay below the 20000 threshold"
+    let policy = json!({"auto_commit_policy": {
+        "pending_token_threshold": 100_000,
+        "message_count_threshold": 0,
+        "idle_timeout_seconds": 1_800,
+        "keep_recent_count": 0,
+        "min_commit_interval_seconds": 0
+    }});
+    assert_eq!(
+        *mock.session_configs.lock().unwrap(),
+        [("agy-tools".to_string(), policy.clone())],
+        "the policy is set once the session exists"
+    );
+    assert!(mock.committed_sessions.lock().unwrap().is_empty());
+    assert_eq!(
+        mock.meta_requests.load(Ordering::SeqCst),
+        0,
+        "no pending-token polling: the server checks its threshold on every write"
     );
 
-    mock.pending_tokens.store(25_000, Ordering::SeqCst);
+    // Far above the threshold the plugin still leaves the commit to the server, and does
+    // not send an unchanged policy again.
+    mock.pending_tokens.store(250_000, Ordering::SeqCst);
     for line in [
         json!({"step_index":5,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","content":"Thanks, fix it"}),
         json!({"step_index":6,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","content":"Fixed."}),
@@ -2914,14 +3146,39 @@ async fn captures_tool_calls_in_batches_and_commits_at_the_token_threshold() {
     }
     fs::write(&transcript, &body).unwrap();
     assert_eq!(run_with(&args, &envs).exit_code, 0);
-    assert_eq!(*mock.committed_sessions.lock().unwrap(), ["agy-tools"]);
+    assert!(mock.committed_sessions.lock().unwrap().is_empty());
+    assert_eq!(mock.session_configs.lock().unwrap().len(), 1);
     let state: Value =
         serde_json::from_slice(&fs::read(paths.plugin_data.join("state/tools.json")).unwrap())
             .unwrap();
-    assert_eq!(state["uncommitted_turns"], 0);
+    assert_eq!(state["uncommitted_turns"], 5);
     assert_eq!(state["transcript_path"], tp);
     assert_eq!(state["workspace"], cwd);
-    assert!(state["updated_at_ms"].as_u64().is_some());
+    assert!(state["commit_policy"].as_str().unwrap().contains("100000"));
+    let capture: Value =
+        serde_json::from_slice(&fs::read(paths.plugin_data.join("last-capture.json")).unwrap())
+            .unwrap();
+    assert_eq!(capture["commit_policy"], "kept");
+    assert_eq!(capture["commit"], "pending");
+
+    // A server without the config endpoint (before 0.4.14) gets the client-side threshold.
+    mock.session_config_missing.store(true, Ordering::SeqCst);
+    let legacy = [
+        "worker",
+        "--conversation-id",
+        "legacy",
+        "--transcript-path",
+        &tp,
+        "--cwd",
+        &cwd,
+    ];
+    assert_eq!(run_with(&legacy, &envs).exit_code, 0);
+    assert_eq!(*mock.committed_sessions.lock().unwrap(), ["agy-legacy"]);
+    let state: Value =
+        serde_json::from_slice(&fs::read(paths.plugin_data.join("state/legacy.json")).unwrap())
+            .unwrap();
+    assert_eq!(state["commit_policy_unsupported"], true);
+    assert_eq!(state["uncommitted_turns"], 0);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -3022,12 +3279,12 @@ async fn idle_sweep_commits_idle_conversations_and_retires_old_state() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn recall_turns_query_expansion_off_when_the_budget_is_short() {
+async fn recall_sends_query_expansion_and_event_decay_protection() {
     let mock = Arc::new(MockServerState::default());
     let server = spawn_mock_ov_server(mock.clone()).await;
     let temp = TempDir::new().unwrap();
     let paths = setup_test_ovcli(temp.path(), &format!("http://{}", server.addr), "key");
-    let expansion = |conversation: &str, extra: &[(&str, &str)]| {
+    let search = |conversation: &str, extra: &[(&str, &str)]| {
         let input = json!({"conversationId": conversation, "cwd": temp.path(),
             "invocationNum": 0, "lastUserInput": "How do we deploy the gateway?"});
         let mut envs = vec![
@@ -3044,23 +3301,44 @@ async fn recall_turns_query_expansion_off_when_the_budget_is_short() {
         envs.extend_from_slice(extra);
         let out = run_hook_cmd(&["hook", "pre-invocation"], &input.to_string(), &envs);
         assert_eq!(out.exit_code, 0);
-        mock.last_search_body.lock().unwrap().clone().unwrap()["query_expansion"].clone()
+        mock.last_search_body.lock().unwrap().clone().unwrap()
     };
-    assert_eq!(expansion("short", &[]), "off");
+    let short = search("short", &[]);
+    assert_eq!(short["query_expansion"], "off");
     assert_eq!(
-        expansion("long", &[("OPENVIKING_RECALL_TIMEOUT_MS", "15000")]),
+        short["events_time_decay_protection"], "30d",
+        "event memories keep their score for 30 days by default"
+    );
+    assert_eq!(
+        search("long", &[("OPENVIKING_RECALL_TIMEOUT_MS", "15000")])["query_expansion"],
         Value::Null,
         "a long budget leaves the server default in place"
     );
     assert_eq!(
-        expansion("explicit", &[("OPENVIKING_RECALL_QUERY_EXPANSION", "auto")]),
+        search("explicit", &[("OPENVIKING_RECALL_QUERY_EXPANSION", "auto")])["query_expansion"],
         "auto"
+    );
+    assert_eq!(
+        search(
+            "no-decay",
+            &[("OPENVIKING_RECALL_EVENTS_DECAY_PROTECTION", "off")]
+        )["events_time_decay_protection"],
+        Value::Null
+    );
+    assert_eq!(
+        search(
+            "week",
+            &[("OPENVIKING_RECALL_EVENTS_DECAY_PROTECTION", "7d")]
+        )["events_time_decay_protection"],
+        "7d"
     );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn compaction_reinjects_startup_context_once_and_commits() {
     let mock = Arc::new(MockServerState::default());
+    // A server with `session_history` (0.5.7+) also gets the note on how to look details up.
+    *mock.health_version.lock().unwrap() = "v0.5.8".to_string();
     let server = spawn_mock_ov_server(mock.clone()).await;
     let temp = TempDir::new().unwrap();
     let paths = setup_test_ovcli(temp.path(), &format!("http://{}", server.addr), "key");
@@ -3112,6 +3390,11 @@ async fn compaction_reinjects_startup_context_once_and_commits() {
     let first = invoke(2, "1");
     assert!(first.contains("source=\\\"compaction\\\""), "{first}");
     assert!(first.contains("viking://~/memories/profile.md"));
+    assert!(
+        first.contains("source=\\\"session-history\\\"")
+            && first.contains("Pass session=\\\"agy-compacted\\\""),
+        "{first}"
+    );
     assert!(first.contains("<session-archive session=\\\"agy-compacted\\\">"));
     assert!(first.contains("archive of agy-compacted"));
     assert_eq!(
@@ -3531,4 +3814,128 @@ async fn private_ca_is_trusted_through_the_ca_bundle_or_the_trust_store() {
         .iter()
         .any(|f| f["level"] == "fail" && f["title"] == "the extra CA bundle cannot be used"));
     server.abort();
+}
+
+/// agy 1.5.22+ runs hooks inside subagents. A subagent gets no startup block and no recall;
+/// its capture follows `skipSubagentSessions` and its state records the root conversation.
+/// The sweep leaves a quiet conversation alone once the server has committed it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn subagents_skip_injection_and_the_sweep_trusts_server_commits() {
+    let mock = Arc::new(MockServerState::default());
+    let server = spawn_mock_ov_server(mock.clone()).await;
+    let temp = TempDir::new().unwrap();
+    let paths = setup_test_ovcli(temp.path(), &format!("http://{}", server.addr), "key");
+    let transcript = temp.path().join("transcript.jsonl");
+    let steps = [
+        json!({"step_index":0,"source":"SYSTEM","type":"SYSTEM_MESSAGE","status":"DONE","content":"Task from the parent"}),
+        json!({"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","content":"Subagent findings."}),
+    ];
+    fs::write(
+        &transcript,
+        steps.iter().fold(String::new(), |mut out, step| {
+            out.push_str(&step.to_string());
+            out.push('\n');
+            out
+        }),
+    )
+    .unwrap();
+    let home = temp.path().to_str().unwrap();
+    let cli = paths.cli_conf.to_str().unwrap();
+    let data = paths.plugin_data.to_str().unwrap();
+    let base = [
+        ("HOME", home),
+        ("OPENVIKING_CLI_CONFIG_FILE", cli),
+        ("OPENVIKING_PLUGIN_DATA", data),
+    ];
+    let input = |own: &str, root: &str| {
+        json!({"conversationId": own, "rootConversationId": root, "cwd": temp.path(),
+            "transcriptPath": transcript, "invocationNum": 0,
+            "lastUserInput": "Review the design for gaps",
+            "fullyIdle": true, "terminationReason": "NO_TOOL_CALL"})
+        .to_string()
+    };
+    let hook = |event: &str, stdin: &str, extra: &[(&str, &str)]| {
+        let envs: Vec<(&str, &str)> = base.iter().chain(extra).copied().collect();
+        let out = run_hook_cmd(&["hook", event], stdin, &envs);
+        assert_eq!(out.exit_code, 0, "{}", out.stderr);
+        out.stdout.trim().to_string()
+    };
+
+    assert!(
+        hook("session-start", &input("root-1", "root-1"), &[]).contains("injectSteps"),
+        "the conversation itself still gets the startup block"
+    );
+    assert_eq!(hook("session-start", &input("sub-1", "root-1"), &[]), "{}");
+    let searches = mock.search_hits.load(Ordering::SeqCst);
+    assert_eq!(hook("pre-invocation", &input("sub-1", "root-1"), &[]), "{}");
+    assert_eq!(
+        mock.search_hits.load(Ordering::SeqCst),
+        searches,
+        "no recall"
+    );
+
+    let state_file = paths.plugin_data.join("state/sub-1.json");
+    hook(
+        "stop",
+        &input("sub-1", "root-1"),
+        &[("OPENVIKING_SKIP_SUBAGENT_SESSIONS", "1")],
+    );
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert!(
+        !state_file.exists(),
+        "skipSubagentSessions captures nothing"
+    );
+
+    hook("stop", &input("sub-1", "root-1"), &[]);
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    while !state_file.exists() && std::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let state: Value = serde_json::from_slice(&fs::read(&state_file).unwrap()).unwrap();
+    assert_eq!(state["root_conversation_id"], "root-1");
+    assert!(
+        mock.captured_messages
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|m| m.session_id == "agy-sub-1"
+                && m.body["parts"][0]["text"] == "Subagent findings.")
+    );
+
+    // A quiet conversation whose session the server already committed: nothing is pending
+    // there, so the sweep only clears its own counter.
+    mock.session_meta_enabled.store(true, Ordering::SeqCst);
+    mock.pending_tokens.store(0, Ordering::SeqCst);
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
+    fs::write(
+        paths.plugin_data.join("state/quiet.json"),
+        json!({"conversation_id": "quiet", "ov_session_id": "agy-quiet",
+            "uncommitted_turns": 3, "total_captured_turns": 3,
+            "updated_at_ms": now - 3 * 3_600_000})
+        .to_string(),
+    )
+    .unwrap();
+    let envs: Vec<(&str, &str)> = base.to_vec();
+    let out = run_hook_cmd(&["sweep", "--exclude", "root-1"], "", &envs);
+    assert_eq!(out.exit_code, 0, "{}", out.stderr);
+    assert!(
+        !mock
+            .committed_sessions
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|s| s == "agy-quiet"),
+        "the server had already committed it"
+    );
+    let quiet: Value =
+        serde_json::from_slice(&fs::read(paths.plugin_data.join("state/quiet.json")).unwrap())
+            .unwrap();
+    assert_eq!(quiet["uncommitted_turns"], 0);
+    let capture: Value =
+        serde_json::from_slice(&fs::read(paths.plugin_data.join("last-capture.json")).unwrap())
+            .unwrap();
+    assert_eq!(capture["commit"], "skipped");
 }
