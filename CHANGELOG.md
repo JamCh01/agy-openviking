@@ -27,6 +27,11 @@ that section as the GitHub release notes.
 - A saved cursor past the end of the transcript, such as one an earlier release left behind
   a rolled-back append, now resumes after the file's last complete record instead of
   restarting from the top.
+- A commit after a compaction, or an idle sweep that reaches a conversation still in a long
+  turn, no longer sends a step whose tool results are still being written. Before, it sent
+  the step with the results it had and moved the cursor past it, so the results agy wrote
+  afterwards were never captured. Such a step now waits until the transcript has not changed
+  for the idle-commit period.
 
 ### Added
 

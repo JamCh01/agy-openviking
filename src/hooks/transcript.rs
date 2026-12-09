@@ -450,9 +450,9 @@ pub fn translate_cursor(old: &Path, new: &Path, offset: u64) -> Result<u64> {
 
 /// Reads finished transcript records and leaves an in-progress message for the next Stop.
 ///
-/// With `flush_pending`, used once a conversation has gone idle, a step still waiting for
-/// tool results at the end of the file is emitted with the results it has: agy will not
-/// write the missing ones after a cancelled turn.
+/// With `flush_pending`, which a finalizing worker sets once the file has stopped changing,
+/// a step still waiting for tool results at the end of the file is emitted with the results
+/// it has: agy will not write the missing ones after a cancelled turn.
 pub fn read_new_turns_from_offset(
     path: &Path,
     start_offset: u64,
