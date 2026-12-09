@@ -50,6 +50,9 @@ jobs:
           test -x scripts/fetch-binary.sh
           test -f assets/logo.svg
 
+      - name: Check CHANGELOG.md has notes for the plugin version
+        run: sh .github/scripts/release-notes.sh "$(jq -r '.version' .antigravity-plugin/plugin.json)" > /dev/null
+
   deny:
     name: Supply-Chain & License Audit (cargo-deny)
     runs-on: ubuntu-latest

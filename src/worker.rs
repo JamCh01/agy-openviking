@@ -1,7 +1,7 @@
 //! Detached background worker for turn capture, anti-poisoning sanitization, and WAL replay.
 
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use anyhow::Result;
 use serde_json::json;
@@ -101,7 +101,8 @@ pub async fn run(args: WorkerArgs) -> Result<()> {
     };
     let mut turns = Vec::new();
     if let Some(path) = transcript_path.as_deref() {
-        if let Some((delta, full)) = read_delta(path, &initial_state, args.finalize)? {
+        let flush_after_ms = args.finalize.then_some(cfg.idle_commit_ms);
+        if let Some((delta, full)) = read_delta(path, &initial_state, flush_after_ms)? {
             cursor = Cursor {
                 offset: delta.new_byte_offset,
                 full: Some(full),
@@ -361,10 +362,18 @@ struct Cursor {
 
 /// Reads the turns past the saved cursor, translating it when agy switched from
 /// `transcript.jsonl` to `transcript_full.jsonl`. `None` means there is nothing to read.
+///
+/// A finalizing run passes `flush_after_ms`, the idle-commit period. A step still waiting
+/// for tool results at the end of the file is then emitted with the results it has, but
+/// only once the file has not changed for that long. A compaction finalizes a conversation
+/// that is still running, and the sweep can reach one whose state went idle during a long
+/// turn. Emitting the step then would move the cursor past it, and the results agy wrote
+/// afterwards would be lost. With idle commits off, only a compaction finalizes, so the
+/// step is never emitted early.
 fn read_delta(
     transcript_path: &Path,
     state: &ConversationState,
-    finalize: bool,
+    flush_after_ms: Option<u64>,
 ) -> Result<Option<(transcript::TranscriptDelta, bool)>> {
     let selected = transcript::preferred_transcript(transcript_path);
     let full = selected
@@ -383,10 +392,21 @@ fn read_delta(
         let short = selected.with_file_name("transcript.jsonl");
         offset = transcript::translate_cursor(&short, &selected, offset)?;
     }
+    let flush_pending = flush_after_ms.is_some_and(|ms| unchanged_for(&selected, ms));
     Ok(Some((
-        transcript::read_new_turns_from_offset(&selected, offset, finalize)?,
+        transcript::read_new_turns_from_offset(&selected, offset, flush_pending)?,
         full,
     )))
+}
+
+/// Whether `path` was last modified at least `ms` ago. An unreadable or future modification
+/// time counts as recent.
+fn unchanged_for(path: &Path, ms: u64) -> bool {
+    std::fs::metadata(path)
+        .and_then(|meta| meta.modified())
+        .ok()
+        .and_then(|modified| SystemTime::now().duration_since(modified).ok())
+        .is_some_and(|age| age.as_millis() >= u128::from(ms))
 }
 
 #[derive(Default)]
@@ -652,5 +672,59 @@ mod tests {
             "the whole batch is kept, answer included"
         );
         assert_eq!(payloads[0].peer_id.as_deref(), Some("peer-a"));
+    }
+
+    #[test]
+    fn a_finalizing_read_emits_an_unanswered_step_only_once_the_transcript_is_quiet() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("transcript.jsonl");
+        let user = json!({"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","content":"go"});
+        let step = json!({"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","tool_calls":[
+            {"name":"run_command","args":{"CommandLine":"cargo test"}},
+            {"name":"read_file","args":{"Path":"/repo/a.rs"}}
+        ]});
+        let first =
+            json!({"step_index":2,"type":"GENERIC","status":"DONE","content":"Created At: x\nok"});
+        std::fs::write(&path, format!("{user}\n{step}\n{first}\n")).unwrap();
+        let user_len = format!("{user}\n").len() as u64;
+        let state = ConversationState::default();
+        let idle_commit_ms = 60 * 60 * 1000;
+
+        // A compaction, or a sweep reaching a conversation whose state went idle mid-turn.
+        let (delta, _) = read_delta(&path, &state, Some(idle_commit_ms))
+            .unwrap()
+            .unwrap();
+        assert_eq!(delta.turns.len(), 1, "only the user turn is final");
+        assert_eq!(
+            delta.new_byte_offset, user_len,
+            "the step waits for its other result while agy may still write it"
+        );
+
+        let quiet_since = SystemTime::now() - Duration::from_millis(idle_commit_ms + 60_000);
+        std::fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(quiet_since)
+            .unwrap();
+        let (delta, _) = read_delta(&path, &state, Some(idle_commit_ms))
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            delta.turns.len(),
+            2,
+            "a quiet transcript emits the partial step"
+        );
+        assert_eq!(delta.turns[1].tools.len(), 1);
+        assert_eq!(
+            delta.new_byte_offset,
+            std::fs::metadata(&path).unwrap().len()
+        );
+
+        let (delta, _) = read_delta(&path, &state, None).unwrap().unwrap();
+        assert_eq!(
+            delta.new_byte_offset, user_len,
+            "a run that does not finalize always waits"
+        );
     }
 }

@@ -1,11 +1,14 @@
 //! Synchronous `< 1ms` `PreToolUse` safety guard blocking local access to `viking://` URIs.
 //!
-//! agy before 1.5.25 treated a missing or empty `decision` as a denial and failed the tool
-//! call when the hook timed out; since 1.5.25 a failing hook fails open. Every path returns
-//! an explicit decision so both behave alike. `ask` is the neutral answer: it hands the call
-//! to the user's normal permission flow (`always-proceed`, Auto mode and saved rules all
-//! behave as if no hook ran), while `allow` would auto-approve and bypass the user's own
-//! `ask` rules.
+//! Every path returns an explicit decision, because agy has no neutral one. A reply without a
+//! decision, or a hook that times out, fails the call in the agy CLI before 1.5.25 and in the
+//! desktop app before 2.39.0, and `allow` would auto-approve and bypass the user's own `ask`
+//! rules. `ask` hands a file tool to the user's normal permission flow, which checks the
+//! tool's `read_file`/`write_file` permission resource as if no hook ran (`always-proceed`,
+//! Auto mode and saved rules all behave alike). A tool without a static permission resource,
+//! such as `search_web`, leaves that flow nothing to check, so since agy 1.5.27 `ask` makes it
+//! prompt, or fail in headless and autonomous runs. `hooks.json` therefore sends file tools
+//! only.
 
 use serde_json::{json, Value};
 
@@ -369,6 +372,55 @@ mod tests {
                 PreToolOutput::ask(),
                 "local or unparseable calls must keep the user's permission flow: {raw}"
             );
+        }
+    }
+
+    /// agy runs the guard only for tools the `hooks.json` matcher names, and its `ask` is
+    /// neutral only for tools with a file permission resource.
+    #[test]
+    fn hooks_json_sends_file_tools_only() {
+        let hooks: Value =
+            serde_json::from_str(include_str!("../../hooks.json")).expect("hooks.json parses");
+        let matcher = hooks["openviking"]["PreToolUse"][0]["matcher"]
+            .as_str()
+            .expect("the guard has a matcher");
+        // agy compiles it with Go's RE2; check it both as a full match and as a search.
+        let anchored = regex::Regex::new(&format!("^(?:{matcher})$")).expect("matcher compiles");
+        let search = regex::Regex::new(matcher).expect("matcher compiles");
+        for re in [&anchored, &search] {
+            for tool in [
+                "read_file",
+                "write_file",
+                "edit_file",
+                "view_file",
+                "write_to_file",
+                "replace_file_content",
+                "multi_replace_file_content",
+                "view_file_outline",
+                "view_code_item",
+                "list_dir",
+                "grep_search",
+                "find_by_name",
+                "codebase_search",
+            ] {
+                assert!(re.is_match(tool), "{tool} takes a local path: {re}");
+            }
+            // Since agy 1.5.27 `ask` makes these prompt, or fail in `-p` runs.
+            for tool in [
+                "search_web",
+                "read_url_content",
+                "view_content_chunk",
+                "read_terminal",
+                "run_command",
+                "call_mcp_tool",
+                "update_steps",
+                "ask_question",
+                "finish",
+                "send_message",
+                "invoke_subagent",
+            ] {
+                assert!(!re.is_match(tool), "{tool} takes no local path: {re}");
+            }
         }
     }
 }

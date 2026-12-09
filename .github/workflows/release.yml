@@ -125,6 +125,10 @@ jobs:
     needs: build
     runs-on: ubuntu-latest
     steps:
+      # Before the download: checkout cleans the workspace.
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
       - name: Download all archives
         uses: actions/download-artifact@v4
         with:
@@ -137,10 +141,14 @@ jobs:
           sha256sum ov-agy-v* | sort -k2 > checksums.txt
           cat checksums.txt
 
+      - name: Extract release notes from CHANGELOG.md
+        run: sh .github/scripts/release-notes.sh "${GITHUB_REF_NAME#v}" > release-notes.md
+
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
           files: |
             artifacts/ov-agy-v*
             artifacts/checksums.txt
+          body_path: release-notes.md
           generate_release_notes: true

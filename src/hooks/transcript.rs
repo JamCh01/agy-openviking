@@ -450,9 +450,9 @@ pub fn translate_cursor(old: &Path, new: &Path, offset: u64) -> Result<u64> {
 
 /// Reads finished transcript records and leaves an in-progress message for the next Stop.
 ///
-/// With `flush_pending`, used once a conversation has gone idle, a step still waiting for
-/// tool results at the end of the file is emitted with the results it has: agy will not
-/// write the missing ones after a cancelled turn.
+/// With `flush_pending`, which a finalizing worker sets once the file has stopped changing,
+/// a step still waiting for tool results at the end of the file is emitted with the results
+/// it has: agy will not write the missing ones after a cancelled turn.
 pub fn read_new_turns_from_offset(
     path: &Path,
     start_offset: u64,
@@ -460,8 +460,11 @@ pub fn read_new_turns_from_offset(
 ) -> Result<TranscriptDelta> {
     let mut file = File::open(path)?;
     let file_len = file.metadata()?.len();
+    // A cursor past the end means agy dropped records already read: a rolled-back append that
+    // a release before 0.3.1 had consumed, or a rewind. What is left was read, so resume after
+    // its last complete record instead of sending the conversation again from the top.
     let effective_start = if file_len < start_offset {
-        0
+        last_record_end(&mut file, file_len)?
     } else {
         start_offset
     };
@@ -486,21 +489,20 @@ pub fn read_new_turns_from_offset(
     loop {
         line_buf.clear();
         let bytes_read = reader.read_until(b'\n', &mut line_buf)?;
-        if bytes_read == 0 {
+        // agy ends every record with a newline. A line without one is still being written,
+        // or is a failed append that agy rolls back (CLI 1.5.26, desktop app 2.39.0). Reading
+        // it would leave the cursor past the end of the rolled-back file, and a cursor past
+        // the end restarts capture from offset 0.
+        if bytes_read == 0 || line_buf.last() != Some(&b'\n') {
             break;
         }
 
-        let complete_line = line_buf.last() == Some(&b'\n');
-        let record = match serde_json::from_slice::<Value>(&line_buf) {
-            Ok(record) => record,
-            Err(_) if !complete_line && !line_buf.iter().all(u8::is_ascii_whitespace) => break,
-            Err(_) => {
-                consumed += bytes_read as u64;
-                if pending.is_none() {
-                    committed = consumed;
-                }
-                continue;
+        let Ok(record) = serde_json::from_slice::<Value>(&line_buf) else {
+            consumed += bytes_read as u64;
+            if pending.is_none() {
+                committed = consumed;
             }
+            continue;
         };
         let step_type = record["type"].as_str().unwrap_or_default();
 
@@ -562,6 +564,24 @@ pub fn read_new_turns_from_offset(
         turns,
         new_byte_offset: effective_start + committed,
     })
+}
+
+/// The offset just past the last newline at or before `len`, or 0 when there is none.
+fn last_record_end(file: &mut File, len: u64) -> std::io::Result<u64> {
+    const CHUNK: u64 = 64 * 1024;
+    let mut buf = Vec::new();
+    let mut end = len;
+    while end > 0 {
+        let start = end.saturating_sub(CHUNK);
+        buf.resize(usize::try_from(end - start).unwrap_or_default(), 0);
+        file.seek(SeekFrom::Start(start))?;
+        file.read_exact(&mut buf)?;
+        if let Some(newline) = buf.iter().rposition(|&byte| byte == b'\n') {
+            return Ok(start + newline as u64 + 1);
+        }
+        end = start;
+    }
+    Ok(0)
 }
 
 fn is_in_progress(record: &Value) -> bool {
@@ -1162,6 +1182,63 @@ mod tests {
             &parts[0],
             OvMessagePart::Tool { tool_status, .. } if tool_status == "running"
         ));
+    }
+
+    #[test]
+    fn a_record_without_its_newline_waits_for_the_next_read() {
+        use serde_json::json;
+        let first = json!({"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","content":"first"});
+        let second = json!({"step_index":1,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","content":"second"});
+        let mut file = write_lines(std::slice::from_ref(&first));
+        let first_len = format!("{first}\n").len() as u64;
+        // Valid JSON, but agy may still roll it back.
+        write!(file, "{second}").expect("write the unterminated record");
+
+        for flush_pending in [false, true] {
+            let delta =
+                read_new_turns_from_offset(file.path(), 0, flush_pending).expect("read transcript");
+            assert_eq!(delta.turns.len(), 1, "flush_pending={flush_pending}");
+            assert_eq!(
+                delta.new_byte_offset, first_len,
+                "flush_pending={flush_pending}"
+            );
+        }
+
+        writeln!(file).expect("finish the record");
+        let delta =
+            read_new_turns_from_offset(file.path(), first_len, false).expect("read transcript");
+        assert_eq!(delta.turns.len(), 1);
+        assert_eq!(
+            delta.new_byte_offset,
+            std::fs::metadata(file.path()).unwrap().len()
+        );
+    }
+
+    #[test]
+    fn a_cursor_past_the_end_resumes_after_the_last_record() {
+        use serde_json::json;
+        let record = |step: u64, text: &str| json!({"step_index":step,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","content":text});
+        let mut file = write_lines(&[record(0, "first"), record(1, "second")]);
+        let len = std::fs::metadata(file.path()).unwrap().len();
+
+        // agy rolled back a record that a release before 0.3.1 had already read.
+        for flush_pending in [false, true] {
+            let delta = read_new_turns_from_offset(file.path(), len + 80, flush_pending)
+                .expect("read transcript");
+            assert_eq!(delta.turns.len(), 0, "nothing is sent again");
+            assert_eq!(delta.new_byte_offset, len);
+        }
+
+        // A record longer than one scan chunk is still being written.
+        write!(file, "{}", record(2, &"x".repeat(70_000))).expect("write the unterminated record");
+        let delta =
+            read_new_turns_from_offset(file.path(), len + 100_000, false).expect("read transcript");
+        assert_eq!(delta.turns.len(), 0, "the record is not finished");
+        assert_eq!(delta.new_byte_offset, len);
+
+        writeln!(file).expect("finish the record");
+        let delta = read_new_turns_from_offset(file.path(), len, false).expect("read transcript");
+        assert_eq!(delta.turns.len(), 1);
     }
 
     #[test]

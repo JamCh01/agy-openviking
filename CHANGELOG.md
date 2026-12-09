@@ -1,0 +1,137 @@
+# Changelog
+
+All notable changes to this project are recorded here. The format follows
+[Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow
+[Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+A release sets its version in `Cargo.toml` and `.antigravity-plugin/plugin.json`, moves the
+`Unreleased` notes under a `## [X.Y.Z] - YYYY-MM-DD` heading, and pushes the `vX.Y.Z` tag.
+CI fails when the plugin version has no section here, and the release workflow publishes
+that section as the GitHub release notes.
+
+## [Unreleased]
+
+## [0.3.1] - 2026-12-09
+
+### Fixed
+
+- The `PreToolUse` guard runs for file tools only. Its `hooks.json` matcher is now
+  `.*(file|dir|grep|glob|notebook|find_by_name|codebase_search|view_code_item).*`. agy 1.5.27
+  makes a hook's `ask` prompt for a tool without a static permission resource, and deny it
+  in `-p` and autonomous runs, so `search_web`, which the old matcher caught through `search`,
+  prompted or failed. The guard still answers `ask` rather than `{}`: the agy CLI before
+  1.5.25 and the desktop app before 2.39.0 fail a call whose hook replies without a decision.
+- Capture no longer reads a transcript line that lacks its newline. agy rolls back a failed
+  append (CLI 1.5.26, desktop app 2.39.0), and a cursor left past the end of the rolled-back
+  file restarted capture from the top, sending the whole conversation again.
+- A saved cursor past the end of the transcript, such as one an earlier release left behind
+  a rolled-back append, now resumes after the file's last complete record instead of
+  restarting from the top.
+- A commit after a compaction, or an idle sweep that reaches a conversation still in a long
+  turn, no longer sends a step whose tool results are still being written. Before, it sent
+  the step with the results it had and moved the cursor past it, so the results agy wrote
+  afterwards were never captured. Such a step now waits until the transcript has not changed
+  for the idle-commit period.
+
+### Added
+
+- This changelog. GitHub release notes are taken from it.
+
+## [0.3.0] - 2026-12-09
+
+### Added
+
+- On OpenViking 0.5.8, sessions commit by the server's `auto_commit_policy` (token, idle and
+  message-count thresholds). The worker's threshold commit and the idle sweep remain as
+  fallbacks for older servers.
+- Capture on every `Stop` that did not end in an error, optionally only the user's turns or
+  only batches with a keyword trigger. agy subagents are captured as sessions of their own.
+- Recall falls back to the deprecated `/recall` preset and then to `find`, records the path
+  that answered in `last-recall.json`, and tells the model that recalled context is the
+  user's own history.
+- The `viking://` guard names the OpenViking MCP tool to use instead, with an example call in
+  the server's parameter names.
+- `doctor` flags a second OpenViking integration and a local server's `ov.conf` and port
+  problems. The memory skill covers saved credentials.
+
+### Changed
+
+- `find` hits from memories and skills are merged by score, deduplicated by URI, capped at the
+  recall limit and clipped to 500 characters each, within the recall budget
+  (`OPENVIKING_RECALL_MAX_TOKENS` × 4 characters, 1600 tokens when unset).
+- `injected_chars` in `last-recall.json` counts characters instead of bytes.
+
+### Fixed
+
+- URIs taken from a recall block no longer keep trailing punctuation such as `:`, and a URI
+  cut off by the summary clip is skipped.
+
+### Security
+
+- Update `serde_json` for RUSTSEC-2026-0649, RUSTSEC-2026-0650 and RUSTSEC-2026-0659.
+
+## [0.2.0] - 2026-11-25
+
+### Added
+
+- Startup context is injected within the byte cap and again after `/compact`, recall runs on
+  every prompt, and a user-only source line follows each answer.
+- Tool calls are captured in batches. Sessions commit at the token threshold, after
+  compaction and when a conversation goes idle.
+- `doctor`, `status` and `setup` commands, and the `openviking-memory` and
+  `openviking-skills` skills.
+- TLS trusts the system certificate store and an extra CA bundle.
+
+### Changed
+
+- MCP requests run concurrently and pick up reloaded credentials.
+
+## [0.1.2] - 2026-11-24
+
+### Fixed
+
+- Hooks and MCP workspace discovery follow agy's layout again, which restores recall, and
+  workspace memory stays with its workspace.
+- Completed turns are captured when a conversation goes idle.
+- Offline retries keep the identity they were queued under.
+- Marketplace bundles fall back to the root `plugin.json` for the version.
+
+## [0.1.1] - 2026-11-24
+
+### Added
+
+- READMEs in English, Simplified Chinese, Traditional Chinese and Japanese.
+
+### Fixed
+
+- The `PreToolUse` guard covers the agy CLI file tools (`read_file`, `write_file`,
+  `edit_file`) and `find_by_name`. Hook input reads are bounded, and turn deduplication
+  survives tool outputs larger than 64 KiB.
+- The MCP proxy turns empty, HTML or other non-JSON HTTP 200 replies and early SSE closes
+  into JSON-RPC errors, and forwards JSON-RPC batch arrays.
+- Turns rejected with HTTP 401 or 403 stay in the offline WAL, the WAL lock is no longer held
+  across network calls, and WAL files are created with mode `0600`.
+
+### Security
+
+- Update `url` to 2.5.9 for RUSTSEC-2026-0592.
+
+## [0.1.0] - 2026-11-21
+
+### Added
+
+- First release: the agy plugin manifest, lifecycle hooks for recall, capture and the
+  `viking://` guard, rules, the viking-navigator subagent and the OpenViking skills.
+- The `ov-agy` binary, with a detached commit worker, an offline JSONL WAL and a stdio-to-HTTP
+  MCP proxy.
+- Prebuilt binaries for macOS (arm64, x86_64), Linux musl (arm64, x86_64) and Windows x86_64.
+  `scripts/ov-agy` downloads the matching one on first use and checks it against
+  `checksums.txt`.
+
+[Unreleased]: https://github.com/JamCh01/agy-openviking/compare/v0.3.1...HEAD
+[0.3.1]: https://github.com/JamCh01/agy-openviking/compare/v0.3.0...v0.3.1
+[0.3.0]: https://github.com/JamCh01/agy-openviking/compare/v0.2.0...v0.3.0
+[0.2.0]: https://github.com/JamCh01/agy-openviking/compare/v0.1.2...v0.2.0
+[0.1.2]: https://github.com/JamCh01/agy-openviking/compare/v0.1.1...v0.1.2
+[0.1.1]: https://github.com/JamCh01/agy-openviking/compare/v0.1.0...v0.1.1
+[0.1.0]: https://github.com/JamCh01/agy-openviking/releases/tag/v0.1.0

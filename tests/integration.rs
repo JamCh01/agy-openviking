@@ -667,8 +667,9 @@ fn test_1_pre_tool_use_guard() {
         "deny reason must mention viking:// virtual filesystem"
     );
 
-    // 2. Local `view_file` -> decision: "ask". agy denies `{}`, and `allow` would bypass the
-    //    user's own permission rules, so reads are handed to the normal permission flow too.
+    // 2. Local `view_file` -> decision: "ask". The agy CLI before 1.5.25 and the desktop app
+    //    before 2.39.0 fail a call answered with `{}`, and `allow` would bypass the user's own
+    //    permission rules, so reads are handed to the normal permission flow too.
     let read_res = run_hook_cmd(
         &["hook", "pre-tool"],
         r#"{"toolCall":{"id":"call_2","name":"view_file","args":{"AbsolutePath":"/Users/dev/project/README.md"}}}"#,

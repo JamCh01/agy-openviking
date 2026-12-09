@@ -204,8 +204,9 @@ pub enum PreToolDecision {
     Ask,
 }
 
-/// `stdout` response payload for `PreToolUse`. agy 1.5.16 denies the call when `decision`
-/// is missing or empty, so `{}` must never be emitted.
+/// `stdout` response payload for `PreToolUse`. The agy CLI before 1.5.25 and the desktop app
+/// before 2.39.0 fail the call when `decision` is missing or empty, so `{}` must never be
+/// emitted.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PreToolOutput {
     pub decision: PreToolDecision,
@@ -215,7 +216,9 @@ pub struct PreToolOutput {
 
 impl PreToolOutput {
     /// Hands the call to the user's normal permission flow; no prompt appears unless the
-    /// user's mode or rules would have asked anyway.
+    /// user's mode or rules would have asked anyway. That holds for tools with a file
+    /// permission resource. Since agy 1.5.27 a tool without one, such as `search_web`, gets a
+    /// prompt, so `hooks.json` sends file tools only.
     #[must_use]
     pub fn ask() -> Self {
         Self {
