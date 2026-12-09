@@ -24,6 +24,9 @@ that section as the GitHub release notes.
 - Capture no longer reads a transcript line that lacks its newline. agy rolls back a failed
   append (CLI 1.5.26, desktop app 2.39.0), and a cursor left past the end of the rolled-back
   file restarted capture from the top, sending the whole conversation again.
+- A saved cursor past the end of the transcript, such as one an earlier release left behind
+  a rolled-back append, now resumes after the file's last complete record instead of
+  restarting from the top.
 
 ### Added
 

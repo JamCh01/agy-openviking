@@ -460,8 +460,11 @@ pub fn read_new_turns_from_offset(
 ) -> Result<TranscriptDelta> {
     let mut file = File::open(path)?;
     let file_len = file.metadata()?.len();
+    // A cursor past the end means agy dropped records already read: a rolled-back append that
+    // a release before 0.3.1 had consumed, or a rewind. What is left was read, so resume after
+    // its last complete record instead of sending the conversation again from the top.
     let effective_start = if file_len < start_offset {
-        0
+        last_record_end(&mut file, file_len)?
     } else {
         start_offset
     };
@@ -561,6 +564,24 @@ pub fn read_new_turns_from_offset(
         turns,
         new_byte_offset: effective_start + committed,
     })
+}
+
+/// The offset just past the last newline at or before `len`, or 0 when there is none.
+fn last_record_end(file: &mut File, len: u64) -> std::io::Result<u64> {
+    const CHUNK: u64 = 64 * 1024;
+    let mut buf = Vec::new();
+    let mut end = len;
+    while end > 0 {
+        let start = end.saturating_sub(CHUNK);
+        buf.resize(usize::try_from(end - start).unwrap_or_default(), 0);
+        file.seek(SeekFrom::Start(start))?;
+        file.read_exact(&mut buf)?;
+        if let Some(newline) = buf.iter().rposition(|&byte| byte == b'\n') {
+            return Ok(start + newline as u64 + 1);
+        }
+        end = start;
+    }
+    Ok(0)
 }
 
 fn is_in_progress(record: &Value) -> bool {
@@ -1191,6 +1212,33 @@ mod tests {
             delta.new_byte_offset,
             std::fs::metadata(file.path()).unwrap().len()
         );
+    }
+
+    #[test]
+    fn a_cursor_past_the_end_resumes_after_the_last_record() {
+        use serde_json::json;
+        let record = |step: u64, text: &str| json!({"step_index":step,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","content":text});
+        let mut file = write_lines(&[record(0, "first"), record(1, "second")]);
+        let len = std::fs::metadata(file.path()).unwrap().len();
+
+        // agy rolled back a record that a release before 0.3.1 had already read.
+        for flush_pending in [false, true] {
+            let delta = read_new_turns_from_offset(file.path(), len + 80, flush_pending)
+                .expect("read transcript");
+            assert_eq!(delta.turns.len(), 0, "nothing is sent again");
+            assert_eq!(delta.new_byte_offset, len);
+        }
+
+        // A record longer than one scan chunk is still being written.
+        write!(file, "{}", record(2, &"x".repeat(70_000))).expect("write the unterminated record");
+        let delta =
+            read_new_turns_from_offset(file.path(), len + 100_000, false).expect("read transcript");
+        assert_eq!(delta.turns.len(), 0, "the record is not finished");
+        assert_eq!(delta.new_byte_offset, len);
+
+        writeln!(file).expect("finish the record");
+        let delta = read_new_turns_from_offset(file.path(), len, false).expect("read transcript");
+        assert_eq!(delta.turns.len(), 1);
     }
 
     #[test]

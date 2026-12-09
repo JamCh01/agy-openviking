@@ -142,7 +142,7 @@ jobs:
           cat checksums.txt
 
       - name: Extract release notes from CHANGELOG.md
-        run: .github/scripts/release-notes.sh "${GITHUB_REF_NAME#v}" > release-notes.md
+        run: sh .github/scripts/release-notes.sh "${GITHUB_REF_NAME#v}" > release-notes.md
 
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2

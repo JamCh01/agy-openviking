@@ -51,7 +51,7 @@ jobs:
           test -f assets/logo.svg
 
       - name: Check CHANGELOG.md has notes for the plugin version
-        run: .github/scripts/release-notes.sh "$(jq -r '.version' .antigravity-plugin/plugin.json)" > /dev/null
+        run: sh .github/scripts/release-notes.sh "$(jq -r '.version' .antigravity-plugin/plugin.json)" > /dev/null
 
   deny:
     name: Supply-Chain & License Audit (cargo-deny)
