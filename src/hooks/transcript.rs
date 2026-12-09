@@ -486,21 +486,20 @@ pub fn read_new_turns_from_offset(
     loop {
         line_buf.clear();
         let bytes_read = reader.read_until(b'\n', &mut line_buf)?;
-        if bytes_read == 0 {
+        // agy ends every record with a newline. A line without one is still being written,
+        // or is a failed append that agy rolls back (CLI 1.5.26, desktop app 2.39.0). Reading
+        // it would leave the cursor past the end of the rolled-back file, and a cursor past
+        // the end restarts capture from offset 0.
+        if bytes_read == 0 || line_buf.last() != Some(&b'\n') {
             break;
         }
 
-        let complete_line = line_buf.last() == Some(&b'\n');
-        let record = match serde_json::from_slice::<Value>(&line_buf) {
-            Ok(record) => record,
-            Err(_) if !complete_line && !line_buf.iter().all(u8::is_ascii_whitespace) => break,
-            Err(_) => {
-                consumed += bytes_read as u64;
-                if pending.is_none() {
-                    committed = consumed;
-                }
-                continue;
+        let Ok(record) = serde_json::from_slice::<Value>(&line_buf) else {
+            consumed += bytes_read as u64;
+            if pending.is_none() {
+                committed = consumed;
             }
+            continue;
         };
         let step_type = record["type"].as_str().unwrap_or_default();
 
@@ -1162,6 +1161,36 @@ mod tests {
             &parts[0],
             OvMessagePart::Tool { tool_status, .. } if tool_status == "running"
         ));
+    }
+
+    #[test]
+    fn a_record_without_its_newline_waits_for_the_next_read() {
+        use serde_json::json;
+        let first = json!({"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","content":"first"});
+        let second = json!({"step_index":1,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","content":"second"});
+        let mut file = write_lines(std::slice::from_ref(&first));
+        let first_len = format!("{first}\n").len() as u64;
+        // Valid JSON, but agy may still roll it back.
+        write!(file, "{second}").expect("write the unterminated record");
+
+        for flush_pending in [false, true] {
+            let delta =
+                read_new_turns_from_offset(file.path(), 0, flush_pending).expect("read transcript");
+            assert_eq!(delta.turns.len(), 1, "flush_pending={flush_pending}");
+            assert_eq!(
+                delta.new_byte_offset, first_len,
+                "flush_pending={flush_pending}"
+            );
+        }
+
+        writeln!(file).expect("finish the record");
+        let delta =
+            read_new_turns_from_offset(file.path(), first_len, false).expect("read transcript");
+        assert_eq!(delta.turns.len(), 1);
+        assert_eq!(
+            delta.new_byte_offset,
+            std::fs::metadata(file.path()).unwrap().len()
+        );
     }
 
     #[test]

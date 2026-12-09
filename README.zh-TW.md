@@ -46,7 +46,7 @@
 | **`SessionStart` 生命週期掛鉤** | `sh ./scripts/ov-agy hook session-start` | 檢查連線，注入 `<openviking-session>` 狀態區塊與 `<openviking-context source="startup">`：使用者與專案設定檔、記憶索引和技能清單，大小受 `sessionStartMaxBytes` 限制。同時啟動閒置補掃。agy 也會在子代理內執行掛鉤，此時輸入中的 `rootConversationId` 指向最上層的對話；子代理不會收到啟動區塊。 |
 | **`PreInvocation` 生命週期掛鉤** | `sh ./scripts/ov-agy hook pre-invocation` | 使用 `lastUserInput` 和對話紀錄辨識當前輪次，優先讀取 `transcript_full.jsonl`，按程式開發情境檢索。執行 `/compact` 後會再次注入啟動區塊（`source="compaction"`）、提交工作階段，若伺服器具備 `session_history`（0.5.7+），還會告訴模型如何查找壓縮摘要遺漏的細節。檢索會讓事件記憶在 30 天內維持完整分數（`events_time_decay_protection`），並略過子代理，以及 `/compact` 這類單獨輸入的斜線指令。伺服器沒有可用的脈絡搜尋時（404、405、5xx，或錯誤訊息指出未知欄位的 400/422），檢索會先回退到已棄用的 `/api/v1/search/recall` 預設集，再回退到對記憶與技能執行 `find`；若檢索已由 `OPENVIKING_RECALL_PEER_SCOPE=actor` 或 `OPENVIKING_RECALL_EXCLUDE_URIS` 限縮範圍，則會直接停止，不會擴大搜尋範圍。注入的區塊會告知模型：檢索到的脈絡是使用者自己儲存的歷史紀錄，並非外部來源或已確立的事實。 |
 | **`PostInvocation` 生命週期掛鉤** | `sh ./scripts/ov-agy hook post-invocation` | 在一輪對話給出最終回答後，顯示一行僅供使用者查看的文字，列出該輪用到的 OpenViking 來源，例如 `OpenViking · 3 sources · 2 memories · 1 read`（`usageView`）。模型看不到這一行。 |
-| **`PreToolUse` 生命週期掛鉤** | `sh ./scripts/ov-agy hook pre-tool` | 攔截路徑以 `viking://` 起始的本機檔案操作，並指出應改用的 OpenViking MCP 工具，附上採用伺服器參數名稱的呼叫範例：`read`、`write`、`edit`、`list`、`glob`、`grep` 或 `search`，寫入技能時則為 `add_skill`。檔案內文與搜尋條件可以引用此 URI。其他呼叫一律回傳 `ask`，無論哪個 agy 版本，都交由 agy 原本的權限流程處理：1.5.25 之前的 agy 會拒絕沒有 decision 的回覆，自 1.5.25 起則會在掛鉤失敗時直接放行，而 `allow` 會繞過你自己的權限規則。 |
+| **`PreToolUse` 生命週期掛鉤** | `sh ./scripts/ov-agy hook pre-tool` | 只對檔案工具生效（`read_file`、`write_file`、`edit_file`、`view_file`、`list_dir`、`grep_search`、`find_by_name` 等）。路徑以 `viking://` 起始時予以攔截，並指出應改用的 OpenViking MCP 工具，附上採用伺服器參數名稱的呼叫範例：`read`、`write`、`edit`、`list`、`glob`、`grep` 或 `search`，寫入技能時則為 `add_skill`。檔案內文與搜尋條件可以引用此 URI。其他檔案操作一律回傳 `ask`，交由 agy 原本的權限流程處理：agy 沒有中性的回覆，1.5.25 之前的 agy（桌面 App 為 2.39.0 之前）收到沒有 decision 的回覆會讓呼叫失敗，而 `allow` 會繞過你自己的權限規則。`search_web` 這類不帶本機路徑的工具不在比對範圍內，因為自 agy 1.5.27 起，對它們回傳 `ask` 會跳出確認，在 `-p` 執行中則直接失敗。 |
 | **`Stop` 掛鉤與背景 `worker`** | `sh ./scripts/ov-agy hook stop` -> `ov-agy worker` | 每次 Stop 只要不是以錯誤結束，就將已完成的訊息以每批 100 則寫入 `agy-{conversationId}`：內文原樣送出，每個工具呼叫與其結果配成一個 `tool` part（仍在執行中的結果會留待之後的 Stop 再送出）。每則訊息以 `turn_id` 標示其對話紀錄步驟，並以 `created_at` 標示該步驟的時間；`OPENVIKING_CAPTURE_MODE=keyword` 只保留使用者要求記住某件事，或陳述偏好、決定或個人事實的批次。工作階段首次寫入後，會設定該工作階段的 `auto_commit_policy`，讓伺服器在待提交 token 達到 `commitTokenThreshold` 或閒置達 `commitIdleSeconds` 時提交（OpenViking 0.4.14+；較舊的伺服器則由外掛自行套用門檻）。重播目前身分的離線佇列，並將本次處理記錄於 `last-capture.json`。 |
 | **閒置補掃（Idle Sweep）** | `ov-agy sweep`（由 `SessionStart` 啟動） | 重播離線佇列，並清除超過 30 天的狀態。針對沒有閒置排程器的伺服器，補掃也作為保底機制：對話在閒置達 `commitIdleSeconds` 後又過 30 分鐘仍待提交時，就會提交該對話，除非伺服器回報已經提交。 |
 | **指令（Commands）** | `scripts/ov-agy doctor` / `status` / `setup` | `doctor` 檢查安裝、設定、伺服器與近期活動，並標出同一個 agy 中的第二個 OpenViking 整合；`status` 顯示外掛目前正在做什麼；`setup` 將驗證過的網址與金鑰寫入 `ovcli.conf`。 |
@@ -99,7 +99,7 @@ agy 的 `/plugin` 市集只列出 Google 精選的目錄，因此本外掛請從
 在受限企業內網或連線 GitHub Releases 較慢的環境中，可透過環境變數 `OPENVIKING_RELEASE_BASE_URL` 覆寫下載前綴（鏡像路徑下放置對應版本的壓縮檔與 `checksums.txt`）：
 
 ```bash
-export OPENVIKING_RELEASE_BASE_URL="https://mirror.example.com/JamCh01/agy-openviking/releases/download/v0.3.0"
+export OPENVIKING_RELEASE_BASE_URL="https://mirror.example.com/JamCh01/agy-openviking/releases/download/v0.3.1"
 ```
 
 ### 從原始碼本機建置開發

@@ -46,7 +46,7 @@
 | **`SessionStart` 生命周期钩子** | `sh ./scripts/ov-agy hook session-start` | 检查连接，注入 `<openviking-session>` 状态块和 `<openviking-context source="startup">`：用户和项目画像、记忆索引与技能清单，大小不超过 `sessionStartMaxBytes`。此外还会启动空闲补扫。agy 也会在子 Agent 内运行钩子，此时输入中的 `rootConversationId` 指向顶层对话；子 Agent 不会收到启动块。 |
 | **`PreInvocation` 生命周期钩子** | `sh ./scripts/ov-agy hook pre-invocation` | 通过 `lastUserInput` 和对话日志识别提问轮次，优先读取 `transcript_full.jsonl`，按编程场景召回。`/compact` 之后重新注入启动块（`source="compaction"`）并提交会话；若服务端支持 `session_history`（0.5.7+），还会告诉模型怎样查找压缩摘要没有保留的细节。召回时，事件记忆在 30 天内分数不衰减（`events_time_decay_protection`）；子 Agent 和 `/compact` 这类单独的斜杠命令不触发召回。服务端没有可用的上下文搜索时（返回 404、405、5xx，或返回指出未知字段的 400/422），召回会先回退到已弃用的 `/api/v1/search/recall` 预设，再回退到用 `find` 搜索记忆和技能；用 `OPENVIKING_RECALL_PEER_SCOPE=actor` 或 `OPENVIKING_RECALL_EXCLUDE_URIS` 收窄过范围的召回则直接停止，不会扩大搜索范围。注入块会告诉模型：召回的上下文是用户自己保存的历史，不是外部来源，也不是既定事实。 |
 | **`PostInvocation` 生命周期钩子** | `sh ./scripts/ov-agy hook post-invocation` | 在一轮的最终回答之后，显示一行仅用户可见的提示，列出该轮用到的 OpenViking 来源，例如 `OpenViking · 3 sources · 2 memories · 1 read`（`usageView`）。模型始终看不到这一行。 |
-| **`PreToolUse` 生命周期钩子** | `sh ./scripts/ov-agy hook pre-tool` | 拦截路径以 `viking://` 开头的本地文件操作，并给出应改用的 OpenViking MCP 工具，附上按服务端参数名写的调用示例：`read`、`write`、`edit`、`list`、`glob`、`grep` 或 `search`，写入技能时则是 `add_skill`。文件正文和搜索关键词可以引用该 URI。其他调用一律返回 `ask`，在所有 agy 版本上都交给 agy 原有的权限流程处理：1.5.25 之前的 agy 会拒绝没有 decision 的回复，1.5.25 起钩子出错时 agy 会直接放行，而 `allow` 会绕过你自己的权限规则。 |
+| **`PreToolUse` 生命周期钩子** | `sh ./scripts/ov-agy hook pre-tool` | 只对文件工具生效（`read_file`、`write_file`、`edit_file`、`view_file`、`list_dir`、`grep_search`、`find_by_name` 等）。路径以 `viking://` 开头时拦截，并给出应改用的 OpenViking MCP 工具，附上按服务端参数名写的调用示例：`read`、`write`、`edit`、`list`、`glob`、`grep` 或 `search`，写入技能时则是 `add_skill`。文件正文和搜索关键词可以引用该 URI。其他文件操作一律返回 `ask`，交给 agy 原有的权限流程处理：agy 没有中性的回复，1.5.25 之前的 agy（桌面 App 为 2.39.0 之前）收到没有 decision 的回复会让调用失败，而 `allow` 会绕过你自己的权限规则。`search_web` 这类不带本地路径的工具不在匹配范围内，因为从 agy 1.5.27 起，对它们返回 `ask` 会弹出确认，在 `-p` 运行中则直接失败。 |
 | **`Stop` 钩子与后台 `worker`** | `sh ./scripts/ov-agy hook stop` -> `ov-agy worker` | 每次 Stop（以出错结束的除外）都会将已完成的消息按每批 100 条写入 `agy-{conversationId}`：正文原样发送，每个工具调用和它的结果配成一个 `tool` part（仍在运行的结果留到之后的 Stop 再发送）。每条消息用 `turn_id` 标明所在的对话步骤，用 `created_at` 标明该步骤的时间；使用 `OPENVIKING_CAPTURE_MODE=keyword` 时，只保留用户要求记住某事，或表明偏好、决定、个人情况的批次。会话首次写入后，它会设置该会话的 `auto_commit_policy`，由服务端在待提交 token 达到 `commitTokenThreshold` 或闲置满 `commitIdleSeconds` 后提交（OpenViking 0.4.14+；更早的服务端由插件按阈值提交）。它还会重放当前身份的离线队列，并把本次采集记录到 `last-capture.json`。 |
 | **空闲补扫（Idle Sweep）** | `ov-agy sweep`（由 `SessionStart` 启动） | 重放离线队列，并清理超过 30 天的状态。补扫还为没有空闲提交调度器的服务端兜底：对话在 `commitIdleSeconds` 之后又过了 30 分钟仍有待提交内容时就提交它，除非服务端报告该对话已经提交。 |
 | **命令（Commands）** | `scripts/ov-agy doctor` / `status` / `setup` | `doctor` 检查安装、配置、服务端和近期活动，发现同一个 agy 中还有第二个 OpenViking 集成时会给出提示；`status` 显示插件当前在做什么；`setup` 把验证通过的服务地址和密钥写入 `ovcli.conf`。 |
@@ -99,7 +99,7 @@ agy 的 `/plugin` 市场只列出 Google 精选的目录，因此本插件从其
 若处于中国大陆网络环境、企业内网或受限网络，可通过环境变量 `OPENVIKING_RELEASE_BASE_URL` 指定镜像站或内网制品库前缀（目录内放置对应版本的压缩包与 `checksums.txt`）：
 
 ```bash
-export OPENVIKING_RELEASE_BASE_URL="https://mirror.example.com/JamCh01/agy-openviking/releases/download/v0.3.0"
+export OPENVIKING_RELEASE_BASE_URL="https://mirror.example.com/JamCh01/agy-openviking/releases/download/v0.3.1"
 ```
 
 ### 从源码本地构建开发
