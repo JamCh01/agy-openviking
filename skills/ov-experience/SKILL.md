@@ -24,6 +24,25 @@ OpenViking extracts Experiences (proven procedures and lessons from earlier work
 - Pass the exact `viking://...` URI returned by `find` or `search` verbatim to `read`.
 - Never fabricate `viking://user/default/memories/experiences/...` or uid-less `viking://user/memories/experiences/...` paths, and never strip or rewrite the user segment of a returned URI.
 
+## Servers Without the Home Alias
+
+`viking://~` names the caller's own space. Servers older than OpenViking 0.4.16 do not know the alias and reject it with `INVALID_URI` (HTTP 400). Retry once against the explicit root, taken from evidence rather than guessed:
+
+- When a canonical `viking://user/<user_id>/...` URI is already in this conversation (the injected `<openviking-context>` block or an earlier OpenViking tool result), search `viking://user/<user_id>/memories/experiences`.
+- Otherwise repeat the query without `target_uri` and keep only hits whose URI contains `/memories/experiences/`. Reuse their user segment for the reads and for any later Experience search in this task.
+
+If neither gives a root, continue without Experience guidance.
+
+## Session Evidence
+
+The plugin captures each OpenViking MCP call as its own tool record under its bare name (`find`, `search`, `read`), and the server learns from those records which Experiences were used:
+
+- A completed `find`, `search` or `list` whose result contains an Experience URI records that the Experience was recalled.
+- A completed `read` of an Experience URI records that it was applied and ties the rest of the work to it.
+- Failed or cancelled calls do not count. An Experience that only appears in the injected context leaves no tool record until you read it.
+
+So retrieve and read Experiences with the real MCP tools rather than quoting a URI from memory, and leave tool capture on (`captureToolCalls`, the default).
+
 ## Applying an Experience
 
 - The user's current instructions, the repository code and live command output take precedence over any Experience.

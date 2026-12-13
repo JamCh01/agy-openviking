@@ -1,5 +1,6 @@
 //! Detached background worker for turn capture, anti-poisoning sanitization, and WAL replay.
 
+use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
@@ -10,6 +11,7 @@ use crate::cli::WorkerArgs;
 use crate::client::OvClient;
 use crate::config::{self, ResolvedConfig};
 use crate::hooks::transcript;
+use crate::redact::{self, Redactor};
 use crate::wal::{WalEntry, WalOp, WalStore};
 use crate::wire::{
     ConversationState, LastCaptureSnapshot, OvAddMessageRequest, OvAutoCommitPolicy, OvMessagePart,
@@ -302,16 +304,17 @@ pub async fn run(args: WorkerArgs) -> Result<()> {
     Ok(())
 }
 
-/// The messages a batch of turns becomes: sanitized, filtered and shaped, with the step index
-/// as `turn_id` and the step's time as `created_at`. Keyword mode keeps a batch only when the
-/// user said something worth remembering; a batch it drops is settled, so the cursor still
-/// moves past it.
+/// The messages a batch of turns becomes: sanitized, filtered, redacted and shaped, with the
+/// step index as `turn_id` and the step's time as `created_at`. Keyword mode keeps a batch
+/// only when the user said something worth remembering; a batch it drops is settled, so the
+/// cursor still moves past it.
 fn build_payloads(
     cfg: &ResolvedConfig,
     turns: &[transcript::RawTranscriptTurn],
     peer: Option<&String>,
 ) -> Vec<OvAddMessageRequest> {
     let capture_filters = config::compile_input_filters(&cfg.capture_filters);
+    let (redactor, turns) = redact_batch(cfg, turns);
     let payloads: Vec<OvAddMessageRequest> = turns
         .iter()
         .filter(|turn| cfg.capture_assistant_turns || turn.role == "user")
@@ -321,6 +324,7 @@ fn build_payloads(
                 &capture_filters,
                 cfg.capture_tool_max_chars,
                 cfg.capture_tool_calls && cfg.capture_assistant_turns,
+                &redactor,
             )
             .map(|parts| OvAddMessageRequest {
                 role: turn.role.clone(),
@@ -341,6 +345,52 @@ fn build_payloads(
         return Vec::new();
     }
     payloads
+}
+
+/// Teaches a redactor every secret the batch reveals before any of it is shaped, so a password
+/// the user states in one turn also goes from the commands and terminal input of later turns.
+/// What a terminal-input call types right after a password prompt is a password, whatever it
+/// looks like, so that input is replaced in the returned turns.
+fn redact_batch<'a>(
+    cfg: &ResolvedConfig,
+    turns: &'a [transcript::RawTranscriptTurn],
+) -> (Redactor, Cow<'a, [transcript::RawTranscriptTurn]>) {
+    let mut redactor = Redactor::new(cfg);
+    if !redactor.enabled() {
+        return (redactor, Cow::Borrowed(turns));
+    }
+    let mut typed_at_prompt: Vec<(usize, usize)> = Vec::new();
+    let mut prompt_open = false;
+    for (turn_idx, turn) in turns.iter().enumerate() {
+        redactor.learn(&turn.text);
+        if turn.role == "user" {
+            prompt_open = false;
+        }
+        for (tool_idx, tool) in turn.tools.iter().enumerate() {
+            if let Some(typed) = redact::typed_input(&tool.name, &tool.input) {
+                if prompt_open {
+                    redactor.learn_secret(typed, "password");
+                    typed_at_prompt.push((turn_idx, tool_idx));
+                }
+            }
+            redactor.learn_value(&tool.input);
+            redactor.learn(&tool.output);
+            prompt_open = redact::ends_with_password_prompt(&tool.output);
+        }
+    }
+    if typed_at_prompt.is_empty() {
+        return (redactor, Cow::Borrowed(turns));
+    }
+    let mut owned = turns.to_vec();
+    for (turn_idx, tool_idx) in typed_at_prompt {
+        if let Some(tool) = owned
+            .get_mut(turn_idx)
+            .and_then(|turn| turn.tools.get_mut(tool_idx))
+        {
+            tool.input = redact::redact_typed_input(&tool.input);
+        }
+    }
+    (redactor, Cow::Owned(owned))
 }
 
 /// The auto-commit policy this configuration asks the server to hold. Every field is named,

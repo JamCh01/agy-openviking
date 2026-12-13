@@ -246,6 +246,21 @@ pub struct OvApiError {
     pub code: Option<String>,
     #[serde(default)]
     pub message: Option<String>,
+    /// `details.retryable: true` marks a conflict (HTTP 409) worth sending again later.
+    #[serde(default)]
+    pub details: Option<Value>,
+}
+
+impl OvApiError {
+    /// Whether the server marked this error `details.retryable`.
+    #[must_use]
+    pub fn retryable(&self) -> bool {
+        self.details
+            .as_ref()
+            .and_then(|d| d.get("retryable"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+    }
 }
 
 /// Standard `OpenViking` HTTP JSON response wrapper.
@@ -318,6 +333,9 @@ pub struct OvContextSearchRequest {
     pub max_tokens: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub rewrite: Option<Value>,
+    /// Bullets the server's digest may write; sent only with a rewrite, when configured.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rewrite_max_bullets: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub score_threshold: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -637,6 +655,9 @@ pub struct LastRecallSnapshot {
     /// The server path that answered: `context`, `recall` (the deprecated preset) or `find`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub via: Option<String>,
+    /// The deadline recall had for this query, after the hook budget capped it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deadline_ms: Option<u64>,
 }
 
 /// Outcome of the latest capture pass, written to `<plugin data>/last-capture.json`.
@@ -746,7 +767,19 @@ pub struct DoctorReport {
     pub pending_wal_bytes: u64,
     pub data_dirs: Vec<DataDirReport>,
     pub recall_timeout_ms: u64,
+    /// The deadline a long prompt gets (`recallLongTimeoutMs`).
+    #[serde(default)]
+    pub recall_long_timeout_ms: u64,
+    /// `recallContextTimeoutMs`: one deadline for every prompt, when set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recall_context_timeout_ms: Option<u64>,
+    /// The deadline rule in words, e.g. `3800–15000 ms by prompt length`.
+    #[serde(default)]
+    pub recall_deadline: String,
     pub recall_query_expansion: Option<String>,
+    /// Whether captured text loses credentials before it is queued or sent.
+    #[serde(default)]
+    pub redact_secrets: bool,
     pub commit_token_threshold: u64,
     pub capture_tool_calls: bool,
     pub idle_sweep: bool,

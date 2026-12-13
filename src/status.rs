@@ -55,8 +55,11 @@ struct StatusReport {
     auto_recall: bool,
     recall_limit: usize,
     recall_timeout_ms: u64,
+    /// The deadline rule in words, e.g. `3800–15000 ms by prompt length`.
+    recall_deadline: String,
     auto_capture: bool,
     capture_tool_calls: bool,
+    redact_secrets: bool,
     commit_token_threshold: u64,
     /// The commit rule in words, e.g. `server commits at 100000 tokens / 1800 s idle`.
     commit_rule: String,
@@ -93,8 +96,10 @@ pub async fn run(args: StatusArgs) -> i32 {
         auto_recall: cfg.auto_recall,
         recall_limit: cfg.recall_limit,
         recall_timeout_ms: cfg.recall_timeout_ms,
+        recall_deadline: cfg.recall_deadline_summary(),
         auto_capture: cfg.auto_capture,
         capture_tool_calls: cfg.capture_tool_calls,
+        redact_secrets: cfg.redact_secrets,
         commit_token_threshold: cfg.commit_token_threshold,
         commit_rule: crate::doctor::commit_rule(&cfg),
         usage_view: cfg.usage_view.clone(),
@@ -221,7 +226,7 @@ fn render(r: &StatusReport) -> String {
         || "never".to_string(),
         |last| {
             format!(
-                "{} {}, {} chars, {} ms{}",
+                "{} {}, {} chars, {} ms{}{}",
                 if last.outcome.is_empty() {
                     "recorded"
                 } else {
@@ -230,6 +235,8 @@ fn render(r: &StatusReport) -> String {
                 describe_age(last.timestamp_ms),
                 last.injected_chars,
                 last.latency_ms,
+                last.deadline_ms
+                    .map_or_else(String::new, |ms| format!(" of {ms}")),
                 last.via
                     .as_deref()
                     .filter(|via| *via != "context")
@@ -238,10 +245,10 @@ fn render(r: &StatusReport) -> String {
         },
     );
     lines.push(format!(
-        "  recall    {} · limit {} · {} ms · last: {recall}",
+        "  recall    {} · limit {} · {} · last: {recall}",
         on_off(r.auto_recall),
         r.recall_limit,
-        r.recall_timeout_ms
+        r.recall_deadline
     ));
     let capture = r.last_capture.as_ref().map_or_else(
         || "never".to_string(),
@@ -262,9 +269,10 @@ fn render(r: &StatusReport) -> String {
         },
     );
     lines.push(format!(
-        "  capture   {} · tool calls {} · {} · last: {capture}",
+        "  capture   {} · tool calls {} · secret redaction {} · {} · last: {capture}",
         on_off(r.auto_capture),
         on_off(r.capture_tool_calls),
+        on_off(r.redact_secrets),
         r.commit_rule
     ));
     let inject = r.last_inject.as_ref().map_or_else(
@@ -318,8 +326,10 @@ mod tests {
             auto_recall: true,
             recall_limit: 6,
             recall_timeout_ms: 3800,
+            recall_deadline: "3800–15000 ms by prompt length".into(),
             auto_capture: true,
             capture_tool_calls: true,
+            redact_secrets: false,
             commit_token_threshold: 20_000,
             commit_rule: "server commits at 20000 tokens / 1800 s idle".into(),
             usage_view: "summary".into(),
@@ -329,7 +339,19 @@ mod tests {
             pending_wal_entries: 2,
             data_dir: "/tmp/data".into(),
             last_inject: None,
-            last_recall: None,
+            last_recall: Some(LastRecallSnapshot {
+                timestamp_ms: config::now_epoch_ms(),
+                conversation_id: "c".into(),
+                ov_session_id: "agy-c".into(),
+                peer_id: String::new(),
+                outcome: "failed".into(),
+                latency_ms: 3801,
+                query_chars: 9000,
+                injected_chars: 0,
+                error: Some("timed out".into()),
+                via: None,
+                deadline_ms: Some(3800),
+            }),
             last_capture: Some(LastCaptureSnapshot {
                 timestamp_ms: config::now_epoch_ms(),
                 conversation_id: "c".into(),
@@ -352,6 +374,18 @@ mod tests {
             "3 captured, 0 queued, 0 rejected, commit pending (4210/20000), policy kept"
         ));
         assert!(text.contains("queue     2 pending"));
+        assert!(
+            text.contains("recall    on · limit 6 · 3800–15000 ms by prompt length"),
+            "{text}"
+        );
+        assert!(
+            text.contains("tool calls on · secret redaction off"),
+            "{text}"
+        );
+        assert!(
+            text.contains("last: failed 0s ago, 0 chars, 3801 ms of 3800"),
+            "{text}"
+        );
         let _: Value = serde_json::to_value(&report).unwrap();
     }
 }

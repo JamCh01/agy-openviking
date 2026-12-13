@@ -11,8 +11,53 @@ that section as the GitHub release notes.
 
 ## [Unreleased]
 
+### Added
+
+- Optional credential redaction, off by default. With `redactSecrets: true` in your
+  personal settings (or `OPENVIKING_REDACT_SECRETS=1`), captured text, tool calls and their
+  results, recall queries and the offline queue lose credentials before they are written to
+  disk or sent. This covers passwords on command lines, input typed at a password prompt,
+  secret environment and setting assignments, `user:pass@host`, Bearer and API-key headers,
+  known token formats, private key blocks, "password is …" / "密码是 …", and the configured
+  OpenViking key. A secret found once is removed everywhere in the batch. Entries queued
+  earlier are redacted again on replay. Code, placeholders, hashes and test output stay as
+  they are. Repository files cannot turn it on or off; `doctor` and `status` show whether it
+  is on.
+- `recallCompress` (`OPENVIKING_RECALL_COMPRESS`), upstream's name for the server rewrite,
+  is read alongside `recallRewrite`. `recallCompressMaxBullets` is sent as
+  `rewrite_max_bullets` together with a rewrite.
+- `recallContextTimeoutMs` (`OPENVIKING_RECALL_CONTEXT_TIMEOUT_MS`), upstream's name, fixes
+  one recall deadline for every prompt.
+- The `ov-experience` skill explains what to do when a server older than 0.4.16 rejects
+  `viking://~`, and which OpenViking tool calls tell the server that an Experience was
+  used.
+
+### Changed
+
+- The recall deadline follows the prompt. A short prompt keeps the 3.8 s deadline; from 500
+  characters it rises in a straight line to 15 s at 4000 (`recallLongTimeoutMs`,
+  `OPENVIKING_RECALL_LONG_TIMEOUT_MS`); a CJK character counts as three. Before, a prompt of
+  8,000–10,000 characters, which a production server took 4–5 s to search, timed out at
+  3.8 s with no memories. A rewrite always gets the long deadline, and query expansion
+  adds 5 s. Every deadline stays within the hook's 27 s budget, and `last-recall.json`
+  records the one used as `deadline_ms`. The prompt is still searched whole: every shortened
+  query tried returned different memories.
+- `mcp-proxy` forwards `notifications/initialized` to a stateless server on a task of its
+  own instead of waiting for its round trip, so `tools/list` comes back about one request
+  sooner (about 1.2 s against a production server). A server that keeps a session still
+  gets `initialized` before any other request, since it refuses requests until then. Other
+  notifications, and replies to server requests, no longer hold up the reader either.
+- Captures that the server answers with `408`, or with a `409` marked
+  `details.retryable`, wait in the offline queue, as upstream's do, instead of being
+  rejected.
+
 ### Fixed
 
+- Recalled text could end its own context block: only `<openviking-context` in lower case
+  was neutralized, while capture strips the block up to the first closing tag in any
+  letter case. Both tags are now neutralized in any case, and so is the
+  `<relevant-memories>` wrapper other OpenViking plugins use, which capture now also strips.
+- Captured text, tool input and tool output no longer carry NUL characters.
 - The documentation, and the 0.3.1 entry below, gave the wrong agy version for a
   `PreToolUse` reply without a decision.
   The agy CLI denies such a call before 1.5.30, not only before 1.5.25: 1.5.25 made hooks

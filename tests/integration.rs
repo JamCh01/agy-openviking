@@ -60,6 +60,10 @@ struct TestConfigPaths {
 struct MockServerState {
     search_hits: AtomicUsize,
     last_search_body: Mutex<Option<Value>>,
+    /// How long the context search takes to answer, in milliseconds.
+    search_delay_ms: AtomicUsize,
+    /// Status and body every message write gets instead of success.
+    messages_error: Mutex<Option<(u16, Value)>>,
     observed_peers: Mutex<Vec<String>>,
     observed_auth_headers: Mutex<Vec<ObservedAuth>>,
     fail_messages_503: AtomicBool,
@@ -246,6 +250,10 @@ async fn handle_search(
         .last_search_body
         .lock()
         .expect("last_search_body mutex should not be poisoned") = Some(body.clone());
+    let delay = state.search_delay_ms.load(Ordering::SeqCst);
+    if delay > 0 {
+        tokio::time::sleep(Duration::from_millis(delay as u64)).await;
+    }
 
     let query = body.get("query").and_then(Value::as_str).unwrap_or("");
     Json(json!({
@@ -292,6 +300,18 @@ async fn handle_add_message(
     Json(body): Json<Value>,
 ) -> Response {
     record_common_headers(&state, &headers);
+    let injected = state
+        .messages_error
+        .lock()
+        .expect("messages_error mutex should not be poisoned")
+        .clone();
+    if let Some((status, body)) = injected {
+        return (
+            StatusCode::from_u16(status).expect("a valid status"),
+            Json(body),
+        )
+            .into_response();
+    }
     if state.fail_messages_503.load(Ordering::SeqCst) {
         return (
             StatusCode::SERVICE_UNAVAILABLE,
@@ -3046,6 +3066,135 @@ fn run_with(args: &[&str], envs: &[(String, String)]) -> CommandOutput {
     run_hook_cmd(args, "", &refs)
 }
 
+/// With `redactSecrets` on, credentials leave a capture before it is queued on disk or sent: a
+/// password in the prompt, on a command line, in a connection string and an environment
+/// assignment, a private key in the output, and what the user typed at a password prompt,
+/// which also goes from the assistant's reply. An entry queued while it was off (the default)
+/// keeps its secrets on disk and loses them on replay once it is on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn capture_redacts_credentials_before_the_queue_and_the_server() {
+    let mock = Arc::new(MockServerState::default());
+    mock.fail_messages_503.store(true, Ordering::SeqCst);
+    let server = spawn_mock_ov_server(mock.clone()).await;
+    let temp = TempDir::new().unwrap();
+    let paths = setup_test_ovcli(
+        temp.path(),
+        &format!("http://{}", server.addr),
+        "user-key-0123",
+    );
+    let key_body = "b3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9uZQAAAAAAAAABAAAAMwAAAAtzc2gtZW";
+    let lines = [
+        json!({"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE",
+            "content":"Check uptime on the box; the root password is Sup3r$ecret9."}),
+        json!({"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","tool_calls":[
+            {"name":"run_command","args":{"CommandLine":"ssh root@10.0.0.5"}},
+            {"name":"manage_task","args":{"Action":"send_input","TaskId":"t1","Input":"Typed-Pa55word\n"}},
+            {"name":"run_command","args":{"CommandLine":"export DB_PASSWORD=hunter2hunter2 && psql postgres://app:S3cretPg@db/app -c 'select 1'"}}
+        ]}),
+        json!({"step_index":2,"type":"GENERIC","status":"DONE","content":"root@10.0.0.5's password: "}),
+        json!({"step_index":3,"type":"GENERIC","status":"DONE","content":"Welcome to Ubuntu 24.04\n up 12 days"}),
+        json!({"step_index":4,"type":"GENERIC","status":"DONE",
+            "content":format!("-----BEGIN OPENSSH PRIVATE KEY-----\n{key_body}\n-----END OPENSSH PRIVATE KEY-----\n ?column? \n 1")}),
+        json!({"step_index":5,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE",
+            "content":"Logged in with Typed-Pa55word; uptime is 12 days."}),
+    ];
+    let transcript = temp.path().join("transcript.jsonl");
+    let mut body = String::new();
+    for line in &lines {
+        body.push_str(&line.to_string());
+        body.push('\n');
+    }
+    fs::write(&transcript, body).unwrap();
+    let secrets = [
+        "Sup3r$ecret9",
+        "Typed-Pa55word",
+        "hunter2hunter2",
+        "S3cretPg",
+        key_body,
+    ];
+    let leaked = |text: &str| -> Vec<&str> {
+        secrets
+            .iter()
+            .copied()
+            .filter(|s| text.contains(s))
+            .collect()
+    };
+    let envs = worker_envs(temp.path(), &paths);
+    let tp = transcript.display().to_string();
+    let cwd = temp.path().display().to_string();
+    let worker = |conversation: &str, extra: &[(&str, &str)]| {
+        let mut envs = envs.clone();
+        envs.extend(
+            extra
+                .iter()
+                .map(|(k, v)| ((*k).to_string(), (*v).to_string())),
+        );
+        let out = run_with(
+            &[
+                "worker",
+                "--conversation-id",
+                conversation,
+                "--transcript-path",
+                &tp,
+                "--cwd",
+                &cwd,
+            ],
+            &envs,
+        );
+        assert_eq!(out.exit_code, 0, "{}", out.stderr);
+    };
+    let sent = || -> String {
+        mock.captured_messages
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|m| m.body.to_string())
+            .collect()
+    };
+
+    let on = [("OPENVIKING_REDACT_SECRETS", "1")];
+    // Offline: the queue on disk holds the capture without its credentials.
+    worker("secrets", &on);
+    let wal = fs::read_to_string(active_wal_path(&paths.plugin_data)).unwrap();
+    assert_eq!(leaked(&wal), Vec::<&str>::new(), "{wal}");
+    for kept in [
+        "Check uptime on the box; the root password is [REDACTED].",
+        "ssh root@10.0.0.5",
+        "Welcome to Ubuntu 24.04",
+        "[REDACTED:private-key]",
+        "uptime is 12 days",
+    ] {
+        assert!(wal.contains(kept), "{kept:?} missing from {wal}");
+    }
+
+    // Back online: the replay sends the same redacted turns.
+    mock.fail_messages_503.store(false, Ordering::SeqCst);
+    worker("secrets", &on);
+    let delivered = sent();
+    assert!(delivered.contains("Welcome to Ubuntu 24.04"), "{delivered}");
+    assert_eq!(leaked(&delivered), Vec::<&str>::new(), "{delivered}");
+
+    // Off by default: the capture is queued as it was written.
+    mock.fail_messages_503.store(true, Ordering::SeqCst);
+    worker("default-off", &[]);
+    let raw = fs::read_to_string(active_wal_path(&paths.plugin_data)).unwrap();
+    assert_eq!(
+        leaked(&raw).len(),
+        secrets.len(),
+        "redaction is off by default: {raw}"
+    );
+    // Switched on later, the replay of that entry loses its secrets.
+    mock.fail_messages_503.store(false, Ordering::SeqCst);
+    mock.captured_messages.lock().unwrap().clear();
+    worker("default-off", &on);
+    let replayed = sent();
+    assert!(
+        replayed.contains("root password is [REDACTED]"),
+        "{replayed}"
+    );
+    assert!(!replayed.contains("Sup3r$ecret9"), "{replayed}");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn captures_tool_calls_in_batches_and_hands_commits_to_the_server_policy() {
     let mock = Arc::new(MockServerState::default());
@@ -3333,6 +3482,185 @@ async fn recall_sends_query_expansion_and_event_decay_protection() {
         )["events_time_decay_protection"],
         "7d"
     );
+
+    // `recallCompress` is upstream's name for the server rewrite; its bullet limit goes along.
+    assert!(short.get("rewrite").is_none() && short.get("rewrite_max_bullets").is_none());
+    let compressed = search(
+        "compress",
+        &[
+            ("OPENVIKING_RECALL_COMPRESS", "server"),
+            ("OPENVIKING_RECALL_COMPRESS_MAX_BULLETS", "4"),
+        ],
+    );
+    assert_eq!(compressed["rewrite"], true, "{compressed}");
+    assert_eq!(compressed["rewrite_max_bullets"], 4);
+    let bullets_only = search(
+        "bullets-only",
+        &[("OPENVIKING_RECALL_COMPRESS_MAX_BULLETS", "4")],
+    );
+    assert!(
+        bullets_only.get("rewrite_max_bullets").is_none(),
+        "the bullet limit goes only with a rewrite"
+    );
+}
+
+/// A capture the server answers with 408, or with a 409 it marks `details.retryable`, waits in
+/// the offline queue as upstream's does; any other 409 or a 400 is a rejection.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn capture_queues_timeouts_and_retryable_conflicts() {
+    let mock = Arc::new(MockServerState::default());
+    let server = spawn_mock_ov_server(mock.clone()).await;
+    let conflict = |retryable: bool| {
+        json!({"status": "error", "error": {"code": "CONFLICT", "message": "session is committing",
+            "details": {"retryable": retryable}}})
+    };
+    let cases = [
+        (408, json!({"detail": "Request Timeout"}), true),
+        (409, conflict(true), true),
+        (409, conflict(false), false),
+        (
+            400,
+            json!({"status": "error", "error": {"code": "INVALID_ARGUMENT", "message": "bad part"}}),
+            false,
+        ),
+    ];
+    for (status, body, queued) in cases {
+        let temp = TempDir::new().unwrap();
+        let paths = setup_test_ovcli(
+            temp.path(),
+            &format!("http://{}", server.addr),
+            "user-key-0123",
+        );
+        let transcript = temp.path().join("transcript.jsonl");
+        fs::write(
+            &transcript,
+            format!(
+                "{}\n",
+                json!({"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE",
+                    "content":"Remember that staging deploys run at noon."})
+            ),
+        )
+        .unwrap();
+        *mock.messages_error.lock().unwrap() = Some((status, body.clone()));
+        let tp = transcript.display().to_string();
+        let cwd = temp.path().display().to_string();
+        let out = run_with(
+            &[
+                "worker",
+                "--conversation-id",
+                "retry",
+                "--transcript-path",
+                &tp,
+                "--cwd",
+                &cwd,
+            ],
+            &worker_envs(temp.path(), &paths),
+        );
+        assert_eq!(out.exit_code, 0, "{}", out.stderr);
+        let capture: Value =
+            serde_json::from_slice(&fs::read(paths.plugin_data.join("last-capture.json")).unwrap())
+                .unwrap();
+        let in_queue: usize = fs::read_dir(paths.plugin_data.join("wal"))
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter_map(|dir| fs::read_to_string(dir.path().join("pending.jsonl")).ok())
+            .map(|raw| raw.lines().count())
+            .sum();
+        if queued {
+            assert_eq!(capture["turns_queued"], 1, "{status} {body}: {capture}");
+            assert!(in_queue >= 1, "{status} {body}");
+        } else {
+            assert_eq!(capture["turns_failed"], 1, "{status} {body}: {capture}");
+            assert_eq!(in_queue, 0, "{status} {body}");
+        }
+    }
+}
+
+/// A long prompt takes the server longer to search, so its recall gets the long deadline; a
+/// short one keeps the short deadline. The query goes whole; with `redactSecrets` on, without
+/// its credentials.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn recall_gives_a_long_prompt_the_long_deadline() {
+    let mock = Arc::new(MockServerState::default());
+    mock.search_delay_ms.store(2_500, Ordering::SeqCst);
+    let server = spawn_mock_ov_server(mock.clone()).await;
+    let temp = TempDir::new().unwrap();
+    let paths = setup_test_ovcli(temp.path(), &format!("http://{}", server.addr), "key");
+    let recall = |conversation: &str, prompt: &str, extra: &[(&str, &str)]| {
+        let input = json!({"conversationId": conversation, "cwd": temp.path(),
+            "invocationNum": 0, "lastUserInput": prompt});
+        let started = std::time::Instant::now();
+        let mut envs = vec![
+            ("HOME", temp.path().to_str().unwrap()),
+            (
+                "OPENVIKING_CLI_CONFIG_FILE",
+                paths.cli_conf.to_str().unwrap(),
+            ),
+            (
+                "OPENVIKING_PLUGIN_DATA",
+                paths.plugin_data.to_str().unwrap(),
+            ),
+            // A short deadline below the server's answer time, so only the rule saves it.
+            ("OPENVIKING_RECALL_TIMEOUT_MS", "1000"),
+        ];
+        envs.extend_from_slice(extra);
+        let out = run_hook_cmd(&["hook", "pre-invocation"], &input.to_string(), &envs);
+        assert_eq!(out.exit_code, 0, "{}", out.stderr);
+        let snapshot: Value = serde_json::from_str(
+            &fs::read_to_string(paths.plugin_data.join("last-recall.json")).unwrap(),
+        )
+        .unwrap();
+        (out.stdout, snapshot, started.elapsed())
+    };
+
+    let (short_out, short, short_took) = recall("short", "How do we deploy the gateway?", &[]);
+    assert_eq!(short["deadline_ms"], 1000, "{short}");
+    assert_eq!(short["outcome"], "failed", "{short}");
+    assert_eq!(short_out.trim(), "{}");
+    assert!(
+        short_took < Duration::from_millis(2_400),
+        "took {short_took:?}"
+    );
+
+    let mut prompt = String::from("The staging database password is Tr0ub4dor&3x. ");
+    while prompt.len() < 8_400 {
+        prompt.push_str(
+            "Walk through the deploy pipeline, the gateway rollout and the rollback plan. ",
+        );
+    }
+    prompt.push_str("Finally, list what changed since the last release.");
+    let (long_out, long, _) = recall("long", &prompt, &[]);
+    assert_eq!(long["deadline_ms"], 15_000, "{long}");
+    assert_eq!(long["outcome"], "injected", "{long}");
+    assert!(long_out.contains("Recalled note for:"), "{long_out}");
+    let sent_query = || {
+        mock.last_search_body.lock().unwrap().clone().unwrap()["query"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+    assert_eq!(
+        sent_query(),
+        prompt,
+        "the query is sent whole, as typed by default"
+    );
+
+    mock.search_delay_ms.store(0, Ordering::SeqCst);
+    recall("redacted", &prompt, &[("OPENVIKING_REDACT_SECRETS", "1")]);
+    let query = sent_query();
+    assert!(
+        !query.contains("Tr0ub4dor&3x"),
+        "the password left the machine"
+    );
+    assert!(
+        query.starts_with("The staging database password is [REDACTED]."),
+        "{query}"
+    );
+    assert!(
+        query.ends_with("Finally, list what changed since the last release."),
+        "only the password changes"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -3561,6 +3889,134 @@ async fn mcp_proxy_runs_requests_concurrently_and_reloads_switched_credentials()
     .await
     .unwrap();
     server.abort();
+}
+
+/// agy's startup: `initialize` with roots, `notifications/initialized`, then `tools/list`, which
+/// the proxy answers after a `roots/list` exchange. A stateless server (no `Mcp-Session-Id`)
+/// gets `initialized` on a task of its own, so `tools/list` does not wait for its round trip; a
+/// stateful server has seen `initialized` through before `tools/list` reaches it. Either way the
+/// proxy forwards `initialized` before it exits.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mcp_proxy_pipelines_initialized_only_on_a_stateless_server() {
+    #[derive(Default)]
+    struct Upstream {
+        stateful: AtomicBool,
+        initialized_calls: AtomicUsize,
+        initialized_done: AtomicBool,
+    }
+    const INITIALIZED_DELAY: Duration = Duration::from_millis(1500);
+    for stateful in [false, true] {
+        let upstream = Arc::new(Upstream::default());
+        upstream.stateful.store(stateful, Ordering::SeqCst);
+        let router = Router::new()
+            .route(
+                "/mcp",
+                post(
+                    |State(up): State<Arc<Upstream>>, Json(body): Json<Value>| async move {
+                        let id = body["id"].clone();
+                        match body["method"].as_str().unwrap_or("") {
+                            "initialize" => {
+                                let mut resp = Json(json!({"jsonrpc":"2.0","id":id,"result":{"protocolVersion":"2025-03-26","capabilities":{"tools":{}}}}))
+                                    .into_response();
+                                if up.stateful.load(Ordering::SeqCst) {
+                                    resp.headers_mut()
+                                        .insert("mcp-session-id", HeaderValue::from_static("s-1"));
+                                }
+                                resp
+                            }
+                            "notifications/initialized" => {
+                                up.initialized_calls.fetch_add(1, Ordering::SeqCst);
+                                tokio::time::sleep(INITIALIZED_DELAY).await;
+                                up.initialized_done.store(true, Ordering::SeqCst);
+                                StatusCode::ACCEPTED.into_response()
+                            }
+                            _ => Json(json!({"jsonrpc":"2.0","id":id,"result":{
+                                "tools": [],
+                                "after_initialized": up.initialized_done.load(Ordering::SeqCst)
+                            }}))
+                            .into_response(),
+                        }
+                    },
+                )
+                .delete(|| async { StatusCode::NO_CONTENT }),
+            )
+            .with_state(upstream.clone());
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+
+        let temp = TempDir::new().unwrap();
+        let paths = setup_test_ovcli(temp.path(), &format!("http://{addr}"), "user-key-0123");
+        let workspace = temp.path().join("ws");
+        fs::create_dir_all(&workspace).unwrap();
+        let root_uri = format!("file://{}", workspace.display());
+        let up = upstream.clone();
+        task::spawn_blocking(move || {
+            let mut child = Command::new(ov_agy_bin())
+                .arg("mcp-proxy")
+                .env("HOME", temp.path())
+                .env("OPENVIKING_HOME", &paths.ov_home)
+                .env("OPENVIKING_PLUGIN_DATA", &paths.plugin_data)
+                .env("OPENVIKING_CLI_CONFIG_FILE", &paths.cli_conf)
+                .env("NO_PROXY", "127.0.0.1,localhost")
+                .env("no_proxy", "127.0.0.1,localhost")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap();
+            let mut input = child.stdin.take().unwrap();
+            let mut output = BufReader::new(child.stdout.take().unwrap()).lines();
+            let mut send = |frame: Value| {
+                writeln!(input, "{frame}").unwrap();
+                input.flush().unwrap();
+            };
+            let mut read =
+                || serde_json::from_str::<Value>(&output.next().unwrap().unwrap()).unwrap();
+
+            send(json!({"jsonrpc":"2.0","id":0,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{"roots":{}}}}));
+            assert_eq!(read()["id"], 0);
+            send(json!({"jsonrpc":"2.0","method":"notifications/initialized"}));
+            let asked = std::time::Instant::now();
+            send(json!({"jsonrpc":"2.0","id":1,"method":"tools/list"}));
+            let roots = read();
+            assert_eq!(roots["method"], "roots/list", "{roots}");
+            send(json!({"jsonrpc":"2.0","id":roots["id"],"result":{"roots":[{"uri":root_uri,"name":"ws"}]}}));
+            let listed = read();
+            let waited = asked.elapsed();
+            assert_eq!(listed["id"], 1, "{listed}");
+            if stateful {
+                assert_eq!(
+                    listed["result"]["after_initialized"], true,
+                    "a stateful server must see initialized through first"
+                );
+            } else {
+                assert_eq!(listed["result"]["after_initialized"], false);
+                assert!(
+                    waited < Duration::from_millis(1000),
+                    "tools/list waited {waited:?} for a stateless initialized"
+                );
+            }
+            drop(input);
+            assert!(child.wait().unwrap().success());
+            // The workspace root can name another peer than the proxy's start configuration;
+            // a stateful session is then replaced, which replays `initialized`.
+            let calls = up.initialized_calls.load(Ordering::SeqCst);
+            if stateful {
+                assert!((1..=2).contains(&calls), "{calls} initialized calls");
+            } else {
+                assert_eq!(calls, 1);
+            }
+            assert!(
+                up.initialized_done.load(Ordering::SeqCst),
+                "the proxy exits only after initialized went through"
+            );
+        })
+        .await
+        .unwrap();
+        server.abort();
+    }
 }
 
 /// `setup` checks the key against the server, then merges it into `ovcli.conf` with a 0600

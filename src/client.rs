@@ -15,10 +15,10 @@ use url::Url;
 
 use crate::config::ResolvedConfig;
 use crate::wire::{
-    OvAddMessageRequest, OvAutoCommitPolicy, OvBatchAddMessagesRequest, OvCommitRequest,
-    OvContextSearchRequest, OvCreateSessionRequest, OvEnvelope, OvFindRequest, OvFsEntry,
-    OvHealthResponse, OvLegacyRecallRequest, OvMatchedItem, OvSearchResult, OvSessionConfigRequest,
-    OvSessionMeta, OvSkillItem, OvSkillList, OvSystemStatusResult,
+    OvAddMessageRequest, OvApiError, OvAutoCommitPolicy, OvBatchAddMessagesRequest,
+    OvCommitRequest, OvContextSearchRequest, OvCreateSessionRequest, OvEnvelope, OvFindRequest,
+    OvFsEntry, OvHealthResponse, OvLegacyRecallRequest, OvMatchedItem, OvSearchResult,
+    OvSessionConfigRequest, OvSessionMeta, OvSkillItem, OvSkillList, OvSystemStatusResult,
 };
 
 /// Errors returned by `OpenViking` HTTP operations.
@@ -32,6 +32,8 @@ pub enum ClientError {
         status: u16,
         code: Option<String>,
         message: String,
+        /// The server marked the error `details.retryable` (a 409 conflict worth retrying).
+        retryable: bool,
     },
 
     #[error("invalid JSON response: {0}")]
@@ -45,14 +47,19 @@ pub enum ClientError {
 
 impl ClientError {
     /// Returns `true` when a failed session write should be preserved in the offline WAL
-    /// (network/timeout errors, HTTP 401/403 credential errors awaiting remediation, HTTP 429,
-    /// 5xx, or a 2xx page from something other than `OpenViking`).
+    /// (network/timeout errors, HTTP 401/403 credential errors awaiting remediation, HTTP 408,
+    /// 429, 5xx, a 409 the server marked `details.retryable`, or a 2xx page from something
+    /// other than `OpenViking`).
     #[must_use]
     pub fn should_queue_to_wal(&self) -> bool {
         match self {
             ClientError::Transport(_) | ClientError::UnexpectedBody { .. } => true,
-            ClientError::HttpStatus { status, .. } => {
-                matches!(*status, 401 | 403 | 429) || *status >= 500
+            ClientError::HttpStatus {
+                status, retryable, ..
+            } => {
+                matches!(*status, 401 | 403 | 408 | 429)
+                    || *status >= 500
+                    || (*status == 409 && *retryable)
             }
             ClientError::InvalidJson(_) => false,
         }
@@ -99,6 +106,12 @@ impl OvClient {
             with_system_store: Arc::new(OnceLock::new()),
             cfg,
         })
+    }
+
+    /// The configuration this client was built from.
+    #[must_use]
+    pub fn config(&self) -> &ResolvedConfig {
+        &self.cfg
     }
 
     fn configure(builder: ClientBuilder, cfg: &ResolvedConfig) -> ClientBuilder {
@@ -193,10 +206,12 @@ impl OvClient {
                 .as_ref()
                 .and_then(|e| e.message.clone())
                 .unwrap_or_else(|| "API status=error".to_string());
+            let retryable = env.error.as_ref().is_some_and(OvApiError::retryable);
             return Err(ClientError::HttpStatus {
                 status: status.as_u16(),
                 code: env.error.and_then(|e| e.code),
                 message: msg,
+                retryable,
             });
         }
         Ok(env.result.unwrap_or_default())
@@ -408,6 +423,11 @@ impl OvClient {
             quotas: self.cfg.explicit_recall_limit.map(coding_quotas),
             max_tokens: self.cfg.recall_max_tokens,
             rewrite: self.cfg.recall_rewrite.clone(),
+            rewrite_max_bullets: self
+                .cfg
+                .recall_rewrite
+                .as_ref()
+                .and(self.cfg.recall_rewrite_max_bullets),
             score_threshold: Some(self.cfg.score_threshold),
             peer_scope: if self.cfg.recall_peer_scope == "actor" {
                 Some("actor".to_string())
@@ -927,10 +947,12 @@ fn rendered_search(status: u16, text: &str, budget: usize) -> Result<Option<Stri
             .as_ref()
             .and_then(|e| e.message.clone())
             .unwrap_or_else(|| "search returned error".to_string());
+        let retryable = env.error.as_ref().is_some_and(OvApiError::retryable);
         return Err(ClientError::HttpStatus {
             status,
             code: env.error.and_then(|e| e.code),
             message,
+            retryable,
         });
     }
     Ok(env
@@ -1091,10 +1113,16 @@ fn parse_http_error(status: u16, text: &str) -> ClientError {
                 .get("message")
                 .and_then(Value::as_str)
                 .map_or_else(|| format!("HTTP {status}"), ToString::to_string);
+            let retryable = err_obj
+                .get("details")
+                .and_then(|d| d.get("retryable"))
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
             return ClientError::HttpStatus {
                 status,
                 code,
                 message: msg,
+                retryable,
             };
         }
     }
@@ -1107,6 +1135,7 @@ fn parse_http_error(status: u16, text: &str) -> ClientError {
         } else {
             fallback.chars().take(300).collect()
         },
+        retryable: false,
     }
 }
 
@@ -1153,6 +1182,33 @@ mod tests {
         for status in [401, 403, 429] {
             assert!(!Miss::http(status, "").older_may_answer, "{status}");
         }
+    }
+
+    #[test]
+    fn timeouts_and_retryable_conflicts_wait_in_the_queue() {
+        let queued = |status: u16, body: &str| parse_http_error(status, body).should_queue_to_wal();
+        let conflict = |retryable: &str| {
+            format!(
+                r#"{{"status":"error","error":{{"code":"CONFLICT","message":"session is committing","details":{{"retryable":{retryable}}}}}}}"#
+            )
+        };
+        assert!(queued(408, ""));
+        assert!(queued(409, &conflict("true")));
+        assert!(!queued(409, &conflict("false")));
+        assert!(!queued(
+            409,
+            r#"{"status":"error","error":{"code":"CONFLICT","message":"exists"}}"#
+        ));
+        assert!(!queued(409, "conflict"));
+        for status in [401, 403, 429, 500, 503] {
+            assert!(queued(status, ""), "{status}");
+        }
+        for status in [400, 404, 413, 422] {
+            assert!(!queued(status, ""), "{status}");
+        }
+        // The envelope form of a 2xx reply carries the same flag.
+        let env: OvEnvelope<Value> = serde_json::from_str(&conflict("true")).unwrap();
+        assert!(env.error.as_ref().is_some_and(OvApiError::retryable));
     }
 
     fn hit(uri: &str, kind: &str, score: Option<f64>, summary: &str) -> OvMatchedItem {

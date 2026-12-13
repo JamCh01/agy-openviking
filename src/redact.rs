@@ -1,0 +1,1398 @@
+//! Built-in secret redaction for what the plugin sends on its own: captured messages (text,
+//! tool inputs and tool outputs), recall queries, and the offline queue that holds them.
+//!
+//! A rule finds a credential by its context (a password flag, an `Authorization` header, a
+//! `user:pass@host` URL, a `*_PASSWORD=` assignment, "password is …", a terminal prompt that
+//! asked for one) or by a vendor format (`ghp_…`, `sk-…`, `AKIA…`, JWTs, private-key blocks),
+//! and replaces only the secret, so `--password=[REDACTED]` keeps saying what was there. A
+//! value a rule found is then removed wherever else it appears in the same batch: the password
+//! a user typed into the conversation is also gone from the terminal input that used it.
+//!
+//! Code and ordinary output stay as they are: identifiers, type annotations
+//! (`password: String`), placeholders (`$DB_PASSWORD`, `<password>`, `***`), hashes, UUIDs,
+//! numbers, ports (`ssh -p 22`) and file paths are not credentials. The configured `OpenViking`
+//! key and any credential in `OPENVIKING_EXTRA_HEADERS` are removed by exact match.
+
+use std::borrow::Cow;
+use std::sync::LazyLock;
+
+use regex::{Captures, Match, Regex};
+use serde_json::{Map, Value};
+
+use crate::config::ResolvedConfig;
+use crate::wire::OvMessagePart;
+
+/// What replaces a secret found in context; the context names what it was.
+pub const REDACTED: &str = "[REDACTED]";
+
+/// Shortest value removed everywhere in a batch once a rule has found it. Shorter ones are
+/// removed only where the rule saw them, since `admin` or `1234` also appear as ordinary text.
+const MIN_PROPAGATED_CHARS: usize = 6;
+
+/// Shortest configured credential matched verbatim.
+const MIN_KNOWN_CHARS: usize = 8;
+
+/// How a captured value is judged.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Check {
+    /// A vendor token format: the format itself is the evidence.
+    Format,
+    /// A value in a credential slot (a password flag, a header, a URL, a secret-named variable).
+    Slot,
+    /// A value someone states (`password = …`, "password is …"): a bare value must look like a
+    /// credential rather than a word or code.
+    Statement,
+    /// "密码是 …": like `Statement`, but an explicit 是/为/： makes any ASCII value count.
+    CjkStatement,
+}
+
+/// Extra test on the whole match, e.g. that a variable's name is secret.
+type Gate = fn(&Captures<'_>) -> bool;
+
+struct Rule {
+    kind: &'static str,
+    check: Check,
+    re: Regex,
+    gate: Option<Gate>,
+}
+
+/// A value to remove wherever it appears.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Known {
+    value: String,
+    kind: &'static str,
+}
+
+/// A value followed by its quoting; every slot rule ends with one.
+const VALUE: &str = r#"(?:"(?P<dq>[^"\n]*)"|'(?P<sq>[^'\n]*)'|(?P<bare>[^\s"'`]+))"#;
+
+static RULES: LazyLock<Vec<Rule>> = LazyLock::new(build_rules);
+
+#[allow(clippy::too_many_lines)]
+fn build_rules() -> Vec<Rule> {
+    let v = VALUE;
+    let specs: Vec<(&'static str, Check, String, Option<Gate>)> = vec![
+        // ── Vendor formats ─────────────────────────────────────────────────────────
+        (
+            "github-token",
+            Check::Format,
+            r"(?-u:\b)(?P<s>gh[pousr]_[A-Za-z0-9]{36,255}|github_pat_[A-Za-z0-9_]{60,255})".into(),
+            None,
+        ),
+        ("gitlab-token", Check::Format, r"(?-u:\b)(?P<s>glpat-[A-Za-z0-9_-]{20,})".into(), None),
+        ("slack-token", Check::Format, r"(?-u:\b)(?P<s>xox[abposr]-[A-Za-z0-9-]{10,})".into(), None),
+        (
+            "api-key",
+            Check::Format,
+            r"(?-u:\b)(?P<s>sk-(?:ant-|proj-|svcacct-|admin-)?[A-Za-z0-9_-]{20,})".into(),
+            Some(sk_key_shape),
+        ),
+        (
+            "aws-access-key",
+            Check::Format,
+            r"(?-u:\b)(?P<s>(?:AKIA|ASIA|ABIA|ACCA)[0-9A-Z]{16})(?-u:\b)".into(),
+            None,
+        ),
+        ("google-api-key", Check::Format, r"(?-u:\b)(?P<s>AIza[0-9A-Za-z_-]{35})".into(), None),
+        (
+            "stripe-key",
+            Check::Format,
+            r"(?-u:\b)(?P<s>(?:sk|rk)_(?:live|test)_[0-9A-Za-z]{16,})".into(),
+            None,
+        ),
+        ("npm-token", Check::Format, r"(?-u:\b)(?P<s>npm_[A-Za-z0-9]{36})(?-u:\b)".into(), None),
+        ("pypi-token", Check::Format, r"(?-u:\b)(?P<s>pypi-[A-Za-z0-9_-]{50,})".into(), None),
+        (
+            "huggingface-token",
+            Check::Format,
+            r"(?-u:\b)(?P<s>hf_[A-Za-z0-9]{30,})(?-u:\b)".into(),
+            None,
+        ),
+        (
+            "jwt",
+            Check::Format,
+            r"(?-u:\b)(?P<s>eyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,})".into(),
+            None,
+        ),
+        (
+            "telegram-bot-token",
+            Check::Format,
+            r"(?-u:\b)(?P<s>\d{8,10}:AA[A-Za-z0-9_-]{33})".into(),
+            None,
+        ),
+        // ── Headers ────────────────────────────────────────────────────────────────
+        (
+            "token",
+            Check::Slot,
+            r#"(?i)(?-u:\b)(?:proxy-)?authorization["']?\s*[:=]\s*["']?(?:bearer|basic|token|digest|negotiate|apikey|api-key|sso-key)\s+(?P<s>[A-Za-z0-9._~+/=:-]{8,})"#.into(),
+            None,
+        ),
+        (
+            "token",
+            Check::Slot,
+            r#"(?i)(?-u:\b)(?:proxy-)?authorization["']?\s*[:=]\s*["']?(?P<s>[A-Za-z0-9._~+/=-]{20,})"#.into(),
+            None,
+        ),
+        (
+            "token",
+            Check::Slot,
+            r"(?i)(?-u:\b)bearer\s+(?P<s>[A-Za-z0-9._~+/-]{16,}=*)".into(),
+            Some(bearer_shape),
+        ),
+        (
+            "api-key",
+            Check::Slot,
+            r#"(?i)["']?(?-u:\b)(?:x-api-key|api-key|x-auth-token|x-access-token|x-openviking-api-key|x-goog-api-key|private-token|x-gitlab-token|x-github-token|x-vault-token|x-amz-security-token|x-functions-key|ocp-apim-subscription-key)["']?\s*[:=]\s*["']?(?P<s>[^\s"',;}]{8,})"#.into(),
+            None,
+        ),
+        // ── Connection strings ─────────────────────────────────────────────────────
+        (
+            "password",
+            Check::Slot,
+            r#"(?i)(?-u:\b)[a-z][a-z0-9+.-]{1,30}://[^\s:/@?#"'<>]*:(?P<s>[^\s/@?#"'<>]+)@"#.into(),
+            None,
+        ),
+        (
+            "password",
+            Check::Slot,
+            r#"(?:^|[\s"'=(,])[A-Za-z0-9._%+-]{1,64}:(?P<s>[^\s:@/"'<>]{3,128})@(?:(?:[A-Za-z0-9-]+\.)+[A-Za-z]{2,63}|localhost|\d{1,3}(?:\.\d{1,3}){3})(?-u:\b)"#.into(),
+            Some(not_code_secret),
+        ),
+        // ── Command lines ──────────────────────────────────────────────────────────
+        (
+            "password",
+            Check::Slot,
+            format!(
+                r#"(?i)(?:^|[\s"'(])--?(?:password|passwd|pass|db-password|admin-password|root-password|new-password|old-password|http-password|ftp-password|proxy-password|token|api-key|apikey|api-token|access-token|auth-token|refresh-token|bot-token|client-secret|secret-key|access-key|secret-access-key|passphrase|key-password|keystore-password|storepass|keypass|srcstorepass|deststorepass)(?:=|\s+){v}"#
+            ),
+            Some(flag_value),
+        ),
+        (
+            "password",
+            Check::Slot,
+            r#"(?-u:\b)(?:mysql|mysqldump|mysqladmin|mysqlimport|mysqlshow|mysqlcheck|mariadb|mariadb-dump|mycli)\b[^\n|;&]*?\s-p(?:"(?P<dq>[^"\n]*)"|'(?P<sq>[^'\n]*)'|(?P<bare>[^\s"'`]+))"#.into(),
+            None,
+        ),
+        ("password", Check::Slot, format!(r"(?-u:\b)sshpass\s+(?:-v\s+)?-p\s*{v}"), None),
+        ("password", Check::Slot, format!(r"(?-u:\b)redis-cli\b[^\n|;&]*?\s-a\s+{v}"), None),
+        (
+            "password",
+            Check::Slot,
+            r#"(?-u:\b)curl\b[^\n|;&]*?\s(?:-u|--user|--proxy-user|-U)\s*["']?[^\s:"']*:(?P<s>[^\s"']+)"#.into(),
+            None,
+        ),
+        ("password", Check::Slot, format!(r"(?-u:\b)docker\s+login\b[^\n|;&]*?\s-p\s+{v}"), None),
+        (
+            "password",
+            Check::Slot,
+            r#"\s-(?:passin|passout|pass|k)\s+pass:(?P<s>[^\s"']+)"#.into(),
+            None,
+        ),
+        (
+            "password",
+            Check::Slot,
+            r#"(?-u:\b)(?:echo|printf)\s+(?:-[neE]+\s+)?(?:"(?P<dq>[^"\n]*)"|'(?P<sq>[^'\n]*)'|(?P<bare>[^\s|"'`;&]+))\s*\|\s*(?:sudo\b[^\n|;&]*\s-S\b|passwd\b|chpasswd\b|su\b|sshpass\b)"#.into(),
+            None,
+        ),
+        (
+            "password",
+            Check::Slot,
+            format!(r"(?-u:\b)(?:sudo\b[^\n|;&]*\s-S\b|passwd\b|chpasswd\b)[^\n|;&]*<<<\s*{v}"),
+            None,
+        ),
+        (
+            "password",
+            Check::Slot,
+            r#"(?i)expect\s+[^\n;]*(?:assword|passphrase|密码)[^\n;]*[;\n][ \t]*send\s+(?:--\s+)?(?:"(?P<dq>[^"\n]*)"|'(?P<sq>[^'\n]*)'|\{(?P<bq>[^}\n]*)\})"#.into(),
+            None,
+        ),
+        (
+            "password",
+            Check::Slot,
+            r#"(?i)\.expect\s*\(\s*[^)\n]*(?:assword|passphrase|密码)[^)\n]*\)[ \t]*[;\n]?\s*[\w.]*\.?send(?:line)?\s*\(\s*(?:"(?P<dq>[^"\n]*)"|'(?P<sq>[^'\n]*)')"#.into(),
+            None,
+        ),
+        // ── Variables and settings ─────────────────────────────────────────────────
+        (
+            "secret",
+            Check::Slot,
+            format!(
+                r#"(?m)(?:^|[\s;&|(`'"]|\$env:)(?:export\s+|ENV\s+|set\s+|setx\s+)?(?P<name>[A-Z][A-Z0-9_]{{1,80}})["']?(?:\s*=\s*|\s*:[ \t]*){v}"#
+            ),
+            Some(secret_env_name),
+        ),
+        (
+            "secret",
+            Check::Statement,
+            format!(
+                r#"(?i)(?:^|[^A-Za-z0-9_])["']?(?P<key>[A-Za-z0-9_.-]{{0,40}}?(?:password|passwd|passphrase|secret|token|api[_-]?key|apikey|access[_-]?key|private[_-]?key|client[_-]?secret|auth[_-]?token|credentials?))["']?\s*(?:=|:)[ \t]*{v}"#
+            ),
+            Some(secret_setting_key),
+        ),
+        // ── Statements ─────────────────────────────────────────────────────────────
+        (
+            "password",
+            Check::Statement,
+            format!(
+                r"(?i)(?-u:\b)(?:password|passwd|passphrase|passcode|pass\s?word)(?:\s+for\s+[\w@.:-]+)?\s+(?:is|was)\s+{v}"
+            ),
+            None,
+        ),
+        (
+            "password",
+            Check::CjkStatement,
+            r#"(?:密码|口令|密钥|秘钥|令牌)(?P<sep>\s*(?:是|为|：|:|=)\s*|\s+)(?:"(?P<dq>[^"\n]*)"|'(?P<sq>[^'\n]*)'|“(?P<cq>[^”\n]*)”|「(?P<jq>[^」\n]*)」|`(?P<bq>[^`\n]*)`|(?P<bare>[!-~]+))"#.into(),
+            None,
+        ),
+    ];
+    specs
+        .into_iter()
+        .filter_map(|(kind, check, pattern, gate)| {
+            Regex::new(&pattern).ok().map(|re| Rule {
+                kind,
+                check,
+                re,
+                gate,
+            })
+        })
+        .collect()
+}
+
+/// Removes credentials from text and JSON values. Built once per batch (or per recall query)
+/// from the configuration, then taught the secrets the batch itself reveals.
+#[derive(Debug, Clone)]
+pub struct Redactor {
+    enabled: bool,
+    known: Vec<Known>,
+}
+
+impl Redactor {
+    /// A redactor for `cfg`: on unless `redactSecrets` is off, and already holding the
+    /// configured `OpenViking` key and the credentials in `OPENVIKING_EXTRA_HEADERS`.
+    #[must_use]
+    pub fn new(cfg: &ResolvedConfig) -> Self {
+        let mut redactor = Self {
+            enabled: cfg.redact_secrets,
+            known: Vec::new(),
+        };
+        redactor.add_known(cfg.api_key.trim(), "openviking-api-key", MIN_KNOWN_CHARS);
+        for (name, value) in &cfg.extra_headers {
+            let name = name.to_ascii_lowercase();
+            if ["auth", "token", "key", "secret", "cookie", "session"]
+                .iter()
+                .any(|word| name.contains(word))
+            {
+                let value = value.trim();
+                redactor.add_known(value, "header", MIN_KNOWN_CHARS);
+                if let Some((_, credential)) = value.split_once(char::is_whitespace) {
+                    redactor.add_known(credential.trim(), "header", MIN_KNOWN_CHARS);
+                }
+            }
+        }
+        redactor
+    }
+
+    /// Whether redaction is on.
+    #[must_use]
+    pub fn enabled(&self) -> bool {
+        self.enabled
+    }
+
+    /// A redactor that leaves everything as it is.
+    #[cfg(test)]
+    #[must_use]
+    pub fn off() -> Self {
+        Self {
+            enabled: false,
+            known: Vec::new(),
+        }
+    }
+
+    /// A redactor with the rules only, no configured credentials.
+    #[cfg(test)]
+    #[must_use]
+    pub fn rules_only() -> Self {
+        Self {
+            enabled: true,
+            known: Vec::new(),
+        }
+    }
+
+    fn add_known(&mut self, value: &str, kind: &'static str, min_chars: usize) {
+        if value.chars().count() < min_chars || is_placeholder(value) {
+            return;
+        }
+        if self.known.iter().any(|k| k.value == value) {
+            return;
+        }
+        self.known.push(Known {
+            value: value.to_string(),
+            kind,
+        });
+        // Longer values first, so a value containing a shorter one is replaced whole.
+        self.known
+            .sort_by_key(|k| std::cmp::Reverse(k.value.chars().count()));
+    }
+
+    /// Records the secrets the rules find in `text`, so they vanish everywhere in the batch.
+    pub fn learn(&mut self, text: &str) {
+        if !self.enabled || text.is_empty() {
+            return;
+        }
+        let mut found = Vec::new();
+        let _ = apply_rules(text, &mut found);
+        for known in found {
+            self.learn_secret(&known.value, known.kind);
+        }
+    }
+
+    /// Records the secrets in a JSON value: rule matches in its strings, and the whole string
+    /// under a secret-named key.
+    pub fn learn_value(&mut self, value: &Value) {
+        if !self.enabled {
+            return;
+        }
+        match value {
+            Value::String(s) => self.learn(s),
+            Value::Array(items) => items.iter().for_each(|item| self.learn_value(item)),
+            Value::Object(map) => {
+                for (key, item) in map {
+                    match item {
+                        Value::String(s) if is_secret_key(key) => {
+                            self.learn_secret(s, kind_for_name(key));
+                        }
+                        _ => self.learn_value(item),
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Records one secret found outside the rules, such as what was typed at a password
+    /// prompt. Short or word-like values are not spread across the batch.
+    pub fn learn_secret(&mut self, value: &str, kind: &'static str) {
+        let value = value.trim_matches(|c: char| c.is_whitespace());
+        if propagates(value) {
+            self.add_known(value, kind, MIN_PROPAGATED_CHARS);
+        }
+    }
+
+    /// `text` without the credentials the rules and the learned values find.
+    #[must_use]
+    pub fn redact<'a>(&self, text: &'a str) -> Cow<'a, str> {
+        if !self.enabled || text.is_empty() {
+            return Cow::Borrowed(text);
+        }
+        let mut found = Vec::new();
+        let out = apply_rules(text, &mut found);
+        // A secret the rules found in this text is also removed where it appears bare.
+        let local: Vec<Known> = found
+            .into_iter()
+            .filter(|k| {
+                propagates(&k.value) && !self.known.iter().any(|known| known.value == k.value)
+            })
+            .collect();
+        replace_known(out, self.known.iter().chain(local.iter()))
+    }
+
+    /// A copy of `value` without credentials: the whole string under a secret-named key,
+    /// and rule matches in every other string.
+    #[must_use]
+    pub fn redact_value(&self, value: &Value) -> Value {
+        if !self.enabled {
+            return value.clone();
+        }
+        match value {
+            Value::String(s) => Value::String(self.redact(s).into_owned()),
+            Value::Array(items) => {
+                Value::Array(items.iter().map(|v| self.redact_value(v)).collect())
+            }
+            Value::Object(map) => Value::Object(
+                map.iter()
+                    .map(|(key, item)| {
+                        let item = match item {
+                            Value::String(s) if is_secret_key(key) && !is_placeholder(s) => {
+                                Value::String(REDACTED.to_string())
+                            }
+                            other => self.redact_value(other),
+                        };
+                        (key.clone(), item)
+                    })
+                    .collect::<Map<String, Value>>(),
+            ),
+            other => other.clone(),
+        }
+    }
+
+    /// Redacts captured message parts in place, as queued by an older build.
+    pub fn redact_parts(&self, parts: &mut [OvMessagePart]) {
+        if !self.enabled {
+            return;
+        }
+        for part in parts {
+            match part {
+                OvMessagePart::Text { text } => {
+                    if let Cow::Owned(clean) = self.redact(text) {
+                        *text = clean;
+                    }
+                }
+                OvMessagePart::Tool {
+                    tool_input,
+                    tool_output,
+                    ..
+                } => {
+                    if let Some(input) = tool_input.as_mut() {
+                        *input = self.redact_value(input);
+                    }
+                    if let Some(output) = tool_output.as_mut() {
+                        if let Cow::Owned(clean) = self.redact(output) {
+                            *output = clean;
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Whether the last lines of a command's output ask for a password, so the next input typed
+/// into it is one (`Password:`, `[sudo] password for jam:`, `root@host's password:`,
+/// `Enter passphrase for key …:`, `请输入密码：`).
+#[must_use]
+pub fn ends_with_password_prompt(output: &str) -> bool {
+    static PROMPT: LazyLock<Option<Regex>> = LazyLock::new(|| {
+        Regex::new(
+            r"(?i)(?:password|passphrase|pass phrase|passcode|密码|口令|\bpin\b)[^\n]{0,80}[:：]\s*$",
+        )
+        .ok()
+    });
+    let Some(prompt) = PROMPT.as_ref() else {
+        return false;
+    };
+    output
+        .lines()
+        .rev()
+        .filter(|line| !line.trim().is_empty())
+        .take(2)
+        .any(|line| prompt.is_match(line.trim_end()))
+}
+
+/// The text a terminal-input tool call typed into a running command: agy's
+/// `manage_task(Action="send_input", Input=…)`, or a `send_input`-style tool.
+#[must_use]
+pub fn typed_input<'a>(tool_name: &str, input: &'a Value) -> Option<&'a str> {
+    let field = |names: &[&str]| {
+        names
+            .iter()
+            .find_map(|name| input.get(*name).and_then(Value::as_str))
+    };
+    match tool_name {
+        "manage_task" => {
+            let action = input.get("Action").and_then(Value::as_str)?;
+            (action.trim_matches('"') == "send_input")
+                .then(|| field(&["Input", "input"]))
+                .flatten()
+        }
+        "send_input" | "send_command_input" | "write_stdin" | "terminal_input" => {
+            field(&["Input", "input", "Text", "text", "Chars", "chars"])
+        }
+        _ => None,
+    }
+}
+
+/// The JSON for a terminal-input call with what it typed replaced.
+#[must_use]
+pub fn redact_typed_input(input: &Value) -> Value {
+    let mut out = input.clone();
+    if let Some(map) = out.as_object_mut() {
+        for key in ["Input", "input", "Text", "text", "Chars", "chars"] {
+            if let Some(slot) = map.get_mut(key) {
+                if slot.is_string() {
+                    *slot = Value::String(REDACTED.to_string());
+                }
+            }
+        }
+    }
+    out
+}
+
+fn apply_rules<'a>(text: &'a str, found: &mut Vec<Known>) -> Cow<'a, str> {
+    let mut out = redact_private_keys(text);
+    for rule in RULES.iter() {
+        if let Some(next) = replace_rule(rule, &out, found) {
+            out = Cow::Owned(next);
+        }
+    }
+    out
+}
+
+/// `text` with the secrets `rule` accepts replaced, or `None` when it accepted none.
+fn replace_rule(rule: &Rule, text: &str, found: &mut Vec<Known>) -> Option<String> {
+    if !rule.re.is_match(text) {
+        return None;
+    }
+    let mut changed = false;
+    let replaced = rule.re.replace_all(text, |caps: &Captures<'_>| {
+        let Some(whole) = caps.get(0) else {
+            return String::new();
+        };
+        if rule.gate.is_some_and(|gate| !gate(caps)) {
+            return whole.as_str().to_string();
+        }
+        let Some((secret, quoted)) = secret_of(caps) else {
+            return whole.as_str().to_string();
+        };
+        let span = if quoted {
+            (secret.start(), secret.end())
+        } else {
+            trimmed_span(&secret)
+        };
+        let value = &text[span.0..span.1];
+        if !accepts(rule.check, value, quoted, caps) {
+            return whole.as_str().to_string();
+        }
+        changed = true;
+        if rule.check != Check::Format {
+            found.push(Known {
+                value: value.to_string(),
+                kind: kind_of(rule, caps),
+            });
+        }
+        let label = if rule.check == Check::Format {
+            format!("[REDACTED:{}]", rule.kind)
+        } else {
+            REDACTED.to_string()
+        };
+        let rel_start = span.0 - whole.start();
+        let rel_end = span.1 - whole.start();
+        let w = whole.as_str();
+        format!("{}{label}{}", &w[..rel_start], &w[rel_end..])
+    });
+    changed.then(|| replaced.into_owned())
+}
+
+/// What a variable or setting rule found, by the name it was found under.
+fn kind_of(rule: &Rule, caps: &Captures<'_>) -> &'static str {
+    match caps.name("name").or_else(|| caps.name("key")) {
+        Some(named) if rule.kind == "secret" => kind_for_name(named.as_str()),
+        _ => rule.kind,
+    }
+}
+
+fn kind_for_name(name: &str) -> &'static str {
+    let upper = name.to_ascii_uppercase();
+    if upper.contains("PASS") || upper.ends_with("PWD") {
+        "password"
+    } else if upper.contains("TOKEN") || upper.ends_with("AUTH") {
+        "token"
+    } else if upper.contains("KEY") {
+        "api-key"
+    } else {
+        "secret"
+    }
+}
+
+/// The secret a rule captured and whether it was quoted.
+fn secret_of<'t>(caps: &Captures<'t>) -> Option<(Match<'t>, bool)> {
+    if let Some(m) = caps.name("s") {
+        return Some((m, false));
+    }
+    for name in ["dq", "sq", "cq", "jq", "bq"] {
+        if let Some(m) = caps.name(name) {
+            return Some((m, true));
+        }
+    }
+    caps.name("bare").map(|m| (m, false))
+}
+
+/// A bare value without the punctuation that ends the sentence or the expression around it.
+fn trimmed_span(m: &Match<'_>) -> (usize, usize) {
+    let s = m.as_str();
+    let trimmed = s.trim_end_matches([',', ';', '.', ')', ']', '}', '>', '，', '。', '；', '）']);
+    (m.start(), m.start() + trimmed.len())
+}
+
+fn accepts(check: Check, value: &str, quoted: bool, caps: &Captures<'_>) -> bool {
+    if value.is_empty() || is_placeholder(value) {
+        return false;
+    }
+    match check {
+        Check::Format => true,
+        Check::Slot => quoted || value.chars().count() >= 3,
+        Check::Statement => {
+            if quoted {
+                value.chars().count() >= 3
+            } else {
+                credential_shape(value) && !is_code_like(value)
+            }
+        }
+        Check::CjkStatement => {
+            if quoted {
+                return value.chars().count() >= 3;
+            }
+            let explicit = caps
+                .name("sep")
+                .is_some_and(|sep| sep.as_str().trim().chars().next().is_some());
+            if explicit {
+                value.chars().count() >= 4 && !is_code_like(value)
+            } else {
+                credential_shape(value) && !is_code_like(value)
+            }
+        }
+    }
+}
+
+/// A bare value that reads as a credential: at least four characters with a digit or a symbol.
+fn credential_shape(value: &str) -> bool {
+    value.chars().count() >= 4
+        && value
+            .chars()
+            .any(|c| c.is_ascii_digit() || "!@#$%^&*+=?~/\\|".contains(c))
+}
+
+/// What is not a credential: an empty or masked value, a variable or template reference, an
+/// angle-bracket placeholder, or a stand-in word.
+fn is_placeholder(value: &str) -> bool {
+    let t = value.trim();
+    if t.is_empty() {
+        return true;
+    }
+    if t.starts_with('$')
+        || t.starts_with('%')
+        || t.starts_with("{{")
+        || t.to_ascii_uppercase().starts_with("[REDACTED")
+    {
+        return true;
+    }
+    let wrapped = |open: char, close: char| t.starts_with(open) && t.ends_with(close);
+    if wrapped('<', '>') || wrapped('{', '}') || wrapped('[', ']') || wrapped('(', ')') {
+        return true;
+    }
+    if t.chars().all(|c| {
+        matches!(
+            c,
+            '*' | 'x' | 'X' | '.' | '…' | '•' | '●' | '#' | '-' | '_' | '?'
+        )
+    }) {
+        return true;
+    }
+    let lower = t.to_ascii_lowercase();
+    if lower.starts_with("your") || lower.starts_with("<your") || lower.starts_with("my-") {
+        return true;
+    }
+    matches!(
+        lower.as_str(),
+        "password"
+            | "passwd"
+            | "pass"
+            | "secret"
+            | "token"
+            | "changeme"
+            | "change_me"
+            | "change-me"
+            | "redacted"
+            | "hidden"
+            | "masked"
+            | "example"
+            | "placeholder"
+            | "none"
+            | "null"
+            | "nil"
+            | "undefined"
+            | "true"
+            | "false"
+            | "yes"
+            | "no"
+            | "on"
+            | "off"
+            | "todo"
+            | "tbd"
+            | "replace_me"
+            | "replaceme"
+            | "dummy"
+            | "required"
+            | "optional"
+            | "string"
+            | "str"
+    )
+}
+
+/// A bare value that is code rather than a literal: a call, a generic or path type, a
+/// reference, an attribute chain, or a primitive type name.
+fn is_code_like(value: &str) -> bool {
+    static CHAIN: LazyLock<Option<Regex>> =
+        LazyLock::new(|| Regex::new(r"^[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)+$").ok());
+    static PRIMITIVE: LazyLock<Option<Regex>> =
+        LazyLock::new(|| Regex::new(r"^(?:[iu](?:8|16|32|64|128|size)|f(?:32|64))$").ok());
+    let t = value.trim();
+    t.contains(['(', ')', '<', '>', '[', ']', '{', '}'])
+        || t.contains("::")
+        || t.starts_with('&')
+        || t.starts_with('*')
+        || CHAIN.as_ref().is_some_and(|re| re.is_match(t))
+        || PRIMITIVE.as_ref().is_some_and(|re| re.is_match(t))
+}
+
+/// Long enough and unusual enough to remove wherever it appears.
+fn propagates(value: &str) -> bool {
+    let count = value.chars().count();
+    count >= MIN_PROPAGATED_CHARS
+        && !is_placeholder(value)
+        && (count >= 10 || value.chars().any(|c| !c.is_alphabetic()))
+}
+
+fn sk_key_shape(caps: &Captures<'_>) -> bool {
+    caps.name("s").is_some_and(|m| {
+        let body = m.as_str().trim_start_matches("sk-");
+        body.chars().any(|c| c.is_ascii_digit()) && body.chars().any(|c| c.is_ascii_alphabetic())
+    })
+}
+
+fn bearer_shape(caps: &Captures<'_>) -> bool {
+    caps.name("s").is_some_and(|m| {
+        let token = m.as_str();
+        token.chars().any(|c| c.is_ascii_digit()) || token.len() >= 32
+    })
+}
+
+fn not_code_secret(caps: &Captures<'_>) -> bool {
+    caps.name("s").is_some_and(|m| !is_code_like(m.as_str()))
+}
+
+/// A CLI flag's value that is not the next flag and, unquoted, not a plain word.
+fn flag_value(caps: &Captures<'_>) -> bool {
+    if caps.name("dq").is_some() || caps.name("sq").is_some() {
+        return true;
+    }
+    caps.name("bare").is_some_and(|m| {
+        let v = m.as_str();
+        !v.starts_with('-')
+            && !v.starts_with('@')
+            && (v.chars().count() >= 8 || v.chars().any(|c| !c.is_alphabetic()))
+    })
+}
+
+fn secret_env_name(caps: &Captures<'_>) -> bool {
+    caps.name("name")
+        .is_some_and(|name| is_secret_name(name.as_str()))
+}
+
+fn secret_setting_key(caps: &Captures<'_>) -> bool {
+    caps.name("key").is_some_and(|key| {
+        let lower = key.as_str().to_ascii_lowercase();
+        !["max", "min", "num", "count"]
+            .iter()
+            .any(|prefix| lower.starts_with(prefix))
+    })
+}
+
+/// An upper-case variable named for a credential: `DB_PASSWORD`, `PGPASSWORD`, `MYSQL_PWD`,
+/// `GITHUB_TOKEN`, `AWS_SECRET_ACCESS_KEY`, `REDISCLI_AUTH`. `PWD`, `OLDPWD`, `TOKEN_BUDGET` and
+/// `MAX_TOKENS` are not.
+#[must_use]
+pub fn is_secret_name(name: &str) -> bool {
+    let base = name.trim_end_matches(|c: char| c.is_ascii_digit());
+    let base = base.strip_suffix('_').unwrap_or(base);
+    if ["MAX_", "MIN_", "NUM_"].iter().any(|p| base.starts_with(p))
+        || ["_MAX_", "_MIN_", "_NUM_"].iter().any(|p| base.contains(p))
+    {
+        return false;
+    }
+    base == "PASS"
+        || base == "SECRET"
+        || base == "TOKEN"
+        || base == "AUTH"
+        || [
+            "PASSWORD",
+            "PASSWD",
+            "_PASS",
+            "_PWD",
+            "SECRET",
+            "_TOKEN",
+            "API_KEY",
+            "APIKEY",
+            "ACCESS_KEY",
+            "SECRET_KEY",
+            "PRIVATE_KEY",
+            "SIGNING_KEY",
+            "ENCRYPTION_KEY",
+            "MASTER_KEY",
+            "_AUTH",
+            "CREDENTIALS",
+            "CREDENTIAL",
+        ]
+        .iter()
+        .any(|suffix| base.ends_with(suffix))
+}
+
+/// A JSON key whose string value is a credential as a whole: `password`, `api_key`,
+/// `clientSecret`, `DB_PASSWORD`. `password_hash`, `max_tokens` and `token_count` are not.
+#[must_use]
+pub fn is_secret_key(key: &str) -> bool {
+    if key.chars().any(|c| c.is_ascii_lowercase()) {
+        let squashed: String = key
+            .chars()
+            .filter(char::is_ascii_alphanumeric)
+            .map(|c| c.to_ascii_lowercase())
+            .collect();
+        if ["max", "min", "num", "count"]
+            .iter()
+            .any(|p| squashed.starts_with(p))
+        {
+            return false;
+        }
+        [
+            "password",
+            "passwd",
+            "passphrase",
+            "secret",
+            "token",
+            "apikey",
+            "accesskey",
+            "privatekey",
+            "clientsecret",
+            "credential",
+            "credentials",
+        ]
+        .iter()
+        .any(|suffix| squashed.ends_with(suffix))
+    } else {
+        is_secret_name(key)
+    }
+}
+
+fn replace_known<'a, 'k>(
+    text: Cow<'a, str>,
+    known: impl Iterator<Item = &'k Known>,
+) -> Cow<'a, str> {
+    let mut out = text;
+    for k in known {
+        if out.contains(k.value.as_str()) {
+            out = Cow::Owned(out.replace(k.value.as_str(), &format!("[REDACTED:{}]", k.kind)));
+        }
+    }
+    out
+}
+
+/// PEM private-key blocks, whole or cut off: a `-----BEGIN … PRIVATE KEY-----` marker followed
+/// by key material. A marker without key material (code that looks for one) stays.
+fn redact_private_keys(text: &str) -> Cow<'_, str> {
+    static BEGIN: LazyLock<Option<Regex>> =
+        LazyLock::new(|| Regex::new(r"-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY(?: BLOCK)?-----").ok());
+    static END: LazyLock<Option<Regex>> =
+        LazyLock::new(|| Regex::new(r"-----END (?:[A-Z0-9]+ )*PRIVATE KEY(?: BLOCK)?-----").ok());
+    let (Some(begin_re), Some(end_re)) = (BEGIN.as_ref(), END.as_ref()) else {
+        return Cow::Borrowed(text);
+    };
+    if !text.contains("PRIVATE KEY") {
+        return Cow::Borrowed(text);
+    }
+    let mut out = String::new();
+    let mut cursor = 0;
+    let mut changed = false;
+    let mut search_from = 0;
+    while let Some(begin) = begin_re.find_at(text, search_from) {
+        let after = begin.end();
+        let window_end = (after + 64 * 1024).min(text.len());
+        let window_end = floor_char_boundary(text, window_end);
+        let (body_end, block_end) = if let Some(end) = end_re.find_at(&text[..window_end], after) {
+            (end.start(), end.end())
+        } else {
+            let run = pem_run_end(text, after);
+            (run, run)
+        };
+        let material = text[after..body_end]
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '/' | '='))
+            .count();
+        if material >= 40 {
+            out.push_str(&text[cursor..begin.start()]);
+            out.push_str("[REDACTED:private-key]");
+            cursor = block_end;
+            changed = true;
+        }
+        search_from = block_end.max(after);
+    }
+    if changed {
+        out.push_str(&text[cursor..]);
+        Cow::Owned(out)
+    } else {
+        Cow::Borrowed(text)
+    }
+}
+
+/// Where the material of a key block cut off before its END marker stops: whitespace-separated
+/// runs of base64 (with `\n` escapes when the key sits in a JSON string) and the legacy
+/// `Proc-Type:`/`DEK-Info:` headers. A short word or a character PEM text cannot hold ends
+/// it, so whatever follows the key stays.
+fn pem_run_end(text: &str, start: usize) -> usize {
+    const MIN_LINE: usize = 16;
+    let mut end = start;
+    let mut offset = start;
+    let mut header_value = false;
+    for piece in text[start..].split(|c: char| c.is_ascii_whitespace()) {
+        let piece_start = offset;
+        // Each separator is one ASCII byte.
+        offset += piece.len() + 1;
+        if piece.is_empty() {
+            continue;
+        }
+        if header_value || piece == "Proc-Type:" || piece == "DEK-Info:" {
+            header_value = !header_value;
+            end = piece_start + piece.len();
+            continue;
+        }
+        let pem_len = piece
+            .bytes()
+            .take_while(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'=' | b'\\'))
+            .count();
+        if pem_len < MIN_LINE {
+            break;
+        }
+        end = piece_start + pem_len;
+        if pem_len < piece.len() {
+            break;
+        }
+    }
+    end
+}
+
+fn floor_char_boundary(text: &str, mut index: usize) -> usize {
+    while index > 0 && !text.is_char_boundary(index) {
+        index -= 1;
+    }
+    index
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn redactor() -> Redactor {
+        Redactor {
+            enabled: true,
+            known: Vec::new(),
+        }
+    }
+
+    fn clean(text: &str) -> String {
+        redactor().redact(text).into_owned()
+    }
+
+    #[track_caller]
+    fn assert_redacted(text: &str, secret: &str) {
+        let out = clean(text);
+        assert!(
+            !out.contains(secret),
+            "{secret:?} survived in {out:?} (from {text:?})"
+        );
+        assert!(
+            out.contains("[REDACTED"),
+            "no marker in {out:?} (from {text:?})"
+        );
+    }
+
+    #[track_caller]
+    fn assert_untouched(text: &str) {
+        assert_eq!(clean(text), text, "changed: {text:?}");
+    }
+
+    #[test]
+    fn every_rule_compiles() {
+        assert_eq!(RULES.len(), 33, "a rule failed to compile");
+    }
+
+    #[test]
+    fn command_line_passwords() {
+        assert_redacted("mysql -uroot -pS3cret!x db", "S3cret!x");
+        assert_redacted("mysqldump -u root -p'S3cret x' app > dump.sql", "S3cret x");
+        assert_redacted("mysql --password=S3cret!x -e 'select 1'", "S3cret!x");
+        assert_redacted("psql --password 'Tr0ub4dor&3'", "Tr0ub4dor&3");
+        assert_redacted("sshpass -p 'Abc123xyz' ssh root@10.0.0.5", "Abc123xyz");
+        assert_redacted("sshpass -pAbc123xyz ssh root@10.0.0.5", "Abc123xyz");
+        assert_redacted("redis-cli -h 10.0.0.5 -a S3cretRedis9 ping", "S3cretRedis9");
+        assert_redacted("curl -u admin:S3cret9 https://api.example.com", "S3cret9");
+        assert_redacted(
+            "docker login -u bot -p S3cret9xyz registry.example.com",
+            "S3cret9xyz",
+        );
+        assert_redacted(
+            "openssl rsa -in k.pem -passin pass:S3cret9xyz",
+            "S3cret9xyz",
+        );
+        assert_redacted("gh auth login --token abcdefgh12345678", "abcdefgh12345678");
+        assert_redacted("keytool -list -storepass S3cret9xyz", "S3cret9xyz");
+    }
+
+    #[test]
+    fn root_and_ssh_password_interactions() {
+        assert_redacted("echo 'S3cret9xyz' | sudo -S apt-get update", "S3cret9xyz");
+        assert_redacted("echo \"root:S3cret9xyz\" | chpasswd", "S3cret9xyz");
+        assert_redacted("printf 'S3cret9xyz\\n' | su - root -c whoami", "S3cret9xyz");
+        assert_redacted("sudo -S whoami <<< 'S3cret9xyz'", "S3cret9xyz");
+        assert_redacted(
+            "spawn ssh root@10.0.0.5\nexpect \"*assword:\"\nsend \"S3cret9xyz\\r\"",
+            "S3cret9xyz",
+        );
+        assert_redacted(
+            "spawn su -; expect \"Password:\"; send \"S3cret9xyz\\r\"",
+            "S3cret9xyz",
+        );
+        assert_redacted(
+            "child.expect('Password:')\nchild.sendline('S3cret9xyz')",
+            "S3cret9xyz",
+        );
+        assert_redacted(
+            "晚上八点测试 10.0.0.5 使用 su - 切换至 root 测试，密码是 Abc123xyz",
+            "Abc123xyz",
+        );
+        assert_redacted("root 密码：hunter22，登录后检查", "hunter22");
+        assert_redacted("账号 root 密码 Abc12345 端口 22", "Abc12345");
+        assert_redacted("the root password for 10.0.0.5 is Abc123!x", "Abc123!x");
+        assert_redacted("my password is \"correct horse\"", "correct horse");
+    }
+
+    #[test]
+    fn environment_assignments() {
+        assert_redacted("export DB_PASSWORD=S3cret9xyz", "S3cret9xyz");
+        assert_redacted("PGPASSWORD=abc123xyz psql -h db", "abc123xyz");
+        assert_redacted("MYSQL_PWD='S3cret9' mysql", "S3cret9");
+        assert_redacted(
+            "services:\n  db:\n    environment:\n      MYSQL_ROOT_PASSWORD: example9",
+            "example9",
+        );
+        assert_redacted("      - POSTGRES_PASSWORD=s3cret", "s3cret");
+        assert_redacted("ENV GITHUB_TOKEN=abc123def456", "abc123def456");
+        assert_redacted(r#"{"OPENAI_API_KEY": "abcd1234efgh"}"#, "abcd1234efgh");
+        assert_redacted("$env:AZURE_CLIENT_SECRET = \"S3cret9xyz\"", "S3cret9xyz");
+        assert_redacted(
+            "AWS_SECRET_ACCESS_KEY=wJalrXUtnFEMIK7MDENGbPxRfiCYEXAMPLEKEY",
+            "wJalrXUtnFEMIK7MDENGbPxRfiCYEXAMPLEKEY",
+        );
+        assert_redacted("REDISCLI_AUTH=S3cret9xyz redis-cli", "S3cret9xyz");
+    }
+
+    #[test]
+    fn connection_strings() {
+        assert_redacted("postgres://admin:S3cret!x@db.internal:5432/app", "S3cret!x");
+        assert_redacted("redis://:S3cret9@localhost:6379/0", "S3cret9");
+        assert_redacted(
+            "mongodb+srv://bot:p%40ss9word@cluster0.example.net/db",
+            "p%40ss9word",
+        );
+        assert_redacted(
+            "git clone https://jam:abcdef123456@git.example.com/x.git",
+            "abcdef123456",
+        );
+        assert_redacted("proxy=admin:S3cret9@192.168.1.10:3128", "S3cret9");
+        let out = clean("postgres://admin:S3cret!x@db.internal:5432/app");
+        assert_eq!(out, "postgres://admin:[REDACTED]@db.internal:5432/app");
+    }
+
+    #[test]
+    fn headers_and_tokens() {
+        assert_redacted(
+            "Authorization: Bearer abcdef0123456789xyz",
+            "abcdef0123456789xyz",
+        );
+        assert_redacted(
+            r#"curl -H "Authorization: Basic YWRtaW46czNjcmV0""#,
+            "YWRtaW46czNjcmV0",
+        );
+        assert_redacted(r#"-H "X-API-Key: abcd1234efgh5678""#, "abcd1234efgh5678");
+        assert_redacted(
+            r#"{"headers": {"x-api-key": "abcd1234efgh5678"}}"#,
+            "abcd1234efgh5678",
+        );
+        assert_redacted(
+            "token = Bearer 0123456789abcdefABCDEF",
+            "0123456789abcdefABCDEF",
+        );
+        let ghp = format!(
+            "ghp_{}",
+            "a1B2c3D4e5".repeat(4).chars().take(36).collect::<String>()
+        );
+        assert_redacted(&format!("remote token {ghp} expired"), &ghp);
+        // Token-shaped fixtures are split in the source so secret scanners do not flag them.
+        let anthropic = concat!("sk-", "ant-api03-abcDEF123456ghiJKL789mnoPQR");
+        assert_redacted(&format!("key {anthropic}"), anthropic);
+        let openai = concat!("sk-", "proj-Ab12Cd34Ef56Gh78Ij90Kl12");
+        assert_redacted(&format!("OPENAI {openai}"), openai);
+        let aws = concat!("AKIA", "IOSFODNN7EXAMPLE");
+        assert_redacted(&format!("id {aws} in use"), aws);
+        let google = concat!("AI", "zaSyA1234567890abcdefghijklmnopqrstuv");
+        assert_redacted(google, google);
+        let slack = concat!("xo", "xb-1234567890-abcdefghij");
+        assert_redacted(&format!("slack {slack}"), slack);
+        let gitlab = concat!("gl", "pat-abcdefghij1234567890");
+        assert_redacted(gitlab, gitlab);
+        assert_redacted(
+            concat!(
+                "jwt eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.",
+                "dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U"
+            ),
+            "dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U",
+        );
+        assert_eq!(clean(&format!("id {aws}")), "id [REDACTED:aws-access-key]");
+    }
+
+    #[test]
+    fn private_key_blocks() {
+        let body = "MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC7\nabcDEF0123456789+/abcDEF0123456789+/==";
+        let pem =
+            format!("key:\n-----BEGIN PRIVATE KEY-----\n{body}\n-----END PRIVATE KEY-----\ndone");
+        assert_eq!(clean(&pem), "key:\n[REDACTED:private-key]\ndone");
+        let rsa = format!("-----BEGIN RSA PRIVATE KEY-----\n{body}");
+        assert_eq!(clean(&rsa), "[REDACTED:private-key]");
+        let escaped = format!(
+            r#"{{"private_key": "-----BEGIN OPENSSH PRIVATE KEY-----\n{}\n-----END OPENSSH PRIVATE KEY-----\n"}}"#,
+            body.replace('\n', "\\n")
+        );
+        assert!(!clean(&escaped).contains("MIIEvQ"));
+        // Cut off before END: the key goes, and what follows it stays.
+        let head = format!(
+            "$ head -3 id_rsa\n-----BEGIN RSA PRIVATE KEY-----\n{body}\n$ ls\nREADME.md src"
+        );
+        assert_eq!(
+            clean(&head),
+            "$ head -3 id_rsa\n[REDACTED:private-key]\n$ ls\nREADME.md src"
+        );
+        let cut_json = format!(
+            r#"{{"private_key": "-----BEGIN PRIVATE KEY-----\n{}", "user": "deploy"}}"#,
+            body.replace('\n', "\\n")
+        );
+        assert_eq!(
+            clean(&cut_json),
+            r#"{"private_key": "[REDACTED:private-key]", "user": "deploy"}"#
+        );
+        let encrypted = format!(
+            "-----BEGIN RSA PRIVATE KEY-----\nProc-Type: 4,ENCRYPTED\nDEK-Info: AES-128-CBC,3F17E0A3B2C1D0E9\n\n{body}"
+        );
+        assert_eq!(clean(&encrypted), "[REDACTED:private-key]");
+        assert_untouched(r#"if line.starts_with("-----BEGIN PRIVATE KEY-----") { found = true; }"#);
+        assert_untouched("-----BEGIN PRIVATE KEY-----\nthe file is empty");
+    }
+
+    #[test]
+    fn code_and_ordinary_output_stay() {
+        for text in [
+            "fn password(&self) -> &str { &self.password }",
+            "let password = read_password()?;",
+            "pub api_key: Option<String>,",
+            "password: String,",
+            "    token: u64,",
+            "password: str",
+            "self.password = password",
+            "connect(user=user, password=password)",
+            "PASSWORD_MIN_LENGTH = 8",
+            "OPENVIKING_SKILL_CATALOG_TOKEN_BUDGET=1200",
+            "MAX_TOKENS=4096",
+            "token_count: 3479",
+            r#"{"max_tokens": 1600, "tokens": 1200}"#,
+            "PWD=/Users/jam/project",
+            "OLDPWD=/tmp",
+            "export PATH=/usr/local/bin:$PATH",
+            "password=$DB_PASSWORD",
+            "--password \"$DB_PASSWORD\"",
+            "password: ${{ secrets.DB_PASSWORD }}",
+            "DB_PASSWORD=${DB_PASSWORD:-}",
+            "Password: ********",
+            "password = <password>",
+            "docker login --password-stdin",
+            "pg_dump --password-file /run/secrets/db",
+            "mysql -u root -p app",
+            "ssh -p 22 root@10.0.0.5",
+            "docker run -p 8080:80 nginx",
+            "mkdir -p /tmp/x && cp -p a b",
+            "git@github.com:org/repo.git",
+            "nginx:1.25@sha256:0d17b565c37bcbd895e9d92315a05c1c3c9a29f762b011a10c54a66cd53c9b31",
+            "postgres://user@localhost/db",
+            "postgres://user:password@localhost/db",
+            "sha256: 3a7bd3e2360a3d29eea436fcfb7e44c735d117c42d1c1835420b6b9942dd4f1b",
+            "uuid 123e4567-e89b-12d3-a456-426614174000",
+            "test result: ok. 22 passed; 0 failed; 0 ignored",
+            "The password is required.",
+            "the password is incorrect, try again",
+            "密码是必填项",
+            "密码为空时提示错误",
+            "a Bearer token is sent with each request",
+            "sk-learn-compatible-estimator-api",
+            "Use --token to pass it",
+            "user@example.com wrote",
+            "if password == \"\" { return Err(Empty) }",
+            "REQUIRE_PASSWORD=true",
+            "secret: false",
+            "api_key = os.environ[\"OPENVIKING_API_KEY\"]",
+            "let token = generate_token(&cfg);",
+            "commit 473126e docs: correct the agy version",
+        ] {
+            assert_untouched(text);
+        }
+    }
+
+    #[test]
+    fn learned_secrets_vanish_everywhere_in_the_batch() {
+        let mut r = redactor();
+        r.learn("使用 su - 切换至 root，密码是 Abc123xyz");
+        let out = r.redact("Abc123xyz\n");
+        assert_eq!(out, "[REDACTED:password]\n");
+        assert_eq!(
+            r.redact_value(&json!({"Action": "send_input", "Input": "Abc123xyz\n"})),
+            json!({"Action": "send_input", "Input": "[REDACTED:password]\n"})
+        );
+        // Within one text, the stated password also goes where it is repeated.
+        assert_eq!(
+            redactor().redact("password: hunter22, then log in with hunter22"),
+            "password: [REDACTED], then log in with [REDACTED:password]"
+        );
+        // Short and word-like values stay where they are not stated.
+        let mut r = redactor();
+        r.learn("root 密码：admin");
+        assert_eq!(r.redact("the admin panel"), "the admin panel");
+    }
+
+    #[test]
+    fn json_values_lose_secret_keys_whole() {
+        let r = redactor();
+        let input = json!({
+            "CommandLine": "PGPASSWORD=abc123xyz psql",
+            "Arguments": {"password": "hunter", "user": "root", "max_tokens": "800"},
+            "headers": [{"Authorization": "Bearer abcdef0123456789xyz"}],
+            "count": 3,
+        });
+        let out = r.redact_value(&input);
+        assert_eq!(out["CommandLine"], "PGPASSWORD=[REDACTED] psql");
+        assert_eq!(out["Arguments"]["password"], "[REDACTED]");
+        assert_eq!(out["Arguments"]["user"], "root");
+        assert_eq!(out["Arguments"]["max_tokens"], "800");
+        assert_eq!(out["headers"][0]["Authorization"], "Bearer [REDACTED]");
+        assert_eq!(out["count"], 3);
+    }
+
+    #[test]
+    fn configured_credentials_go_by_exact_match() {
+        let mut cfg = test_config();
+        cfg.api_key = "ov-user-key-0123456789abcdef".to_string();
+        cfg.extra_headers = vec![
+            (
+                "CF-Access-Client-Secret".to_string(),
+                "cf-secret-value-123".to_string(),
+            ),
+            ("X-Tenant".to_string(), "acme-team-one".to_string()),
+        ];
+        let r = Redactor::new(&cfg);
+        assert_eq!(
+            r.redact("key ov-user-key-0123456789abcdef in use, tenant acme-team-one, cf cf-secret-value-123"),
+            "key [REDACTED:openviking-api-key] in use, tenant acme-team-one, cf [REDACTED:header]"
+        );
+        cfg.redact_secrets = false;
+        let off = Redactor::new(&cfg);
+        assert_eq!(off.redact("PGPASSWORD=abc123xyz"), "PGPASSWORD=abc123xyz");
+    }
+
+    #[test]
+    fn password_prompts_and_typed_input() {
+        assert!(ends_with_password_prompt(
+            "Connecting...\nroot@10.0.0.5's password: "
+        ));
+        assert!(ends_with_password_prompt("[sudo] password for jam:"));
+        assert!(ends_with_password_prompt("Password:\n"));
+        assert!(ends_with_password_prompt(
+            "Enter passphrase for key '/root/.ssh/id_ed25519':"
+        ));
+        assert!(ends_with_password_prompt("请输入密码："));
+        assert!(!ends_with_password_prompt(
+            "Password changed successfully.\n$ "
+        ));
+        assert!(!ends_with_password_prompt("Updated password policy docs"));
+        let call = json!({"Action": "send_input", "TaskId": "t1", "Input": "S3cret\n"});
+        assert_eq!(typed_input("manage_task", &call), Some("S3cret\n"));
+        assert_eq!(
+            typed_input("manage_task", &json!({"Action": "status"})),
+            None
+        );
+        assert_eq!(typed_input("run_command", &call), None);
+        assert_eq!(
+            redact_typed_input(&call),
+            json!({"Action": "send_input", "TaskId": "t1", "Input": "[REDACTED]"})
+        );
+    }
+
+    #[test]
+    fn redaction_is_idempotent_and_keeps_markers() {
+        let once = clean("export DB_PASSWORD=S3cret9xyz; mysql -pS3cret9xyz");
+        assert_eq!(clean(&once), once);
+        assert!(!once.contains("S3cret9xyz"));
+    }
+
+    #[test]
+    fn variable_names() {
+        for name in [
+            "DB_PASSWORD",
+            "PGPASSWORD",
+            "MYSQL_PWD",
+            "GITHUB_TOKEN",
+            "AWS_SECRET_ACCESS_KEY",
+            "REDISCLI_AUTH",
+            "RABBITMQ_DEFAULT_PASS",
+            "OPENVIKING_API_KEY",
+            "TOKEN",
+            "DB_PASSWORD_2",
+        ] {
+            assert!(is_secret_name(name), "{name}");
+        }
+        for name in [
+            "PWD",
+            "OLDPWD",
+            "TOKEN_BUDGET",
+            "MAX_TOKENS",
+            "MAX_TOKEN",
+            "PASSWORD_MIN_LENGTH",
+            "OPENVIKING_BYPASS",
+            "BYPASS",
+            "TOKENIZERS_PARALLELISM",
+            "PASSWORD_FILE",
+            "OPENVIKING_AUTH_MODE",
+        ] {
+            assert!(!is_secret_name(name), "{name}");
+        }
+        for key in [
+            "password",
+            "api_key",
+            "apiKey",
+            "clientSecret",
+            "access_token",
+            "DB_PASSWORD",
+            "privateKey",
+        ] {
+            assert!(is_secret_key(key), "{key}");
+        }
+        for key in [
+            "password_hash",
+            "max_tokens",
+            "token_count",
+            "tokens",
+            "passwordPolicy",
+            "PWD",
+            "user",
+        ] {
+            assert!(!is_secret_key(key), "{key}");
+        }
+    }
+
+    fn test_config() -> ResolvedConfig {
+        let env = std::collections::HashMap::from([
+            ("HOME".to_string(), "/nonexistent-home".to_string()),
+            (
+                "OPENVIKING_CREDENTIAL_SOURCE".to_string(),
+                "env".to_string(),
+            ),
+        ]);
+        let mut cfg =
+            ResolvedConfig::load_with_env(Some(std::path::Path::new("/nonexistent-home")), &env);
+        cfg.redact_secrets = true;
+        cfg
+    }
+}
