@@ -43,10 +43,12 @@ that section as the GitHub release notes.
   records the one used as `deadline_ms`. The prompt is still searched whole: every shortened
   query tried returned different memories.
 - `mcp-proxy` forwards `notifications/initialized` to a stateless server on a task of its
-  own instead of waiting for its round trip, so `tools/list` comes back about one request
-  sooner (about 1.2 s against a production server). A server that keeps a session still
-  gets `initialized` before any other request, since it refuses requests until then. Other
-  notifications, and replies to server requests, no longer hold up the reader either.
+  own instead of waiting for its round trip, so `tools/list` comes back one round trip
+  sooner. Against a production server the median went from 1.33 s to 0.94 s, and from
+  1.34 s to 0.87 s for a client that answers `roots/list`, as agy does. A server that keeps
+  a session still gets `initialized` before any other request, since it refuses requests
+  until then. Other notifications, and replies to server requests, no longer hold up the
+  reader either.
 - Captures that the server answers with `408`, or with a `409` marked
   `details.retryable`, wait in the offline queue, as upstream's do, instead of being
   rejected.
