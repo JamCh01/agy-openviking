@@ -1,0 +1,8 @@
+.venv/
+__pycache__/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+# A real case file names real conversations; keep it out of git (see README).
+cases.json
+*.cases.json

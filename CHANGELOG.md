@@ -31,6 +31,15 @@ that section as the GitHub release notes.
 - The `ov-experience` skill explains what to do when a server older than 0.4.16 rejects
   `viking://~`, and which OpenViking tool calls tell the server that an Experience was
   used.
+- `bench/` holds `ov-bench`, the harness behind the before and after numbers. It builds
+  ov-agy from the checkout or any commit and fetches the official OpenViking plugin. Then it
+  replays agy hook payloads through nine suites, in sandboxed homes, against a recording
+  stand-in for the server. The suites cover the guard, recall, hook time, MCP startup,
+  capture, compaction, outages, server switches and redaction. `ov-bench live` runs the
+  same comparison in the real agy CLI. It needs `--accept-account-risk`, stops at the first
+  quota or permission error, and puts agy's configuration back afterwards. Other agy
+  sessions keep the installed plugin while it runs. It is a uv project; see
+  `bench/README.md`. CI lints, type-checks and tests it.
 
 ### Changed
 
