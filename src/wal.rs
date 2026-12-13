@@ -11,6 +11,7 @@ use sha2::{Digest, Sha256};
 
 use crate::client::OvClient;
 use crate::config::{self, PrivateOpenMode, ResolvedConfig};
+use crate::redact::Redactor;
 use crate::wire::{OvAddMessageRequest, OvMessagePart};
 
 /// Maximum size (`10 MiB`) of `${STATE_DIR}/wal/<scope>/pending.jsonl`.
@@ -264,6 +265,9 @@ impl WalStore {
         let mut replayed = 0usize;
         let mut first_unsent_idx: Option<usize> = None;
         let now = config::now_epoch_ms();
+        // Entries an older build queued were never redacted; what stays unsent is written back
+        // redacted.
+        let redactor = Redactor::new(client.config());
 
         for (idx, entry) in parsed_entries.iter_mut().enumerate() {
             // A queue that outlives `OPENVIKING_PENDING_TTL_DAYS` no longer describes the
@@ -272,6 +276,7 @@ impl WalStore {
                 dropped += 1;
                 continue;
             }
+            redactor.redact_parts(&mut entry.parts);
             let send_res = match entry.op {
                 WalOp::AddMessage => {
                     let req = OvAddMessageRequest {
@@ -421,4 +426,54 @@ fn enforce_byte_cap(lines: Vec<String>, max_bytes: usize) -> Vec<String> {
     }
     kept_rev.reverse();
     kept_rev
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+
+    use super::*;
+
+    fn config(url: &str, key: &str, data: &Path) -> ResolvedConfig {
+        let env = HashMap::from([
+            ("HOME".to_string(), "/nonexistent-home".to_string()),
+            (
+                "OPENVIKING_CREDENTIAL_SOURCE".to_string(),
+                "env".to_string(),
+            ),
+            ("OPENVIKING_URL".to_string(), url.to_string()),
+            ("OPENVIKING_API_KEY".to_string(), key.to_string()),
+            (
+                "OPENVIKING_PLUGIN_DATA".to_string(),
+                data.display().to_string(),
+            ),
+        ]);
+        ResolvedConfig::load_with_env(Some(Path::new("/nonexistent-home")), &env)
+    }
+
+    /// A turn queued for one server and key is never replayed to another, and the queue's
+    /// name does not give the key away.
+    #[test]
+    fn queues_are_kept_apart_per_server_and_key() {
+        let data = tempfile::TempDir::new().unwrap();
+        let first = config("http://one.test:1933", "key-one-0123456789", data.path());
+        let same = config("http://one.test:1933", "key-one-0123456789", data.path());
+        let other_key = config("http://one.test:1933", "key-two-0123456789", data.path());
+        let other_server = config("http://two.test:1933", "key-one-0123456789", data.path());
+        assert_eq!(
+            first.api_key, "key-one-0123456789",
+            "the key comes from the env"
+        );
+        let store = WalStore::new(&first);
+        assert_eq!(store.scope(), WalStore::new(&same).scope());
+        assert_ne!(store.scope(), WalStore::new(&other_key).scope());
+        assert_ne!(store.scope(), WalStore::new(&other_server).scope());
+        assert!(!store.wal_path.display().to_string().contains("key-one"));
+
+        store.append(&[WalEntry::commit("agy-c1")]).unwrap();
+        assert_eq!(store.stats().entry_count, 1);
+        assert_eq!(WalStore::new(&same).stats().entry_count, 1);
+        assert_eq!(WalStore::new(&other_key).stats().entry_count, 0);
+        assert_eq!(WalStore::new(&other_server).stats().entry_count, 0);
+    }
 }

@@ -1,12 +1,16 @@
 //! Stdio <-> Streamable HTTP (`/mcp`) JSON-RPC proxy with SSE streaming, concurrent requests,
 //! session recovery, and credential reload.
 //!
-//! `initialize` and notifications are forwarded in order on the reader task. Every request
-//! with an id runs on its own task (at most `MAX_IN_FLIGHT`), so one slow `search` does not
-//! hold up a parallel `read` or a cancellation; replies carry their ids and may complete out of
-//! order. Whatever replaces the upstream session (404 recovery, a roots change, new
-//! credentials) takes the connection's write lock, which waits for the requests still in
-//! flight on the old session.
+//! `initialize` is forwarded on the reader task, and so is `notifications/initialized` when the
+//! server keeps a session, since a stateful server refuses requests until it has seen it.
+//! Every other message runs on its own task: a request with an id (at most `MAX_IN_FLIGHT`), so
+//! one slow `search` does not hold up a parallel `read` or a cancellation, and a notification
+//! or the host's reply to a server request (at most `MAX_IN_FLIGHT` more), so a stateless
+//! server's round trip for `initialized` does not hold up `tools/list`. Replies carry their ids
+//! and may complete out of order. Whatever replaces the upstream session (404 recovery, a roots
+//! change, new credentials) takes the connection's write lock, which waits for the requests
+//! still in flight on the old session; a notification to a stateless server carries no session
+//! and goes with a copy of the connection, so nothing waits for it.
 
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
@@ -67,6 +71,18 @@ struct Conn {
     protocol_version: String,
     /// Bumped by every (re)initialize, so concurrent failures replace a session only once.
     generation: u64,
+}
+
+impl Conn {
+    /// A copy for a message that is bound to no session, so it holds no lock in flight.
+    fn snapshot(&self) -> Self {
+        Self {
+            cfg: self.cfg.clone(),
+            session_id: self.session_id.clone(),
+            protocol_version: self.protocol_version.clone(),
+            generation: self.generation,
+        }
+    }
 }
 
 struct Shared {
@@ -137,6 +153,8 @@ pub async fn run() -> Result<()> {
     let mut refresh_roots = false;
     let mut roots_seq = 0_u64;
     let slots = Arc::new(Semaphore::new(MAX_IN_FLIGHT));
+    // Separate, so a cancellation never waits behind a full set of slow requests.
+    let notify_slots = Arc::new(Semaphore::new(MAX_IN_FLIGHT));
     let mut tasks = JoinSet::new();
     loop {
         while tasks.try_join_next().is_some() {}
@@ -208,7 +226,17 @@ pub async fn run() -> Result<()> {
                     *cached = Some(msg.clone());
                 }
             }
-            let _ = forward_with_recovery(&shared, &msg, ReplyMode::Notification).await;
+            let stateful = shared.conn.read().await.session_id.is_some();
+            if stateful && carries_initialized(&msg) {
+                let _ = forward_with_recovery(&shared, &msg, ReplyMode::Notification).await;
+            } else {
+                let permit = Arc::clone(&notify_slots).acquire_owned().await?;
+                let task_shared = Arc::clone(&shared);
+                tasks.spawn(async move {
+                    let _permit = permit;
+                    forward_notification(&task_shared, &msg, stateful).await;
+                });
+            }
         } else {
             let permit = Arc::clone(&slots).acquire_owned().await?;
             let task_shared = Arc::clone(&shared);
@@ -519,6 +547,39 @@ async fn forward_with_recovery(
         other => return other,
     }
     attempt(shared, msg, reply_mode).await.0
+}
+
+/// `notifications/initialized`, alone or in a batch: a stateful server refuses requests until
+/// it has seen it, so it is forwarded before the reader moves on.
+fn carries_initialized(msg: &Value) -> bool {
+    let is_initialized = |m: &Value| m["method"] == "notifications/initialized";
+    is_initialized(msg)
+        || msg
+            .as_array()
+            .is_some_and(|items| items.iter().any(is_initialized))
+}
+
+/// Forwards a notification, or the host's reply to a server request, off the reader task. On
+/// a stateful server it holds the session like a request does, so a replacement waits for it;
+/// a stateless server binds it to nothing, so it goes with a copy of the connection and a
+/// workspace switch does not wait for its round trip. A failure stays here: the host expects
+/// no answer, and the next request recovers the session or the credentials.
+async fn forward_notification(shared: &Shared, msg: &Value, stateful: bool) {
+    if stateful {
+        let _ = forward_with_recovery(shared, msg, ReplyMode::Notification).await;
+        return;
+    }
+    let conn = shared.conn.read().await.snapshot();
+    let _ = forward_once(
+        shared,
+        &conn,
+        msg,
+        SessionHeader::Attach,
+        ReplyMode::Notification,
+        RequestKind::Regular,
+        Delivery::Client,
+    )
+    .await;
 }
 
 /// Several requests can hit the same expired session; only the first replaces it.
@@ -937,6 +998,22 @@ mod tests {
         assert_eq!(batch.reply_mode, ReplyMode::ExpectReply);
         assert_eq!(batch.req_id, "q");
         assert!(inspect_client_message(&json!("ping")).is_none());
+    }
+
+    #[test]
+    fn initialized_keeps_its_order_alone_or_in_a_batch() {
+        let initialized = json!({"jsonrpc":"2.0","method":"notifications/initialized"});
+        assert!(carries_initialized(&initialized));
+        assert!(carries_initialized(&json!([
+            {"jsonrpc":"2.0","method":"notifications/progress","params":{}},
+            initialized
+        ])));
+        assert!(!carries_initialized(
+            &json!({"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":1}})
+        ));
+        assert!(!carries_initialized(
+            &json!({"jsonrpc":"2.0","id":"ov-1","result":{}})
+        ));
     }
 
     #[test]

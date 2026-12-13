@@ -1,5 +1,6 @@
 //! Antigravity `transcript.jsonl` tail reader, incremental cursor reader, and sanitizer.
 
+use std::borrow::Cow;
 use std::fs::File;
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -10,6 +11,7 @@ use regex::Regex;
 use serde_json::{Map, Value};
 
 use crate::config::{self, CompiledFilter};
+use crate::redact::Redactor;
 use crate::wire::OvMessagePart;
 
 /// Initial trailing byte window (`64 KiB`) read by `PreInvocation` for fast tail extraction.
@@ -128,6 +130,7 @@ fn re_user_request_unwrap() -> Option<&'static Regex> {
 #[must_use]
 pub fn strip_injected_blocks(raw: &str) -> String {
     static RE_OV_CONTEXT: OnceLock<Option<Regex>> = OnceLock::new();
+    static RE_RELEVANT_MEMORIES: OnceLock<Option<Regex>> = OnceLock::new();
     static RE_OV_SESSION: OnceLock<Option<Regex>> = OnceLock::new();
     static RE_AVAILABLE_SKILLS: OnceLock<Option<Regex>> = OnceLock::new();
     static RE_ADDITIONAL_METADATA: OnceLock<Option<Regex>> = OnceLock::new();
@@ -137,6 +140,12 @@ pub fn strip_injected_blocks(raw: &str) -> String {
         raw,
         &RE_OV_CONTEXT,
         r"(?is)<openviking-context\b[^>]*>.*?</openviking-context>",
+    );
+    // The legacy wrapper other OpenViking plugins inject (upstream `sanitizeCapturedText`).
+    cleaned = replace_tag_pattern(
+        &cleaned,
+        &RE_RELEVANT_MEMORIES,
+        r"(?is)<relevant-memor(?:y|ies)\b[^>]*>.*?</relevant-memor(?:y|ies)>",
     );
     cleaned = replace_tag_pattern(
         &cleaned,
@@ -193,18 +202,21 @@ pub fn truncate_middle(text: &str, max_chars: usize) -> String {
 
 /// Turns one transcript turn into message parts, or `None` when nothing is left to send.
 ///
-/// Injected `OpenViking` blocks are stripped from the text first. Only the text decides
-/// keep or drop (`d`/`k` rules), and a turn dropped on its text takes its tool calls with
-/// it; tool inputs and outputs get the `s` substitutions.
+/// NUL characters and injected `OpenViking` blocks are stripped from the text first. Only the
+/// text decides keep or drop (`d`/`k` rules), and a turn dropped on its text takes its tool
+/// calls with it; tool inputs and outputs get the `s` substitutions. `redactor` then removes
+/// credentials from the text and from every tool input and output, before anything is cut to
+/// size, so a key block is never split around the cut.
 #[must_use]
 pub fn shape_turn_parts(
     turn: &RawTranscriptTurn,
     capture_filters: &[CompiledFilter],
     tool_max_chars: usize,
     include_tools: bool,
+    redactor: &Redactor,
 ) -> Option<Vec<OvMessagePart>> {
     let mut parts = Vec::new();
-    let stripped = strip_injected_blocks(&turn.text);
+    let stripped = strip_injected_blocks(&strip_nul(&turn.text));
     if !stripped.is_empty() {
         let verdict = config::apply_input_filters(&stripped, capture_filters, &turn.role);
         if verdict.dropped {
@@ -212,7 +224,7 @@ pub fn shape_turn_parts(
         }
         if !verdict.text.is_empty() {
             parts.push(OvMessagePart::new_text(truncate_middle(
-                &verdict.text,
+                &redactor.redact(&verdict.text),
                 MAX_CAPTURE_CHARS,
             )));
         }
@@ -220,9 +232,14 @@ pub fn shape_turn_parts(
     if include_tools {
         for tool in &turn.tools {
             let output = truncate_middle(
-                &config::apply_substitutions(&tool.output, capture_filters, &turn.role),
+                &config::apply_substitutions(
+                    &redactor.redact(&strip_nul(&tool.output)),
+                    capture_filters,
+                    &turn.role,
+                ),
                 tool_max_chars,
             );
+            let input = redactor.redact_value(&strip_nul_value(&tool.input));
             parts.push(OvMessagePart::Tool {
                 tool_id: Some(tool.id.clone()),
                 tool_name: tool.name.clone(),
@@ -235,7 +252,7 @@ pub fn shape_turn_parts(
                 }
                 .to_string(),
                 tool_input: Some(shape_tool_value(
-                    &tool.input,
+                    &input,
                     capture_filters,
                     &turn.role,
                     tool_max_chars,
@@ -245,6 +262,28 @@ pub fn shape_turn_parts(
         }
     }
     (!parts.is_empty()).then_some(parts)
+}
+
+/// `text` without NUL characters, which the server's database refuses to store.
+fn strip_nul(text: &str) -> Cow<'_, str> {
+    if text.contains('\0') {
+        Cow::Owned(text.replace('\0', ""))
+    } else {
+        Cow::Borrowed(text)
+    }
+}
+
+fn strip_nul_value(value: &Value) -> Value {
+    match value {
+        Value::String(s) => Value::String(strip_nul(s).into_owned()),
+        Value::Array(items) => Value::Array(items.iter().map(strip_nul_value).collect()),
+        Value::Object(map) => Value::Object(
+            map.iter()
+                .map(|(k, v)| (strip_nul(k).into_owned(), strip_nul_value(v)))
+                .collect(),
+        ),
+        other => other.clone(),
+    }
 }
 
 fn shape_tool_value(value: &Value, filters: &[CompiledFilter], role: &str, max: usize) -> Value {
@@ -958,7 +997,7 @@ mod tests {
             text: dirty.to_string(),
             ..RawTranscriptTurn::default()
         };
-        let parts = shape_turn_parts(&turn, &[], MAX_CAPTURE_CHARS, true);
+        let parts = shape_turn_parts(&turn, &[], MAX_CAPTURE_CHARS, true, &Redactor::off());
         assert_eq!(
             parts,
             Some(vec![OvMessagePart::new_text(
@@ -1177,7 +1216,14 @@ mod tests {
             delta.turns[0].tools[0].output,
             "Command is running in the background"
         );
-        let parts = shape_turn_parts(&delta.turns[0], &[], MAX_CAPTURE_CHARS, true).unwrap();
+        let parts = shape_turn_parts(
+            &delta.turns[0],
+            &[],
+            MAX_CAPTURE_CHARS,
+            true,
+            &Redactor::off(),
+        )
+        .unwrap();
         assert!(matches!(
             &parts[0],
             OvMessagePart::Tool { tool_status, .. } if tool_status == "running"
@@ -1306,7 +1352,7 @@ mod tests {
             ..RawTranscriptTurn::default()
         };
         assert_eq!(
-            shape_turn_parts(&turn, &rules, MAX_CAPTURE_CHARS, true),
+            shape_turn_parts(&turn, &rules, MAX_CAPTURE_CHARS, true, &Redactor::off()),
             Some(vec![OvMessagePart::Tool {
                 tool_id: Some("agy-1-0".into()),
                 tool_name: "run_command".into(),
@@ -1316,7 +1362,9 @@ mod tests {
             }]),
             "redaction rules must also cover tool inputs and outputs"
         );
-        assert!(shape_turn_parts(&turn, &rules, MAX_CAPTURE_CHARS, false).is_none());
+        assert!(
+            shape_turn_parts(&turn, &rules, MAX_CAPTURE_CHARS, false, &Redactor::off()).is_none()
+        );
 
         let dropped = RawTranscriptTurn {
             role: "assistant".into(),
@@ -1324,7 +1372,45 @@ mod tests {
             tools: vec![tool],
             ..RawTranscriptTurn::default()
         };
-        assert!(shape_turn_parts(&dropped, &rules, MAX_CAPTURE_CHARS, true).is_none());
+        assert!(
+            shape_turn_parts(&dropped, &rules, MAX_CAPTURE_CHARS, true, &Redactor::off()).is_none()
+        );
+    }
+
+    #[test]
+    fn shaped_parts_lose_credentials_and_nul_characters() {
+        use serde_json::json;
+        let key_body = "MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC7".repeat(4);
+        let turn = RawTranscriptTurn {
+            role: "assistant".into(),
+            text: "Logging in as root, 密码是 Abc123xyz\0".into(),
+            tools: vec![RawToolUse {
+                id: "agy-2-0".into(),
+                name: "run_command".into(),
+                input: json!({"CommandLine": "sshpass -p 'Abc123xyz' ssh root@10.0.0.5 cat id_rsa"}),
+                output: format!("-----BEGIN RSA PRIVATE KEY-----\n{key_body}\n-----END RSA PRIVATE KEY-----\nbinary\0tail"),
+                failed: false,
+                running: false,
+            }],
+            ..RawTranscriptTurn::default()
+        };
+        let parts =
+            shape_turn_parts(&turn, &[], 300, true, &Redactor::rules_only()).expect("parts");
+        assert_eq!(
+            parts[0],
+            OvMessagePart::new_text("Logging in as root, 密码是 [REDACTED]".into())
+        );
+        assert!(matches!(
+            &parts[1],
+            OvMessagePart::Tool { tool_input: Some(input), .. }
+                if input["CommandLine"] == "sshpass -p '[REDACTED]' ssh root@10.0.0.5 cat id_rsa"
+        ));
+        // The key goes before the output is cut to size, so no part of it survives the cut.
+        assert!(matches!(
+            &parts[1],
+            OvMessagePart::Tool { tool_output: Some(output), .. }
+                if output == "[REDACTED:private-key]\nbinarytail"
+        ));
     }
 
     #[test]

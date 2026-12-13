@@ -7,6 +7,7 @@ mod doctor;
 mod git_peer;
 mod hooks;
 mod mcp_proxy;
+mod redact;
 mod setup;
 mod startup;
 mod status;

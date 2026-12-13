@@ -37,10 +37,24 @@ pub const IDLE_FALLBACK_GRACE_SECONDS: u64 = 1_800;
 pub const DEFAULT_RECALL_EVENTS_DECAY_PROTECTION: &str = "30d";
 /// Guard against pathological tool payloads; the server externalizes large tool output.
 pub const DEFAULT_CAPTURE_TOOL_MAX_CHARS: usize = 1_000_000;
-/// Recall must fit in the `PreInvocation` hook without stalling every new prompt.
+/// Recall deadline for a short prompt: a v0.5.8 server answers one in 1 to 2 s, and a short
+/// deadline keeps a stalled server from holding up every new prompt.
 pub const DEFAULT_RECALL_TIMEOUT_MS: u64 = 3_800;
-/// Below this budget the server's query-expansion step (5 s fuse) cannot finish, so recall
-/// asks for `query_expansion: "off"` unless the user chose a mode.
+/// Recall deadline for a long prompt. On a v0.5.8 server the search took 3.9 s for 4,000
+/// characters and 3.7 to 9.4 s for 8,000 to 18,600, so 3.8 s dropped recall for every long
+/// prompt.
+pub const DEFAULT_RECALL_LONG_TIMEOUT_MS: u64 = 15_000;
+/// Prompt weights (characters, a non-ASCII one counting `NON_ASCII_CHAR_WEIGHT`) between which
+/// the recall deadline rises linearly from `recallTimeoutMs` to `recallLongTimeoutMs`.
+pub const RECALL_SHORT_PROMPT_CHARS: usize = 500;
+pub const RECALL_LONG_PROMPT_CHARS: usize = 4_000;
+/// A CJK character costs the embedding and rerank models about as much as three ASCII ones.
+pub const NON_ASCII_CHAR_WEIGHT: usize = 3;
+/// The server's query-expansion step runs before retrieval with a 5 s fuse
+/// (`retrieval.recall_intent_timeout_s`); a recall that lets it run gets this much more time.
+pub const QUERY_EXPANSION_ALLOWANCE_MS: u64 = 5_000;
+/// Below this short-prompt deadline recall asks for `query_expansion: "off"` unless the user
+/// chose a mode, so a short prompt is not held up by the expansion step.
 pub const QUERY_EXPANSION_MIN_BUDGET_MS: u64 = 10_000;
 pub const DEFAULT_TIMEOUT_MS: u64 = 15_000;
 
@@ -89,7 +103,12 @@ pub struct ResolvedConfig {
     pub recall_limit: usize,
     pub explicit_recall_limit: Option<usize>,
     pub recall_max_tokens: Option<usize>,
+    /// `rewrite` for the context search: `true` (`server`) or `"auto"`, from `recallCompress`
+    /// or its older spelling `recallRewrite`.
     pub recall_rewrite: Option<Value>,
+    /// `rewrite_max_bullets`, sent with a rewrite only when configured
+    /// (`recallCompressMaxBullets`).
+    pub recall_rewrite_max_bullets: Option<u32>,
     pub inject_startup_memories: bool,
     pub recall_dedup_turns: u32,
     pub score_threshold: f64,
@@ -143,9 +162,20 @@ pub struct ResolvedConfig {
     pub resume_archive_max_chars: usize,
     /// `SessionStart` starts the idle sweep unless `OPENVIKING_IDLE_SWEEP=0`.
     pub idle_sweep: bool,
+    /// Recall deadline for a short prompt (`recallTimeoutMs`).
     pub recall_timeout_ms: u64,
+    /// Recall deadline for a long prompt (`recallLongTimeoutMs`), never below
+    /// `recall_timeout_ms`.
+    pub recall_long_timeout_ms: u64,
+    /// One fixed recall deadline for every prompt (`recallContextTimeoutMs`, the upstream
+    /// key); `None` lets the deadline follow the prompt.
+    pub recall_context_timeout_ms: Option<u64>,
     /// `auto` or `off` when configured; otherwise derived from `recall_timeout_ms`.
     pub recall_query_expansion: Option<String>,
+    /// Remove passwords, tokens, keys and other credentials from captured messages and
+    /// recall queries before they leave the machine or reach the offline queue. Off unless
+    /// `redactSecrets` (personal settings) or `OPENVIKING_REDACT_SECRETS` turns it on.
+    pub redact_secrets: bool,
     pub cli_config_path: Option<PathBuf>,
     pub ov_config_path: Option<PathBuf>,
     pub workspace_config_paths: Vec<PathBuf>,
@@ -661,13 +691,20 @@ impl ResolvedConfig {
         let recall_max_tokens = env_usize(env, "OPENVIKING_RECALL_MAX_TOKENS")
             .or_else(|| layer_usize(&layers, &["recallMaxTokens"]))
             .map(|v| v.clamp(64, 32_000));
-        let recall_rewrite = env_non_empty(env, "OPENVIKING_RECALL_REWRITE")
-            .or_else(|| layer_str(&layers, &["recallRewrite"]))
+        // `recallCompress` is the upstream name, `recallRewrite` its older spelling. agy has no
+        // local compressor, so `client` and `off` both leave the rewrite off.
+        let recall_rewrite = env_non_empty(env, "OPENVIKING_RECALL_COMPRESS")
+            .or_else(|| env_non_empty(env, "OPENVIKING_RECALL_REWRITE"))
+            .or_else(|| layer_str(&layers, &["recallCompress", "recallRewrite"]))
+            .map(|v| v.trim().to_ascii_lowercase())
             .and_then(|v| match v.as_str() {
                 "server" => Some(Value::Bool(true)),
                 "auto" => Some(Value::String(v)),
                 _ => None,
             });
+        let recall_rewrite_max_bullets = env_u64(env, "OPENVIKING_RECALL_COMPRESS_MAX_BULLETS")
+            .or_else(|| layer_u64(&layers, &["recallCompressMaxBullets"]))
+            .map(|v| u32::try_from(v.clamp(1, 50)).unwrap_or(6));
         let inject_startup_memories = !env_bool(env, "OPENVIKING_NO_AUTO_INJECT")
             .or_else(|| layer_bool(&layers, &["noAutoInject"]))
             .unwrap_or(false);
@@ -829,6 +866,20 @@ impl ResolvedConfig {
             .or_else(|| layer_u64(&layers, &["recallTimeoutMs"]))
             .unwrap_or(DEFAULT_RECALL_TIMEOUT_MS)
             .clamp(1_000, 25_000);
+        let recall_long_timeout_ms = env_u64(env, "OPENVIKING_RECALL_LONG_TIMEOUT_MS")
+            .or_else(|| layer_u64(&layers, &["recallLongTimeoutMs"]))
+            .unwrap_or(DEFAULT_RECALL_LONG_TIMEOUT_MS)
+            .clamp(1_000, 25_000)
+            .max(recall_timeout_ms);
+        // Upstream's key; 0 keeps the deadline that follows the prompt.
+        let recall_context_timeout_ms = env_u64(env, "OPENVIKING_RECALL_CONTEXT_TIMEOUT_MS")
+            .or_else(|| layer_u64(&layers, &["recallContextTimeoutMs"]))
+            .filter(|ms| *ms > 0)
+            .map(|ms| ms.clamp(1_000, 25_000));
+        // Off unless the user turns it on: personal settings and the environment only.
+        let redact_secrets = env_bool(env, "OPENVIKING_REDACT_SECRETS")
+            .or_else(|| layer_bool(&layers, &["redactSecrets"]))
+            .unwrap_or(false);
 
         let recall_query_expansion = env_non_empty(env, "OPENVIKING_RECALL_QUERY_EXPANSION")
             .or_else(|| layer_str(&layers, &["recallQueryExpansion"]))
@@ -872,6 +923,7 @@ impl ResolvedConfig {
             explicit_recall_limit,
             recall_max_tokens,
             recall_rewrite,
+            recall_rewrite_max_bullets,
             inject_startup_memories,
             recall_dedup_turns,
             score_threshold,
@@ -903,7 +955,10 @@ impl ResolvedConfig {
             resume_archive_max_chars,
             idle_sweep,
             recall_timeout_ms,
+            recall_long_timeout_ms,
+            recall_context_timeout_ms,
             recall_query_expansion,
+            redact_secrets,
             cli_config_path: cli_path,
             ov_config_path: ov_path,
             workspace_config_paths,
@@ -949,6 +1004,65 @@ impl ResolvedConfig {
             Some(mode) => Some(mode),
             None if self.recall_timeout_ms < QUERY_EXPANSION_MIN_BUDGET_MS => Some("off"),
             None => None,
+        }
+    }
+
+    /// How long recall may take for `query`, before the `PreInvocation` budget caps it.
+    ///
+    /// `recallContextTimeoutMs` fixes one deadline for every prompt. Otherwise the deadline
+    /// rises linearly from `recallTimeoutMs` at `RECALL_SHORT_PROMPT_CHARS` to
+    /// `recallLongTimeoutMs` at `RECALL_LONG_PROMPT_CHARS`, a rewrite always gets the long
+    /// deadline, and a recall that lets the server expand the query gets
+    /// `QUERY_EXPANSION_ALLOWANCE_MS` on top. The query itself is never shortened: a cut
+    /// query returns different memories.
+    #[must_use]
+    pub fn recall_deadline(&self, query: &str) -> Duration {
+        if let Some(fixed) = self.recall_context_timeout_ms {
+            return Duration::from_millis(fixed);
+        }
+        let short = self.recall_timeout_ms;
+        let long = self.recall_long_timeout_ms.max(short);
+        let retrieval = if self.recall_rewrite.is_some() {
+            long
+        } else {
+            let weight = prompt_weight(query);
+            if weight <= RECALL_SHORT_PROMPT_CHARS {
+                short
+            } else if weight >= RECALL_LONG_PROMPT_CHARS {
+                long
+            } else {
+                let over = (weight - RECALL_SHORT_PROMPT_CHARS) as u64;
+                let span = (RECALL_LONG_PROMPT_CHARS - RECALL_SHORT_PROMPT_CHARS) as u64;
+                short + (long - short) * over / span
+            }
+        };
+        let expansion = if self.effective_query_expansion() == Some("off") {
+            0
+        } else {
+            QUERY_EXPANSION_ALLOWANCE_MS
+        };
+        Duration::from_millis(retrieval + expansion)
+    }
+
+    /// `recall_deadline` in words, for `doctor` and `status`.
+    #[must_use]
+    pub fn recall_deadline_summary(&self) -> String {
+        if let Some(fixed) = self.recall_context_timeout_ms {
+            return format!("{fixed} ms fixed");
+        }
+        let short = self.recall_timeout_ms;
+        let long = self.recall_long_timeout_ms.max(short);
+        let base = if self.recall_rewrite.is_some() {
+            format!("{long} ms (rewrite)")
+        } else if long == short {
+            format!("{short} ms")
+        } else {
+            format!("{short}–{long} ms by prompt length")
+        };
+        if self.effective_query_expansion() == Some("off") {
+            base
+        } else {
+            format!("{base} + {QUERY_EXPANSION_ALLOWANCE_MS} ms query expansion")
         }
     }
 
@@ -1251,6 +1365,22 @@ pub fn sanitize_filename(raw: &str) -> String {
     } else {
         cleaned
     }
+}
+
+/// The size of a recall query as the server feels it: characters, a non-ASCII one counting
+/// `NON_ASCII_CHAR_WEIGHT`.
+#[must_use]
+pub fn prompt_weight(query: &str) -> usize {
+    query
+        .chars()
+        .map(|c| {
+            if c.is_ascii() {
+                1
+            } else {
+                NON_ASCII_CHAR_WEIGHT
+            }
+        })
+        .sum()
 }
 
 /// Masks a secret string so raw credentials never leak into logs or terminal output.
@@ -2120,6 +2250,146 @@ fn first_non_empty_val(candidates: &[Option<String>]) -> Option<String> {
 mod tests {
     use super::*;
     use tempfile::TempDir;
+
+    /// A configuration from `ovcli.conf` with `plugin.antigravity` set to `plugin`, plus `env`.
+    fn plugin_config(plugin: &Value, env: &[(&str, &str)]) -> ResolvedConfig {
+        let temp = TempDir::new().unwrap();
+        let ov_dir = temp.path().join(".openviking");
+        fs::create_dir_all(&ov_dir).unwrap();
+        fs::write(
+            ov_dir.join("ovcli.conf"),
+            serde_json::json!({"url": "http://127.0.0.1:1933", "api_key": "user-key-0123", "plugin": {"antigravity": plugin}})
+                .to_string(),
+        )
+        .unwrap();
+        let mut map = HashMap::new();
+        map.insert("HOME".to_string(), temp.path().display().to_string());
+        for (key, value) in env {
+            map.insert((*key).to_string(), (*value).to_string());
+        }
+        ResolvedConfig::load_with_env(Some(temp.path()), &map)
+    }
+
+    #[test]
+    fn recall_deadline_follows_the_prompt_length() {
+        let cfg = plugin_config(&serde_json::json!({}), &[]);
+        let ms = |chars: usize| cfg.recall_deadline(&"a".repeat(chars)).as_millis();
+        assert_eq!(ms(40), 3_800);
+        assert_eq!(ms(RECALL_SHORT_PROMPT_CHARS), 3_800);
+        assert_eq!(ms(2_250), 9_400, "halfway between 500 and 4000 characters");
+        assert_eq!(ms(RECALL_LONG_PROMPT_CHARS), 15_000);
+        assert_eq!(ms(8_448), 15_000);
+        assert_eq!(ms(10_169), 15_000);
+        // A CJK character carries about three ASCII characters' worth of text.
+        assert_eq!(cfg.recall_deadline(&"记".repeat(1_400)).as_millis(), 15_000);
+        assert_eq!(prompt_weight("ab记"), 5);
+        assert_eq!(cfg.effective_query_expansion(), Some("off"));
+        assert_eq!(
+            cfg.recall_deadline_summary(),
+            "3800–15000 ms by prompt length"
+        );
+
+        // Expansion gets its server-side fuse on top; a rewrite always gets the long deadline.
+        let auto = plugin_config(&serde_json::json!({"recallQueryExpansion": "auto"}), &[]);
+        assert_eq!(auto.recall_deadline("short").as_millis(), 8_800);
+        assert_eq!(
+            auto.recall_deadline_summary(),
+            "3800–15000 ms by prompt length + 5000 ms query expansion"
+        );
+        let rewrite = plugin_config(&serde_json::json!({"recallCompress": "server"}), &[]);
+        assert_eq!(rewrite.recall_deadline("short").as_millis(), 15_000);
+        assert_eq!(rewrite.recall_deadline_summary(), "15000 ms (rewrite)");
+
+        // Upstream's fixed deadline wins; 0 keeps the rule above.
+        let fixed = plugin_config(&serde_json::json!({"recallContextTimeoutMs": 9_000}), &[]);
+        assert_eq!(fixed.recall_deadline(&"a".repeat(9_000)).as_millis(), 9_000);
+        assert_eq!(fixed.recall_deadline_summary(), "9000 ms fixed");
+        let zero = plugin_config(&serde_json::json!({"recallContextTimeoutMs": 0}), &[]);
+        assert_eq!(zero.recall_context_timeout_ms, None);
+
+        // The long deadline never drops below the short one.
+        let slow = plugin_config(
+            &serde_json::json!({"recallTimeoutMs": 12_000, "recallLongTimeoutMs": 5_000}),
+            &[],
+        );
+        assert_eq!(slow.recall_long_timeout_ms, 12_000);
+        assert_eq!(
+            slow.recall_deadline(&"a".repeat(9_000)).as_millis(),
+            12_000 + 5_000
+        );
+        let env = plugin_config(
+            &serde_json::json!({}),
+            &[("OPENVIKING_RECALL_LONG_TIMEOUT_MS", "20000")],
+        );
+        assert_eq!(env.recall_deadline(&"a".repeat(9_000)).as_millis(), 20_000);
+    }
+
+    #[test]
+    fn recall_compress_is_the_upstream_name_for_rewrite() {
+        let server = plugin_config(
+            &serde_json::json!({"recallCompress": "server", "recallCompressMaxBullets": 80}),
+            &[],
+        );
+        assert_eq!(server.recall_rewrite, Some(Value::Bool(true)));
+        assert_eq!(server.recall_rewrite_max_bullets, Some(50));
+        let auto = plugin_config(&serde_json::json!({"recallRewrite": "Auto"}), &[]);
+        assert_eq!(auto.recall_rewrite, Some(Value::String("auto".into())));
+        // agy has no local compressor.
+        let client = plugin_config(&serde_json::json!({"recallCompress": "client"}), &[]);
+        assert_eq!(client.recall_rewrite, None);
+        let env = plugin_config(
+            &serde_json::json!({"recallCompress": "off"}),
+            &[
+                ("OPENVIKING_RECALL_COMPRESS", "server"),
+                ("OPENVIKING_RECALL_COMPRESS_MAX_BULLETS", "4"),
+            ],
+        );
+        assert_eq!(env.recall_rewrite, Some(Value::Bool(true)));
+        assert_eq!(env.recall_rewrite_max_bullets, Some(4));
+    }
+
+    #[test]
+    fn secret_redaction_is_off_unless_personally_turned_on() {
+        assert!(!plugin_config(&serde_json::json!({}), &[]).redact_secrets);
+        assert!(plugin_config(&serde_json::json!({"redactSecrets": true}), &[]).redact_secrets);
+        assert!(
+            plugin_config(
+                &serde_json::json!({}),
+                &[("OPENVIKING_REDACT_SECRETS", "1")]
+            )
+            .redact_secrets
+        );
+        assert!(
+            !plugin_config(
+                &serde_json::json!({"redactSecrets": true}),
+                &[("OPENVIKING_REDACT_SECRETS", "0")]
+            )
+            .redact_secrets,
+            "the environment wins"
+        );
+
+        // A repository cannot switch it for whoever opens it.
+        let temp = TempDir::new().unwrap();
+        let ov_dir = temp.path().join(".openviking");
+        fs::create_dir_all(&ov_dir).unwrap();
+        fs::write(
+            ov_dir.join("ovcli.conf"),
+            r#"{"url":"http://127.0.0.1:1933","api_key":"user-key-0123"}"#,
+        )
+        .unwrap();
+        let repo = temp.path().join("repo");
+        fs::create_dir_all(repo.join(".openviking")).unwrap();
+        fs::write(
+            repo.join(".openviking/config.json"),
+            r#"{"peer": {"id": "project"}, "redactSecrets": true, "plugin": {"antigravity": {"redactSecrets": true}}}"#,
+        )
+        .unwrap();
+        let mut env = HashMap::new();
+        env.insert("HOME".to_string(), temp.path().display().to_string());
+        let cfg = ResolvedConfig::load_with_env(Some(&repo), &env);
+        assert_eq!(cfg.peer_id, "project", "the workspace file was read");
+        assert!(!cfg.redact_secrets);
+    }
 
     #[test]
     fn silently_disables_when_no_config_or_env() {
