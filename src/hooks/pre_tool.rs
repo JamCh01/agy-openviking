@@ -1,11 +1,12 @@
 //! Synchronous `< 1ms` `PreToolUse` safety guard blocking local access to `viking://` URIs.
 //!
-//! Every path returns an explicit decision, because agy has no neutral one. A reply without a
-//! decision, or a hook that times out, fails the call in the agy CLI before 1.5.25 and in the
-//! desktop app before 2.39.0, and `allow` would auto-approve and bypass the user's own `ask`
-//! rules. `ask` hands a file tool to the user's normal permission flow, which checks the
-//! tool's `read_file`/`write_file` permission resource as if no hook ran (`always-proceed`,
-//! Auto mode and saved rules all behave alike). A tool without a static permission resource,
+//! Every path returns an explicit decision. A reply without one denies the call in the agy CLI
+//! before 1.5.30, which made the decision optional, and the desktop app's release notes through
+//! 2.40.0 have no such change. A hook that times out fails the call in the CLI before 1.5.25 and
+//! in the desktop app before 2.39.0. `allow` would auto-approve and bypass the user's own `ask`
+//! rules. `ask` hands a file tool to the user's normal permission flow, which checks the tool's
+//! `read_file`/`write_file` permission resource as if no hook ran (measured on agy 1.5.16 with
+//! `always-proceed` and in Auto mode). A tool without a static permission resource,
 //! such as `search_web`, leaves that flow nothing to check, so since agy 1.5.27 `ask` makes it
 //! prompt, or fail in headless and autonomous runs. `hooks.json` therefore sends file tools
 //! only.

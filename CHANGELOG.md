@@ -11,6 +11,16 @@ that section as the GitHub release notes.
 
 ## [Unreleased]
 
+### Fixed
+
+- The documentation, and the 0.3.1 entry below, gave the wrong agy version for a
+  `PreToolUse` reply without a decision.
+  The agy CLI denies such a call before 1.5.30, not only before 1.5.25: 1.5.25 made hooks
+  that fail (time out, crash, print invalid JSON) let the call through, and 1.5.30 made the
+  decision optional. The desktop app's release notes through 2.40.0 have no such change. The
+  guard still answers `ask`, which every version accepts, and the plugin passes
+  `agy plugin validate --strict` on agy 1.5.30.
+
 ## [0.3.1] - 2026-12-09
 
 ### Fixed
@@ -20,7 +30,9 @@ that section as the GitHub release notes.
   makes a hook's `ask` prompt for a tool without a static permission resource, and deny it
   in `-p` and autonomous runs, so `search_web`, which the old matcher caught through `search`,
   prompted or failed. The guard still answers `ask` rather than `{}`: the agy CLI before
-  1.5.25 and the desktop app before 2.39.0 fail a call whose hook replies without a decision.
+  1.5.30 denies a call whose hook replies without a decision, and the desktop app's release
+  notes through 2.40.0 have no such change. (Corrected after release: this entry first gave
+  CLI 1.5.25 and app 2.39.0, the versions that made failing hooks let the call through.)
 - Capture no longer reads a transcript line that lacks its newline. agy rolls back a failed
   append (CLI 1.5.26, desktop app 2.39.0), and a cursor left past the end of the rolled-back
   file restarted capture from the top, sending the whole conversation again.
