@@ -204,9 +204,9 @@ pub enum PreToolDecision {
     Ask,
 }
 
-/// `stdout` response payload for `PreToolUse`. The agy CLI before 1.5.25 and the desktop app
-/// before 2.39.0 fail the call when `decision` is missing or empty, so `{}` must never be
-/// emitted.
+/// `stdout` response payload for `PreToolUse`. The agy CLI before 1.5.30 denies a call whose
+/// reply has no `decision`, and the desktop app's release notes through 2.40.0 have no such
+/// change, so `{}` must never be emitted.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PreToolOutput {
     pub decision: PreToolDecision,

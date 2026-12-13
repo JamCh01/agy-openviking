@@ -11,6 +11,15 @@ that section as the GitHub release notes.
 
 ## [Unreleased]
 
+### Fixed
+
+- The documentation gave the wrong agy version for a `PreToolUse` reply without a decision.
+  The agy CLI denies such a call before 1.5.30, not only before 1.5.25: 1.5.25 made hooks
+  that fail (time out, crash, print invalid JSON) let the call through, and 1.5.30 made the
+  decision optional. The desktop app's release notes through 2.40.0 have no such change. The
+  guard still answers `ask`, which every version accepts, and the plugin passes
+  `agy plugin validate --strict` on agy 1.5.30.
+
 ## [0.3.1] - 2026-12-09
 
 ### Fixed
