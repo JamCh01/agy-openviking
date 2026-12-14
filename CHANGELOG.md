@@ -44,6 +44,9 @@ that section as the GitHub release notes.
   `openviking-memory` plugin, using one `ov-bench live` run in agy 1.5.30: recall for short
   and long prompts, what each injects at session start and after `/compact`, capture, the
   `viking://` guard, a server switch, redaction and hook failures.
+- `docs/WIRE_CONTRACT.md` notes that agy 1.5.30 lets a headless `read_file` inside the
+  workspace proceed after the guard's `ask`. Reads outside the workspace and interactive
+  sessions have not been checked on 1.5.30.
 
 ### Changed
 
