@@ -76,6 +76,9 @@ that section as the GitHub release notes.
   decision optional. The desktop app's release notes through 2.40.0 have no such change. The
   guard still answers `ask`, which every version accepts, and the plugin passes
   `agy plugin validate --strict` on agy 1.5.30.
+- The Chinese and Japanese READMEs lacked this release's changes: the redaction switch,
+  the recall deadline settings, `OPENVIKING_RECALL_COMPRESS` and its bullet limit, and the
+  notes on MCP startup, recall and NUL characters.
 
 ## [0.3.1] - 2026-12-09
 
