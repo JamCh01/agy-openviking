@@ -40,6 +40,10 @@ that section as the GitHub release notes.
   quota or permission error, and puts agy's configuration back afterwards. Other agy
   sessions keep the installed plugin while it runs. It is a uv project; see
   `bench/README.md`. CI lints, type-checks and tests it.
+- The README, in each of its four languages, compares this plugin with the official
+  `openviking-memory` plugin, using one `ov-bench live` run in agy 1.5.30: recall for short
+  and long prompts, what each injects at session start and after `/compact`, capture, the
+  `viking://` guard, a server switch, redaction and hook failures.
 
 ### Changed
 
