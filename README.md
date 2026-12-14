@@ -100,7 +100,7 @@ On the first invocation when no local Cargo build is present, `./scripts/ov-agy`
 In Mainland China, corporate intranets, or air-gapped environments, set `OPENVIKING_RELEASE_BASE_URL` to mirror or proxy the GitHub Release asset prefix (hosting `ov-agy-v<version>-<target>.tar.gz` / `.zip` and `checksums.txt`):
 
 ```bash
-export OPENVIKING_RELEASE_BASE_URL="https://mirror.example.com/JamCh01/agy-openviking/releases/download/v0.3.1"
+export OPENVIKING_RELEASE_BASE_URL="https://mirror.example.com/JamCh01/agy-openviking/releases/download/v0.4.0"
 ```
 
 ### Build from Source (Local Development)
@@ -242,9 +242,9 @@ A repository's `.openviking/config.json` and `.openviking/config.local.json` may
 
 ## Compared with the Official Plugin
 
-OpenViking ships its own Antigravity integration, the `openviking-memory` plugin (see [Install](#install)). On December 14, 2026, v0.3.1 of this plugin, `main` at 99b93a0 and the official plugin 1.0.4 ran the same sessions in the real agy CLI 1.5.30: 10 launches and 37 turns, with synthetic prompts. Reads went to an OpenViking v0.5.8 server and writes to a local server that recorded them. It was one run on one machine, so treat the timings as rough. The harness is in [`bench/`](bench/README.md#live-runs-in-the-real-agy-ov-bench-live).
+OpenViking ships its own Antigravity integration, the `openviking-memory` plugin (see [Install](#install)). On December 14, 2026, v0.3.1 and v0.4.0 of this plugin (v0.4.0 measured as commit 99b93a0, the same code before the version bump) and the official plugin 1.0.4 ran the same sessions in the real agy CLI 1.5.30: 10 launches and 37 turns, with synthetic prompts. Reads went to an OpenViking v0.5.8 server and writes to a local server that recorded them. It was one run on one machine, so treat the timings as rough. The harness is in [`bench/`](bench/README.md#live-runs-in-the-real-agy-ov-bench-live).
 
-| Check | v0.3.1 | `main` (99b93a0, unreleased) | Official 1.0.4 |
+| Check | v0.3.1 | v0.4.0 | Official 1.0.4 |
 | :--- | :--- | :--- | :--- |
 | Recall for a 33-character Chinese prompt | 10 memories, 0.7 s | 10 memories, 0.6 s | 10 memories, 2.0 s |
 | Recall for an 8,448-character prompt | 10 memories, 3.1 s | 10 memories, 3.5 s | 10 memories, 3.1 s |
@@ -259,10 +259,10 @@ OpenViking ships its own Antigravity integration, the `openviking-memory` plugin
 | Made-up credentials sent with redaction on, of 6 | no such option | 0 | no such option |
 | Hook failures | 0 | 0 | 0 |
 
-- The server answered faster than in earlier replays of the same prompts (3.1–5.0 s, against 3.9–9.4 s), so v0.3.1 missed only the longer prompt, by about 50 ms. `main` raises the deadline with the prompt's length, up to 15 s.
-- Redaction is off by default (`redactSecrets`). With it off, all three sent all 6 credentials, and 2 of them also went into search queries. With it on, `main` kept 5 strings that only look like credentials.
+- The server answered faster than in earlier replays of the same prompts (3.1–5.0 s, against 3.9–9.4 s), so v0.3.1 missed only the longer prompt, by about 50 ms. v0.4.0 raises the deadline with the prompt's length, up to 15 s.
+- Redaction is off by default (`redactSecrets`). With it off, all three sent all 6 credentials, and 2 of them also went into search queries. With it on, v0.4.0 kept 5 strings that only look like credentials.
 - After a two-turn outage, all three delivered the queued messages on the first turn after it, each once and in order. When the session then moved to another server and API key, the official plugin sent a message queued for the old server to the new one.
-- MCP startup, from `initialize` to `tools/list`, was measured once per plugin (v0.3.1 1.5 s, `main` 1.2 s, official 0.8 s). Server latency varied by more than the pipelining in `main` saves, so a single sample cannot compare them.
+- MCP startup, from `initialize` to `tools/list`, was measured once per plugin (v0.3.1 1.5 s, v0.4.0 1.2 s, official 0.8 s). Server latency varied by more than the pipelining in v0.4.0 saves, so a single sample cannot compare them.
 
 ## Related Efforts
 

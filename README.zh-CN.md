@@ -100,7 +100,7 @@ agy 的 `/plugin` 市场只列出 Google 精选的目录，因此本插件从其
 若处于中国大陆网络环境、企业内网或受限网络，可通过环境变量 `OPENVIKING_RELEASE_BASE_URL` 指定镜像站或内网制品库前缀（目录内放置对应版本的压缩包与 `checksums.txt`）：
 
 ```bash
-export OPENVIKING_RELEASE_BASE_URL="https://mirror.example.com/JamCh01/agy-openviking/releases/download/v0.3.1"
+export OPENVIKING_RELEASE_BASE_URL="https://mirror.example.com/JamCh01/agy-openviking/releases/download/v0.4.0"
 ```
 
 ### 从源码本地构建开发
@@ -242,9 +242,9 @@ printf '%s\n' "$OV_KEY" | ~/.gemini/config/plugins/openviking/scripts/ov-agy set
 
 ## 与官方插件的对比
 
-OpenViking 自己也提供 Antigravity 集成，即 `openviking-memory` 插件（见[安装](#安装)）。2026 年 12 月 14 日，本插件的 v0.3.1、`main` 上的 99b93a0 和官方插件 1.0.4 在真实的 agy CLI 1.5.30 中跑了同样的会话：共 10 次启动、37 轮对话，提示是合成的。读请求发往 OpenViking v0.5.8 服务端，写请求发往一个记录请求的本地服务端。这只是一台机器上的一次运行，耗时只能粗略参考。测试工具在 [`bench/`](bench/README.md#live-runs-in-the-real-agy-ov-bench-live) 中。
+OpenViking 自己也提供 Antigravity 集成，即 `openviking-memory` 插件（见[安装](#安装)）。2026 年 12 月 14 日，本插件的 v0.3.1、v0.4.0（实测的是改版本号之前的提交 99b93a0，代码相同）和官方插件 1.0.4 在真实的 agy CLI 1.5.30 中跑了同样的会话：共 10 次启动、37 轮对话，提示是合成的。读请求发往 OpenViking v0.5.8 服务端，写请求发往一个记录请求的本地服务端。这只是一台机器上的一次运行，耗时只能粗略参考。测试工具在 [`bench/`](bench/README.md#live-runs-in-the-real-agy-ov-bench-live) 中。
 
-| 检查项 | v0.3.1 | `main`（99b93a0，未发布） | 官方 1.0.4 |
+| 检查项 | v0.3.1 | v0.4.0 | 官方 1.0.4 |
 | :--- | :--- | :--- | :--- |
 | 33 个字符的中文提示的召回 | 10 条记忆，0.7 秒 | 10 条记忆，0.6 秒 | 10 条记忆，2.0 秒 |
 | 8,448 个字符的提示的召回 | 10 条记忆，3.1 秒 | 10 条记忆，3.5 秒 | 10 条记忆，3.1 秒 |
@@ -259,10 +259,10 @@ OpenViking 自己也提供 Antigravity 集成，即 `openviking-memory` 插件�
 | 开启脱敏时发出的虚构凭证（共 6 个） | 没有这个选项 | 0 | 没有这个选项 |
 | 钩子失败 | 0 | 0 | 0 |
 
-- 这次服务端比之前回放同样的提示时快（3.1–5.0 秒，回放时为 3.9–9.4 秒），所以 v0.3.1 只错过了较长的那段提示，差约 50 毫秒。`main` 的时限随提示长度增加，最高 15 秒。
-- 脱敏默认关闭（`redactSecrets`）。关闭时，三者都发出了全部 6 个凭证，其中 2 个还进了搜索查询。开启后，`main` 保留了 5 个只是看起来像凭证的字符串。
+- 这次服务端比之前回放同样的提示时快（3.1–5.0 秒，回放时为 3.9–9.4 秒），所以 v0.3.1 只错过了较长的那段提示，差约 50 毫秒。v0.4.0 的时限随提示长度增加，最高 15 秒。
+- 脱敏默认关闭（`redactSecrets`）。关闭时，三者都发出了全部 6 个凭证，其中 2 个还进了搜索查询。开启后，v0.4.0 保留了 5 个只是看起来像凭证的字符串。
 - 服务端断线两轮后，三者都在恢复后的第一轮送达了排队的消息，每条一次，顺序不变。随后会话换到另一个服务端和另一个 API 密钥，官方插件把为旧服务端排队的一条消息发给了新服务端。
-- MCP 启动（从 `initialize` 到 `tools/list`）每个插件只测了一次（v0.3.1 为 1.5 秒，`main` 为 1.2 秒，官方为 0.8 秒）。服务端延迟的波动比 `main` 的流水线省下的时间还大，一次样本无法比较。
+- MCP 启动（从 `initialize` 到 `tools/list`）每个插件只测了一次（v0.3.1 为 1.5 秒，v0.4.0 为 1.2 秒，官方为 0.8 秒）。服务端延迟的波动比 v0.4.0 的流水线省下的时间还大，一次样本无法比较。
 
 ## 相关项目
 

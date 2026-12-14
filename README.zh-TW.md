@@ -100,7 +100,7 @@ agy 的 `/plugin` 市集只列出 Google 精選的目錄，因此本外掛請從
 在受限企業內網或連線 GitHub Releases 較慢的環境中，可透過環境變數 `OPENVIKING_RELEASE_BASE_URL` 覆寫下載前綴（鏡像路徑下放置對應版本的壓縮檔與 `checksums.txt`）：
 
 ```bash
-export OPENVIKING_RELEASE_BASE_URL="https://mirror.example.com/JamCh01/agy-openviking/releases/download/v0.3.1"
+export OPENVIKING_RELEASE_BASE_URL="https://mirror.example.com/JamCh01/agy-openviking/releases/download/v0.4.0"
 ```
 
 ### 從原始碼本機建置開發
@@ -242,9 +242,9 @@ printf '%s\n' "$OV_KEY" | ~/.gemini/config/plugins/openviking/scripts/ov-agy set
 
 ## 與官方外掛的比較
 
-OpenViking 也提供自己的 Antigravity 整合，也就是 `openviking-memory` 外掛（見[安裝](#安裝)）。2026 年 12 月 14 日，本外掛的 v0.3.1、`main` 上的 99b93a0 與官方外掛 1.0.4 在真實的 agy CLI 1.5.30 中執行了相同的工作階段：共 10 次啟動、37 輪對話，提示為合成內容。讀取請求送往 OpenViking v0.5.8 伺服器，寫入請求送往一個記錄請求的本機伺服器。這只是一台機器上的一次執行，耗時僅供粗略參考。測試工具位於 [`bench/`](bench/README.md#live-runs-in-the-real-agy-ov-bench-live)。
+OpenViking 也提供自己的 Antigravity 整合，也就是 `openviking-memory` 外掛（見[安裝](#安裝)）。2026 年 12 月 14 日，本外掛的 v0.3.1、v0.4.0（實測的是改版本號之前的提交 99b93a0，程式碼相同）與官方外掛 1.0.4 在真實的 agy CLI 1.5.30 中執行了相同的工作階段：共 10 次啟動、37 輪對話，提示為合成內容。讀取請求送往 OpenViking v0.5.8 伺服器，寫入請求送往一個記錄請求的本機伺服器。這只是一台機器上的一次執行，耗時僅供粗略參考。測試工具位於 [`bench/`](bench/README.md#live-runs-in-the-real-agy-ov-bench-live)。
 
-| 檢查項目 | v0.3.1 | `main`（99b93a0，尚未釋出） | 官方 1.0.4 |
+| 檢查項目 | v0.3.1 | v0.4.0 | 官方 1.0.4 |
 | :--- | :--- | :--- | :--- |
 | 33 個字元的中文提示的檢索 | 10 則記憶，0.7 秒 | 10 則記憶，0.6 秒 | 10 則記憶，2.0 秒 |
 | 8,448 個字元的提示的檢索 | 10 則記憶，3.1 秒 | 10 則記憶，3.5 秒 | 10 則記憶，3.1 秒 |
@@ -259,10 +259,10 @@ OpenViking 也提供自己的 Antigravity 整合，也就是 `openviking-memory`
 | 啟用遮罩時送出的虛構憑證（共 6 個） | 沒有此選項 | 0 | 沒有此選項 |
 | 掛鉤失敗 | 0 | 0 | 0 |
 
-- 這次伺服器比先前重播相同提示時快（3.1–5.0 秒，重播時為 3.9–9.4 秒），因此 v0.3.1 只錯過了較長的那段提示，差約 50 毫秒。`main` 的時限隨提示長度增加，最高 15 秒。
-- 憑證遮罩預設關閉（`redactSecrets`）。關閉時，三者都送出了全部 6 個憑證，其中 2 個還進入了搜尋查詢。啟用後，`main` 保留了 5 個只是看起來像憑證的字串。
+- 這次伺服器比先前重播相同提示時快（3.1–5.0 秒，重播時為 3.9–9.4 秒），因此 v0.3.1 只錯過了較長的那段提示，差約 50 毫秒。v0.4.0 的時限隨提示長度增加，最高 15 秒。
+- 憑證遮罩預設關閉（`redactSecrets`）。關閉時，三者都送出了全部 6 個憑證，其中 2 個還進入了搜尋查詢。啟用後，v0.4.0 保留了 5 個只是看起來像憑證的字串。
 - 伺服器中斷兩輪後，三者都在恢復後的第一輪送達了佇列中的訊息，每則一次，順序不變。之後工作階段改用另一個伺服器與另一把 API 金鑰，官方外掛把為舊伺服器排入佇列的一則訊息送往了新伺服器。
-- MCP 啟動（從 `initialize` 到 `tools/list`）每個外掛只量測了一次（v0.3.1 為 1.5 秒，`main` 為 1.2 秒，官方為 0.8 秒）。伺服器延遲的波動比 `main` 的管線化省下的時間還大，單次樣本無法比較。
+- MCP 啟動（從 `initialize` 到 `tools/list`）每個外掛只量測了一次（v0.3.1 為 1.5 秒，v0.4.0 為 1.2 秒，官方為 0.8 秒）。伺服器延遲的波動比 v0.4.0 的管線化省下的時間還大，單次樣本無法比較。
 
 ## 相關專案
 
