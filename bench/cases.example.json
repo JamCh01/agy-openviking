@@ -1,0 +1,24 @@
+{
+  "brain": "~/.gemini/antigravity-cli/brain",
+  "exclude": ["0000aaaa", "1111bbbb"],
+  "recall": [
+    {"id": "long-brief", "conversation": "2222cccc", "nth": 1, "cwd": "/path/to/workspace"},
+    {"id": "follow-up", "conversation": "3333dddd", "nth": 2, "cwd": "/path/to/other-workspace"}
+  ],
+  "capture": [
+    {"id": "small", "conversation": "4444eeee", "cwd": "/path/to/workspace"},
+    {"id": "large", "conversation": "5555ffff", "cwd": "/path/to/workspace"}
+  ],
+  "compact": {
+    "id": "compacted",
+    "conversation": "6666aaaa",
+    "cwd": "/path/to/workspace",
+    "follow_up": "Is the previous task finished? Summarize the progress so far and the next step."
+  },
+  "outage": {"id": "medium", "conversation": "4444eeee", "cwd": "/path/to/workspace"},
+  "perf": {
+    "conversation": "4444eeee",
+    "cwd": "/path/to/workspace",
+    "prompt": "Search memory: which server is this project deployed to?"
+  }
+}

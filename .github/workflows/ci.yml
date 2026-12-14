@@ -53,6 +53,37 @@ jobs:
       - name: Check CHANGELOG.md has notes for the plugin version
         run: sh .github/scripts/release-notes.sh "$(jq -r '.version' .antigravity-plugin/plugin.json)" > /dev/null
 
+  bench:
+    name: Bench Harness (Ruff, mypy & pytest)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: bench
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        with:
+          version: "0.11.21"
+          enable-cache: true
+          cache-dependency-glob: bench/uv.lock
+
+      - name: Install the bench from its lock file
+        run: uv sync --locked
+
+      - name: Lint and check formatting
+        run: |
+          uv run ruff check
+          uv run ruff format --check
+
+      - name: Type-check
+        run: uv run mypy
+
+      - name: Run unit tests
+        run: uv run pytest
+
   deny:
     name: Supply-Chain & License Audit (cargo-deny)
     runs-on: ubuntu-latest

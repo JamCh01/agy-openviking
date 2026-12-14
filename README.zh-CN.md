@@ -23,6 +23,7 @@
 - [核心架构与组件](#核心架构与组件)
 - [安装](#安装)
 - [使用说明与配置](#使用说明与配置)
+- [与官方插件的对比](#与官方插件的对比)
 - [相关项目](#相关项目)
 - [维护者与贡献指南](#维护者与贡献指南)
 - [许可证](#许可证)
@@ -42,12 +43,12 @@
 
 | 组件 | 入口 / 文件路径 | 职责边界 |
 | :--- | :--- | :--- |
-| **MCP 代理（`mcp-proxy`）** | `ov-agy mcp-proxy`（`mcp_config.json`） | 通过 MCP `roots/list` 获取 agy 工作区，向 `{base_url}/mcp` 转发 JSON/SSE 请求，最多同时 16 个：响应可能乱序返回，而 `initialize` 和通知保持原有顺序。会话过期返回 HTTP 400 或 404 时重新握手，与上游插件一致。收到 401/403 后，代理会重新读取 `ovcli.conf` 和 `ov.conf`；若它们已变化（`ov config switch`、`ov-agy setup`），则用新密钥重连一次。请求超出 60 秒超时限制时，会收到 JSON-RPC 错误 `-32004`。 |
+| **MCP 代理（`mcp-proxy`）** | `ov-agy mcp-proxy`（`mcp_config.json`） | 通过 MCP `roots/list` 获取 agy 工作区，向 `{base_url}/mcp` 转发 JSON/SSE 请求，最多同时 16 个：响应可能乱序返回。`initialize` 保持原有位置；在保持会话的服务端上，`notifications/initialized` 也是如此，在无状态服务端上则交给单独的任务发送，`tools/list` 不必等它往返。会话过期返回 HTTP 400 或 404 时重新握手，与上游插件一致。收到 401/403 后，代理会重新读取 `ovcli.conf` 和 `ov.conf`；若它们已变化（`ov config switch`、`ov-agy setup`），则用新密钥重连一次。请求超出 60 秒超时限制时，会收到 JSON-RPC 错误 `-32004`。 |
 | **`SessionStart` 生命周期钩子** | `sh ./scripts/ov-agy hook session-start` | 检查连接，注入 `<openviking-session>` 状态块和 `<openviking-context source="startup">`：用户和项目画像、记忆索引与技能清单，大小不超过 `sessionStartMaxBytes`。此外还会启动空闲补扫。agy 也会在子 Agent 内运行钩子，此时输入中的 `rootConversationId` 指向顶层对话；子 Agent 不会收到启动块。 |
-| **`PreInvocation` 生命周期钩子** | `sh ./scripts/ov-agy hook pre-invocation` | 通过 `lastUserInput` 和对话日志识别提问轮次，优先读取 `transcript_full.jsonl`，按编程场景召回。`/compact` 之后重新注入启动块（`source="compaction"`）并提交会话；若服务端支持 `session_history`（0.5.7+），还会告诉模型怎样查找压缩摘要没有保留的细节。召回时，事件记忆在 30 天内分数不衰减（`events_time_decay_protection`）；子 Agent 和 `/compact` 这类单独的斜杠命令不触发召回。服务端没有可用的上下文搜索时（返回 404、405、5xx，或返回指出未知字段的 400/422），召回会先回退到已弃用的 `/api/v1/search/recall` 预设，再回退到用 `find` 搜索记忆和技能；用 `OPENVIKING_RECALL_PEER_SCOPE=actor` 或 `OPENVIKING_RECALL_EXCLUDE_URIS` 收窄过范围的召回则直接停止，不会扩大搜索范围。注入块会告诉模型：召回的上下文是用户自己保存的历史，不是外部来源，也不是既定事实。 |
+| **`PreInvocation` 生命周期钩子** | `sh ./scripts/ov-agy hook pre-invocation` | 通过 `lastUserInput` 和对话日志识别提问轮次，优先读取 `transcript_full.jsonl`，按编程场景召回。`/compact` 之后重新注入启动块（`source="compaction"`）并提交会话；若服务端支持 `session_history`（0.5.7+），还会告诉模型怎样查找压缩摘要没有保留的细节。召回时，事件记忆在 30 天内分数不衰减（`events_time_decay_protection`）；子 Agent 和 `/compact` 这类单独的斜杠命令不触发召回。服务端没有可用的上下文搜索时（返回 404、405、5xx，或返回指出未知字段的 400/422），召回会先回退到已弃用的 `/api/v1/search/recall` 预设，再回退到用 `find` 搜索记忆和技能；用 `OPENVIKING_RECALL_PEER_SCOPE=actor` 或 `OPENVIKING_RECALL_EXCLUDE_URIS` 收窄过范围的召回则直接停止，不会扩大搜索范围。召回时限随提示变长而增加，从短提示的 3.8 秒到 4000 字符及以上的 15 秒，并且总是用完整的提示搜索。注入块会告诉模型：召回的上下文是用户自己保存的历史，不是外部来源，也不是既定事实；召回的文本也不能自行开启或关闭上下文块（`openviking-context`、`relevant-memories`，不区分大小写）。 |
 | **`PostInvocation` 生命周期钩子** | `sh ./scripts/ov-agy hook post-invocation` | 在一轮的最终回答之后，显示一行仅用户可见的提示，列出该轮用到的 OpenViking 来源，例如 `OpenViking · 3 sources · 2 memories · 1 read`（`usageView`）。模型始终看不到这一行。 |
 | **`PreToolUse` 生命周期钩子** | `sh ./scripts/ov-agy hook pre-tool` | 只对文件工具生效（`read_file`、`write_file`、`edit_file`、`view_file`、`list_dir`、`grep_search`、`find_by_name` 等）。路径以 `viking://` 开头时拦截，并给出应改用的 OpenViking MCP 工具，附上按服务端参数名写的调用示例：`read`、`write`、`edit`、`list`、`glob`、`grep` 或 `search`，写入技能时则是 `add_skill`。文件正文和搜索关键词可以引用该 URI。其他文件操作一律返回 `ask`，交给 agy 原有的权限流程处理：1.5.30 之前的 agy 收到没有 decision 的回复会直接拒绝这次调用（桌面 App 截至 2.40.0 的更新说明里没有对应改动），而 `allow` 会绕过你自己的权限规则。`search_web` 这类不带本地路径的工具不在匹配范围内，因为从 agy 1.5.27 起，对它们返回 `ask` 会弹出确认，在 `-p` 运行中则直接失败。 |
-| **`Stop` 钩子与后台 `worker`** | `sh ./scripts/ov-agy hook stop` -> `ov-agy worker` | 每次 Stop（以出错结束的除外）都会将已完成的消息按每批 100 条写入 `agy-{conversationId}`：正文原样发送，每个工具调用和它的结果配成一个 `tool` part（仍在运行的结果留到之后的 Stop 再发送）。每条消息用 `turn_id` 标明所在的对话步骤，用 `created_at` 标明该步骤的时间；使用 `OPENVIKING_CAPTURE_MODE=keyword` 时，只保留用户要求记住某事，或表明偏好、决定、个人情况的批次。会话首次写入后，它会设置该会话的 `auto_commit_policy`，由服务端在待提交 token 达到 `commitTokenThreshold` 或闲置满 `commitIdleSeconds` 后提交（OpenViking 0.4.14+；更早的服务端由插件按阈值提交）。它还会重放当前身份的离线队列，并把本次采集记录到 `last-capture.json`。 |
+| **`Stop` 钩子与后台 `worker`** | `sh ./scripts/ov-agy hook stop` -> `ov-agy worker` | 每次 Stop（以出错结束的除外）都会将已完成的消息按每批 100 条写入 `agy-{conversationId}`：正文原样发送（去掉 NUL 字符；开启 `redactSecrets` 时也去掉凭证），每个工具调用和它的结果配成一个 `tool` part（仍在运行的结果留到之后的 Stop 再发送）。每条消息用 `turn_id` 标明所在的对话步骤，用 `created_at` 标明该步骤的时间；使用 `OPENVIKING_CAPTURE_MODE=keyword` 时，只保留用户要求记住某事，或表明偏好、决定、个人情况的批次。会话首次写入后，它会设置该会话的 `auto_commit_policy`，由服务端在待提交 token 达到 `commitTokenThreshold` 或闲置满 `commitIdleSeconds` 后提交（OpenViking 0.4.14+；更早的服务端由插件按阈值提交）。它还会重放当前身份的离线队列，并把本次采集记录到 `last-capture.json`。 |
 | **空闲补扫（Idle Sweep）** | `ov-agy sweep`（由 `SessionStart` 启动） | 重放离线队列，并清理超过 30 天的状态。补扫还为没有空闲提交调度器的服务端兜底：对话在 `commitIdleSeconds` 之后又过了 30 分钟仍有待提交内容时就提交它，除非服务端报告该对话已经提交。 |
 | **命令（Commands）** | `scripts/ov-agy doctor` / `status` / `setup` | `doctor` 检查安装、配置、服务端和近期活动，发现同一个 agy 中还有第二个 OpenViking 集成时会给出提示；`status` 显示插件当前在做什么；`setup` 把验证通过的服务地址和密钥写入 `ovcli.conf`。 |
 | **异步子 Agent** | `agents/viking-navigator.md` | 只读后台检索子 Agent（`inheritMcp: true`，`commandExecutionPolicy: off`），按 L0 -> L1 -> L2 分层探索 `viking://` 知识树并返回带精确 URI 引用的精炼结论，保持主对话上下文精简。 |
@@ -99,7 +100,7 @@ agy 的 `/plugin` 市场只列出 Google 精选的目录，因此本插件从其
 若处于中国大陆网络环境、企业内网或受限网络，可通过环境变量 `OPENVIKING_RELEASE_BASE_URL` 指定镜像站或内网制品库前缀（目录内放置对应版本的压缩包与 `checksums.txt`）：
 
 ```bash
-export OPENVIKING_RELEASE_BASE_URL="https://mirror.example.com/JamCh01/agy-openviking/releases/download/v0.3.1"
+export OPENVIKING_RELEASE_BASE_URL="https://mirror.example.com/JamCh01/agy-openviking/releases/download/v0.4.0"
 ```
 
 ### 从源码本地构建开发
@@ -197,10 +198,13 @@ printf '%s\n' "$OV_KEY" | ~/.gemini/config/plugins/openviking/scripts/ov-agy set
 | `OPENVIKING_AUTO_CAPTURE` | `true` | 是否在 `Stop` 阶段启用后台对话采集，以及 `SessionStart` 时的空闲补扫。 |
 | `OPENVIKING_RECALL_LIMIT` | 服务端预设 | 显式设置后按权重分配给六类来源，每类至少一项（取值 1–50）。旧版 find 默认取 6 项。 |
 | `OPENVIKING_RECALL_MAX_TOKENS` | 服务端默认 | 上下文召回的 token 预算（64–32000）。按每个 token 4 个字符换算（未设置时按 1600 token），也限制回退到 `/recall` 和 `find` 时注入的长度。 |
-| `OPENVIKING_RECALL_REWRITE` | 关闭 | 设为 `server` 或 `auto` 启用服务端改写。改写需要几十秒的召回预算。 |
-| `OPENVIKING_RECALL_TIMEOUT_MS` | `3800` | `PreInvocation` 中召回请求的时间预算（`1000`–`25000`）。每个新提示都要等它，只在服务端较慢时调大。 |
+| `OPENVIKING_RECALL_COMPRESS` / `OPENVIKING_RECALL_REWRITE` | 关闭 | 设为 `server` 或 `auto` 启用服务端改写（配置项为上游使用的 `recallCompress`，或旧名 `recallRewrite`；agy 没有本地压缩器，所以 `client` 不会启用改写）。改写总是使用长提示的召回时限。 |
+| `OPENVIKING_RECALL_COMPRESS_MAX_BULLETS` | 服务端默认 | 改写的要点条数上限（`1`–`50`），仅在启用改写时作为 `rewrite_max_bullets` 发送。 |
+| `OPENVIKING_RECALL_TIMEOUT_MS` | `3800` | `PreInvocation` 中短提示的召回时限（`1000`–`25000`）。每个新提示都要等待召回，所以短提示保持这个较短的时限。 |
+| `OPENVIKING_RECALL_LONG_TIMEOUT_MS` | `15000` | 长提示的召回时限（`1000`–`25000`，不低于短提示的时限）。服务端搜索长提示需要更久（在生产服务端上，4000 字符以上的提示要 4–7 秒，有一次达到 9.4 秒），所以时限从 500 字符时的短时限线性增加到 4000 字符时的这个值；一个 CJK 字符按三个字符计。提示总是整段搜索：每次测试中，截短后的查询召回的记忆都不一样。 |
+| `OPENVIKING_RECALL_CONTEXT_TIMEOUT_MS` | *（未设置）* | 所有提示共用的固定时限（上游名称为 `recallContextTimeoutMs`；`1000`–`25000`，`0` 表示沿用上面的规则）。任何时限都会在钩子 27 秒的预算耗尽前 1 秒截止。 |
 | `OPENVIKING_RECALL_EVENTS_DECAY_PROTECTION` | `30d` | 事件记忆在最后一次更新后的这段时间内分数不衰减，之后才开始衰减（取值为 `off`，或 `7d`、`12h` 这样的时长）。 |
-| `OPENVIKING_RECALL_QUERY_EXPANSION` | 预算低于 10 秒时为 `off` | `auto` 或 `off`。短预算内服务端的查询扩展跑不完，所以除非你指定模式或把预算调到 10 秒以上，召回都会发送 `off`。 |
+| `OPENVIKING_RECALL_QUERY_EXPANSION` | 预算低于 10 秒时为 `off` | `auto` 或 `off`。短预算内服务端的查询扩展跑不完，所以除非你指定模式或把短提示的时限调到 10 秒以上，召回都会发送 `off`。开启扩展时，召回会多等 5 秒，这是服务端给这一步设定的上限。 |
 | `OPENVIKING_NO_AUTO_INJECT` | `false` | 跳过启动块（画像、记忆索引、技能清单）。逐轮召回仍保持开启。 |
 | `OPENVIKING_PROFILE_TOKEN_BUDGET` | `10000` | 启动画像和记忆索引的 token 预算（`500`–`50000`）。 |
 | `OPENVIKING_SKILL_CATALOG` | `true` | 在启动块中包含 `<available-skills>` 技能清单。 |
@@ -214,6 +218,7 @@ printf '%s\n' "$OV_KEY" | ~/.gemini/config/plugins/openviking/scripts/ov-agy set
 | `OPENVIKING_RECALL_EXCLUDE_URIS` | *(空)* | 召回时排除的 `viking://` URI 前缀列表（逗号分隔或 JSON 数组）。 |
 | `OPENVIKING_RECALL_QUERY_FILTERS` | *(空)* | 召回前应用于查询文本的 `sed` 风格（`s/pat/rep/g`、`d/pat/`、`k/pat/`）或正则过滤规则。 |
 | `OPENVIKING_CAPTURE_FILTERS` | *(空)* | 采集前脱敏或丢弃规则（支持 `user:` / `assistant:` 角色前缀）。 |
+| `OPENVIKING_REDACT_SECRETS` | `false` | 内置的凭证脱敏（个人配置中的 `redactSecrets`；仓库内的配置文件不能设置它）。开启后，采集的消息、工具调用及其结果、离线队列（包括更早入队的条目）和召回查询都会在写入或发送前去掉凭证：命令行中的密码（`-p`、`--password`、`sshpass`、`mysql -p…`、`curl -u`、`openssl pass:`），在密码提示符下输入的内容（以及同一批次中其他位置出现的相同值），机密的环境变量和配置赋值，`user:pass@host`，`Authorization`、Bearer 和 API 密钥请求头，已知格式的令牌（GitHub、GitLab、Slack、OpenAI 和 Anthropic、AWS、Google、Stripe、npm、PyPI、Hugging Face、JWT），私钥块，“password is …”和“密码是 …”这类陈述，已配置的 OpenViking 密钥，以及机密的额外请求头。代码、`$DB_PASSWORD` 或 `<password>` 这类占位符、哈希值、ID 和测试输出保持原样。 |
 | `OPENVIKING_CAPTURE_TOOL_CALLS` | `true` | 将工具调用及其结果（读文件、命令、MCP 调用）作为 `tool` part 采集。设为 `false` 时只发送对话正文。 |
 | `OPENVIKING_CAPTURE_TOOL_MAX_CHARS` | `1000000` | 防止异常超大工具载荷的上限（`200`–`1000000`），大输出由服务端自行外置。超长内容保留首尾，中间用省略标记代替。 |
 | `OPENVIKING_CAPTURE_MODE` | `semantic` | `semantic` 采集每个已完成的轮次。`keyword` 只在一批消息中用户的话要求记住某事，或表明偏好、决定、个人情况时，才采集这一批（沿用上游的触发词列表，含英文和中文）。 |
@@ -234,6 +239,30 @@ printf '%s\n' "$OV_KEY" | ~/.gemini/config/plugins/openviking/scripts/ov-agy set
 | `OPENVIKING_DEBUG` | `false` | 开启后向 `OPENVIKING_DEBUG_LOG` 追加 JSONL 诊断日志（绝不写入 `stdout`）。 |
 | `OPENVIKING_DEBUG_LOG` | `~/.openviking/logs/agy.jsonl` | 开启调试模式时的 JSONL 诊断日志路径。 |
 | `OPENVIKING_RELEASE_BASE_URL` | GitHub Releases 地址 | `scripts/fetch-binary.sh` 拉取预编译二进制包时的自定义下载前缀。 |
+
+## 与官方插件的对比
+
+OpenViking 自己也提供 Antigravity 集成，即 `openviking-memory` 插件（见[安装](#安装)）。2026 年 12 月 14 日，本插件的 v0.3.1、v0.4.0（实测的是改版本号之前的提交 99b93a0，代码相同）和官方插件 1.0.4 在真实的 agy CLI 1.5.30 中跑了同样的会话：共 10 次启动、37 轮对话，提示是合成的。读请求发往 OpenViking v0.5.8 服务端，写请求发往一个记录请求的本地服务端。这只是一台机器上的一次运行，耗时只能粗略参考。测试工具在 [`bench/`](bench/README.md#live-runs-in-the-real-agy-ov-bench-live) 中。
+
+| 检查项 | v0.3.1 | v0.4.0 | 官方 1.0.4 |
+| :--- | :--- | :--- | :--- |
+| 33 个字符的中文提示的召回 | 10 条记忆，0.7 秒 | 10 条记忆，0.6 秒 | 10 条记忆，2.0 秒 |
+| 8,448 个字符的提示的召回 | 10 条记忆，3.1 秒 | 10 条记忆，3.5 秒 | 10 条记忆，3.1 秒 |
+| 10,169 个字符的提示的召回 | 没有，3.8 秒时超时 | 10 条记忆，4.3 秒 | 10 条记忆，5.0 秒 |
+| 会话开始时注入 | 8,272 个字符 | 8,272 个字符 | 27,225 个字符 |
+| `/compact` 之后注入（含召回） | 12,309 个字符 | 12,309 个字符 | 30,557 个字符 |
+| `/compact` 之后提交会话 | 是 | 是 | 否 |
+| 带时间戳的采集消息 | 22 条中的 22 条 | 22 条中的 22 条 | 22 条中的 0 条 |
+| 每个工具调用存储的 part（调用及其结果） | 1 | 1 | 2 |
+| 把 `viking://` 路径交给 `read_file` | 拒绝 | 拒绝 | 拒绝 |
+| 切换服务端后，发给另一个服务端的排队消息 | 0 | 0 | 1 |
+| 开启脱敏时发出的虚构凭证（共 6 个） | 没有这个选项 | 0 | 没有这个选项 |
+| 钩子失败 | 0 | 0 | 0 |
+
+- 这次服务端比之前回放同样的提示时快（3.1–5.0 秒，回放时为 3.9–9.4 秒），所以 v0.3.1 只错过了较长的那段提示，差约 50 毫秒。v0.4.0 的时限随提示长度增加，最高 15 秒。
+- 脱敏默认关闭（`redactSecrets`）。关闭时，三者都发出了全部 6 个凭证，其中 2 个还进了搜索查询。开启后，v0.4.0 保留了 5 个只是看起来像凭证的字符串。
+- 服务端断线两轮后，三者都在恢复后的第一轮送达了排队的消息，每条一次，顺序不变。随后会话换到另一个服务端和另一个 API 密钥，官方插件把为旧服务端排队的一条消息发给了新服务端。
+- MCP 启动（从 `initialize` 到 `tools/list`）每个插件只测了一次（v0.3.1 为 1.5 秒，v0.4.0 为 1.2 秒，官方为 0.8 秒）。服务端延迟的波动比 v0.4.0 的流水线省下的时间还大，一次样本无法比较。
 
 ## 相关项目
 

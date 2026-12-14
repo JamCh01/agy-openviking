@@ -1,0 +1,69 @@
+[project]
+name = "ov-agy-bench"
+version = "0.1.0"
+description = "Replays agy hook payloads against ov-agy builds and the official OpenViking plugin, and compares what they send and inject."
+readme = "README.md"
+license = "Apache-2.0"
+requires-python = ">=3.11"
+dependencies = [
+    "httpx>=0.28",
+    "psutil>=6.1",
+    "pydantic>=2.10",
+    "rich>=13.9",
+    "typer>=0.15",
+]
+
+[project.scripts]
+ov-bench = "ov_bench.cli:app"
+
+[dependency-groups]
+dev = [
+    "mypy>=1.14",
+    "pytest>=8.3",
+    "pytest-xdist>=3.6",
+    "ruff>=0.9",
+    "types-psutil>=6.1",
+]
+
+[build-system]
+requires = ["uv_build>=0.11,<0.12"]
+build-backend = "uv_build"
+
+[tool.uv.build-backend]
+module-name = "ov_bench"
+
+[tool.uv]
+# Resolve only releases older than two weeks at the time the lock was made.
+exclude-newer = "2026-11-30T00:00:00Z"
+
+[tool.ruff]
+line-length = 120
+target-version = "py311"
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "B", "UP", "SIM", "RUF", "PT", "PL", "TID"]
+ignore = [
+    "RUF001", "RUF002", "RUF003",   # CJK punctuation in test prompts is intended
+    "PLR0913", "PLR0917", "PLR0915", "PLR2004", "PLR0912", "PLR0911",
+]
+
+[tool.ruff.lint.flake8-tidy-imports]
+ban-relative-imports = "all"
+
+[tool.mypy]
+python_version = "3.11"
+strict = true
+warn_unreachable = true
+files = ["src", "tests"]
+
+[[tool.mypy.overrides]]
+module = ["tests.*"]
+disallow_untyped_defs = false
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+markers = ["integration: builds ov-agy and runs hooks against the mock (slow)"]
+# Tests run in parallel with pytest-xdist, on up to four workers: past that, starting the
+# workers costs more than it saves. `-n0` runs them in one process. Tests that share state
+# carry the same `xdist_group` and run on one worker.
+addopts = "-m 'not integration' -n auto --maxprocesses 4 --dist loadgroup"

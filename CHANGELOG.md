@@ -11,6 +11,8 @@ that section as the GitHub release notes.
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-14
+
 ### Added
 
 - Optional credential redaction, off by default. With `redactSecrets: true` in your
@@ -31,6 +33,22 @@ that section as the GitHub release notes.
 - The `ov-experience` skill explains what to do when a server older than 0.4.16 rejects
   `viking://~`, and which OpenViking tool calls tell the server that an Experience was
   used.
+- `bench/` holds `ov-bench`, the harness behind the before and after numbers. It builds
+  ov-agy from the checkout or any commit and fetches the official OpenViking plugin. Then it
+  replays agy hook payloads through nine suites, in sandboxed homes, against a recording
+  stand-in for the server. The suites cover the guard, recall, hook time, MCP startup,
+  capture, compaction, outages, server switches and redaction. `ov-bench live` runs the
+  same comparison in the real agy CLI. It needs `--accept-account-risk`, stops at the first
+  quota or permission error, and puts agy's configuration back afterwards. Other agy
+  sessions keep the installed plugin while it runs. It is a uv project; see
+  `bench/README.md`. CI lints, type-checks and tests it.
+- The README, in each of its four languages, compares this plugin with the official
+  `openviking-memory` plugin, using one `ov-bench live` run in agy 1.5.30: recall for short
+  and long prompts, what each injects at session start and after `/compact`, capture, the
+  `viking://` guard, a server switch, redaction and hook failures.
+- `docs/WIRE_CONTRACT.md` notes that agy 1.5.30 lets a headless `read_file` inside the
+  workspace proceed after the guard's `ask`. Reads outside the workspace and interactive
+  sessions have not been checked on 1.5.30.
 
 ### Changed
 
@@ -43,10 +61,12 @@ that section as the GitHub release notes.
   records the one used as `deadline_ms`. The prompt is still searched whole: every shortened
   query tried returned different memories.
 - `mcp-proxy` forwards `notifications/initialized` to a stateless server on a task of its
-  own instead of waiting for its round trip, so `tools/list` comes back about one request
-  sooner (about 1.2 s against a production server). A server that keeps a session still
-  gets `initialized` before any other request, since it refuses requests until then. Other
-  notifications, and replies to server requests, no longer hold up the reader either.
+  own instead of waiting for its round trip, so `tools/list` comes back one round trip
+  sooner. Against a production server the median went from 1.33 s to 0.94 s, and from
+  1.34 s to 0.87 s for a client that answers `roots/list`, as agy does. A server that keeps
+  a session still gets `initialized` before any other request, since it refuses requests
+  until then. Other notifications, and replies to server requests, no longer hold up the
+  reader either.
 - Captures that the server answers with `408`, or with a `409` marked
   `details.retryable`, wait in the offline queue, as upstream's do, instead of being
   rejected.
@@ -65,6 +85,9 @@ that section as the GitHub release notes.
   decision optional. The desktop app's release notes through 2.40.0 have no such change. The
   guard still answers `ask`, which every version accepts, and the plugin passes
   `agy plugin validate --strict` on agy 1.5.30.
+- The Chinese and Japanese READMEs lacked this release's changes: the redaction switch,
+  the recall deadline settings, `OPENVIKING_RECALL_COMPRESS` and its bullet limit, and the
+  notes on MCP startup, recall and NUL characters.
 
 ## [0.3.1] - 2026-12-09
 
@@ -185,7 +208,8 @@ that section as the GitHub release notes.
   `scripts/ov-agy` downloads the matching one on first use and checks it against
   `checksums.txt`.
 
-[Unreleased]: https://github.com/JamCh01/agy-openviking/compare/v0.3.1...HEAD
+[Unreleased]: https://github.com/JamCh01/agy-openviking/compare/v0.4.0...HEAD
+[0.4.0]: https://github.com/JamCh01/agy-openviking/compare/v0.3.1...v0.4.0
 [0.3.1]: https://github.com/JamCh01/agy-openviking/compare/v0.3.0...v0.3.1
 [0.3.0]: https://github.com/JamCh01/agy-openviking/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/JamCh01/agy-openviking/compare/v0.1.2...v0.2.0
