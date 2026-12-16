@@ -20,7 +20,7 @@ that section as the GitHub release notes.
 - `docs/WIRE_CONTRACT.md` explains the `cwd` hook field: it is the agent's working
   directory, not the hook's. Since CLI 1.5.31, a conversation without a workspace reports
   its own `scratch/` directory there instead of agy's launch directory, so with the default
-  `git` peer source the hooks send no repository peer.
+  `git` peer source and no configured peer ID the hooks send no repository peer.
 
 ## [0.4.0] - 2026-12-14
 

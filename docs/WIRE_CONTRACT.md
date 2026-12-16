@@ -259,7 +259,7 @@ All `agy` hook payloads use `camelCase` JSON on `stdin` and expect a single JSON
 }
 ```
 
-`ov-agy` takes the workspace from `workspacePaths[0]`, else from `cwd`. `cwd` is the agent's working directory, where its commands run by default, and not the hook process's: agy starts a plugin's hooks in the plugin folder, which is why `hooks.json` can call `./scripts/ov-agy`. Since CLI 1.5.31 (changelog), shell commands in a conversation without a workspace run in that conversation's own `scratch/` directory instead of agy's launch directory, so that is the `cwd` such a conversation reports. The folder is normally outside any Git repository, so with the default `git` peer source the hooks send no `X-OpenViking-Actor-Peer` there.
+`ov-agy` takes the workspace from `workspacePaths[0]`, else from `cwd`. `cwd` is the agent's working directory, where its commands run by default, and not the hook process's: agy starts a plugin's hooks in the plugin folder, which is why `hooks.json` can call `./scripts/ov-agy`. Since CLI 1.5.31 (changelog), shell commands in a conversation without a workspace run in that conversation's own `scratch/` directory instead of agy's launch directory, so that is the `cwd` such a conversation reports. The folder is normally outside any Git repository, so with the default `git` peer source and no configured peer ID (such as `OPENVIKING_PEER_ID`), the hooks send no `X-OpenViking-Actor-Peer` there; a configured peer ID is still sent.
 
 ### 5.1 `SessionStart` & `PreInvocation`
 - agy 1.5.16 restores history on ACP `session/load`. The next prompt sends `PreInvocation` without another `SessionStart`. It can recall newly stored memories.
