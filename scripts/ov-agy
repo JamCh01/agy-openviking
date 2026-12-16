@@ -68,9 +68,11 @@ if [ ! -x "$CACHED_BIN" ] && [ -z "${OPENVIKING_PLUGIN_DATA:-}" ] && [ -z "${PLU
     done
 fi
 
-# Hooks run under 5-second budgets, and agy fails a tool call whose PreToolUse hook times out
-# or prints no decision. A cold start therefore answers hooks at once with a neutral result and
-# leaves the download to one background fetch; commands such as mcp-proxy and doctor wait for it.
+# Hooks run under 5-second budgets, and older agy fails a tool call whose PreToolUse hook times
+# out (CLI before 1.5.25, desktop app before 2.39.0) or prints no decision (CLI before 1.5.30,
+# desktop app before 2.41.1). A cold start therefore answers hooks at once with a neutral result
+# and leaves the download to one background fetch; commands such as mcp-proxy and doctor wait
+# for it.
 start_background_fetch() {
     lock_dir="$DATA_DIR/locks/fetch-v${VERSION}.lock"
     mkdir -p "$DATA_DIR/locks" 2>/dev/null || return 0
