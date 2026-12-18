@@ -16,11 +16,16 @@ that section as the GitHub release notes.
 - The README, `docs/WIRE_CONTRACT.md` and code comments now name desktop app 2.41.1 as the
   release that stopped denying a `PreToolUse` reply without a decision, as the CLI did in
   1.5.30. The guard still answers `ask` or `deny` explicitly, because older versions deny
-  `{}`. The plugin passes `agy plugin validate --strict` on agy 1.5.32.
+  `{}`.
 - `docs/WIRE_CONTRACT.md` explains the `cwd` hook field: it is the agent's working
   directory, not the hook's. Since CLI 1.5.31, a conversation without a workspace reports
   its own `scratch/` directory there instead of agy's launch directory, so with the default
   `git` peer source and no configured peer ID the hooks send no repository peer.
+- Checked against agy CLI 1.6.0: its embedded hooks reference is unchanged since 1.5.30,
+  and the plugin passes `agy plugin validate --strict` on it. `docs/WIRE_CONTRACT.md` now
+  says so and notes that the MCP proxy hands tool annotations to agy unchanged: since
+  1.6.0, Auto mode on consumer accounts approves OpenViking's read-only tools by itself,
+  while `search`, which the server marks destructive, is reviewed as before.
 
 ## [0.4.0] - 2026-12-14
 
