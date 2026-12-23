@@ -16,6 +16,7 @@ mod wal;
 mod wire;
 mod worker;
 
+use std::future::Future;
 use std::io::{self, Read, Write};
 
 use clap::Parser;
@@ -100,6 +101,18 @@ fn build_single_thread_runtime() -> io::Result<Runtime> {
     Builder::new_current_thread().enable_all().build()
 }
 
+/// Runs an async hook on a fresh runtime and returns its output without waiting for blocking
+/// work left behind. The system resolver runs `getaddrinfo` on the runtime's blocking pool: a
+/// request deadline gives up on the lookup but cannot stop that thread, and dropping the
+/// runtime waits for it. A DNS server that stopped answering would then hold the hook until
+/// agy killed it at the hook timeout, long after the hook's own deadline.
+fn block_on_hook<F: Future>(future: F) -> io::Result<F::Output> {
+    let runtime = build_single_thread_runtime()?;
+    let output = runtime.block_on(future);
+    runtime.shutdown_background();
+    Ok(output)
+}
+
 fn read_stdin_string() -> String {
     let mut buf = Vec::new();
     let _ = io::stdin().take(MAX_HOOK_STDIN_BYTES).read_to_end(&mut buf);
@@ -125,8 +138,8 @@ fn run_hook_fail_open(event: HookEvent) {
             write_stdout_raw_line(out_str);
         }
         HookEvent::SessionStart => {
-            let output = match build_single_thread_runtime() {
-                Ok(runtime) => runtime.block_on(hooks::session_start::run(&raw_stdin)),
+            let output = match block_on_hook(hooks::session_start::run(&raw_stdin)) {
+                Ok(output) => output,
                 Err(err) => {
                     config::debug_log_from_env(
                         "hook.session_start",
@@ -139,8 +152,8 @@ fn run_hook_fail_open(event: HookEvent) {
             write_stdout_json(&output, "{}");
         }
         HookEvent::PreInvocation => {
-            let output = match build_single_thread_runtime() {
-                Ok(runtime) => runtime.block_on(hooks::pre_invocation::run(&raw_stdin)),
+            let output = match block_on_hook(hooks::pre_invocation::run(&raw_stdin)) {
+                Ok(output) => output,
                 Err(err) => {
                     config::debug_log_from_env(
                         "hook.pre_invocation",
@@ -165,4 +178,35 @@ fn write_stdout_raw_line(line: &str) {
     let _ = stdout.write_all(line.as_bytes());
     let _ = stdout.write_all(b"\n");
     let _ = stdout.flush();
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    use super::block_on_hook;
+
+    #[test]
+    fn hook_output_does_not_wait_for_abandoned_blocking_work() {
+        let (release, released) = mpsc::channel::<()>();
+        let (report, reported) = mpsc::channel::<bool>();
+        let output = block_on_hook(async move {
+            // Stands in for a `getaddrinfo` call that a request deadline gave up on. It holds its
+            // thread until the test releases it, which happens only after `block_on_hook` has
+            // returned. The timeout only turns a regression into a failure instead of a hang.
+            drop(tokio::task::spawn_blocking(move || {
+                let was_released = released.recv_timeout(Duration::from_secs(30)).is_ok();
+                let _ = report.send(was_released);
+            }));
+            "answered"
+        })
+        .expect("a current-thread runtime must build");
+        let _ = release.send(());
+        assert_eq!(output, "answered");
+        assert!(
+            reported.recv().expect("the blocking task reports back"),
+            "the hook waited for the blocking pool until the task gave up"
+        );
+    }
 }
