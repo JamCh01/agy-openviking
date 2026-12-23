@@ -11,6 +11,8 @@ that section as the GitHub release notes.
 
 ## [Unreleased]
 
+## [0.4.1] - 2026-12-23
+
 ### Added
 
 - `ov-agy rule-search` prints the compiled team Rules that apply to a task, from
@@ -259,7 +261,8 @@ that section as the GitHub release notes.
   `scripts/ov-agy` downloads the matching one on first use and checks it against
   `checksums.txt`.
 
-[Unreleased]: https://github.com/JamCh01/agy-openviking/compare/v0.4.0...HEAD
+[Unreleased]: https://github.com/JamCh01/agy-openviking/compare/v0.4.1...HEAD
+[0.4.1]: https://github.com/JamCh01/agy-openviking/compare/v0.4.0...v0.4.1
 [0.4.0]: https://github.com/JamCh01/agy-openviking/compare/v0.3.1...v0.4.0
 [0.3.1]: https://github.com/JamCh01/agy-openviking/compare/v0.3.0...v0.3.1
 [0.3.0]: https://github.com/JamCh01/agy-openviking/compare/v0.2.0...v0.3.0
