@@ -75,29 +75,24 @@ fn main() {
                 }
             }
         }
-        Command::Doctor(args) => {
-            if let Ok(runtime) = build_single_thread_runtime() {
-                let code = runtime.block_on(doctor::run(args));
-                std::process::exit(code);
-            }
-        }
-        Command::Status(args) => {
-            if let Ok(runtime) = build_single_thread_runtime() {
-                let code = runtime.block_on(status::run(args));
-                std::process::exit(code);
-            }
-        }
-        Command::Setup(args) => {
-            if let Ok(runtime) = build_single_thread_runtime() {
-                let code = runtime.block_on(setup::run(args));
-                std::process::exit(code);
-            }
-        }
-        Command::RuleSearch(args) => {
-            if let Ok(runtime) = build_single_thread_runtime() {
-                let code = runtime.block_on(rule_search::run(args));
-                std::process::exit(code);
-            }
+        Command::Doctor(args) => exit_with("doctor", doctor::run(args)),
+        Command::Status(args) => exit_with("status", status::run(args)),
+        Command::Setup(args) => exit_with("setup", setup::run(args)),
+        Command::RuleSearch(args) => exit_with("rule-search", rule_search::run(args)),
+    }
+}
+
+/// Runs a command that returns its own exit code and exits with it; a runtime that cannot start
+/// is exit 1. The process exits while the runtime is alive, so nothing waits for blocking work.
+fn exit_with<F: Future<Output = i32>>(command: &str, run: F) -> ! {
+    match build_single_thread_runtime() {
+        Ok(runtime) => std::process::exit(runtime.block_on(run)),
+        Err(err) => {
+            let _ = writeln!(
+                io::stderr(),
+                "ov-agy {command}: cannot start the async runtime: {err}"
+            );
+            std::process::exit(1);
         }
     }
 }

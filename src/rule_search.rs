@@ -3,7 +3,7 @@
 //! endpoint takes the same input and is served by older releases too.
 
 use std::fmt::Write as _;
-use std::io::{self, IsTerminal, Write};
+use std::io::{self, IsTerminal, Read, Write};
 use std::time::Duration;
 
 use serde_json::Value;
@@ -24,6 +24,9 @@ const MIN_TIMEOUT_MS: u64 = 60_000;
 /// The exit code for input the server would refuse, as for a command-line usage error.
 const EXIT_USAGE: i32 = 2;
 
+/// Far more than 64,000 characters take in UTF-8, so longer input is refused unread.
+const MAX_STDIN_BYTES: u64 = 1 << 20;
+
 /// Searches the Rules and prints them. Returns 0 when the server answered, also when no Rule
 /// matched; 1 when the search did not run; 2 for input the server would refuse.
 pub async fn run(args: RuleSearchArgs) -> i32 {
@@ -32,18 +35,14 @@ pub async fn run(args: RuleSearchArgs) -> i32 {
         None if io::stdin().is_terminal() => {
             return usage("pass the task with --task-context or on stdin");
         }
-        None => crate::read_stdin_string(),
+        None => match read_stdin() {
+            Ok(text) => text,
+            Err(code) => return code,
+        },
     };
     let task_context = raw.trim();
     if task_context.is_empty() {
         return usage("the task context is empty");
-    }
-    let chars = task_context.chars().count();
-    if chars > MAX_TASK_CONTEXT_CHARS {
-        return usage(&format!(
-            "the task context has {chars} characters; the server takes at most \
-             {MAX_TASK_CONTEXT_CHARS}"
-        ));
     }
     if args
         .threshold
@@ -54,13 +53,22 @@ pub async fn run(args: RuleSearchArgs) -> i32 {
 
     let cwd = args.cwd.or_else(|| std::env::current_dir().ok());
     let cfg = ResolvedConfig::load(cwd.as_deref());
+    // The context leaves the machine, so it loses credentials first, as recall queries do. The
+    // limit applies to what is sent, and a redaction marker can be longer than the secret.
+    let task_context = Redactor::new(&cfg).redact(task_context).into_owned();
+    let chars = task_context.chars().count();
+    if chars > MAX_TASK_CONTEXT_CHARS {
+        return usage(&format!(
+            "the task context has {chars} characters; the server takes at most \
+             {MAX_TASK_CONTEXT_CHARS}"
+        ));
+    }
     let client = match OvClient::try_new(cfg.clone()) {
         Ok(client) => client,
         Err(err) => return failed(&err.to_string()),
     };
     let request = OvRuleSearchRequest {
-        // The context leaves the machine, so it loses credentials first, as recall queries do.
-        task_context: Redactor::new(&cfg).redact(task_context).into_owned(),
+        task_context,
         rule_probability_threshold: args.threshold,
     };
     let timeout = Duration::from_millis(cfg.timeout_ms.max(MIN_TIMEOUT_MS));
@@ -69,13 +77,49 @@ pub async fn run(args: RuleSearchArgs) -> i32 {
             let text = if args.json {
                 serde_json::to_string_pretty(&result).unwrap_or_default()
             } else {
-                render(&result)
+                printable(&render(&result))
             };
-            crate::write_stdout_raw_line(&text);
-            0
+            // A caller that reads the output must not take a result it never got as a pass.
+            match write_line(&text) {
+                Ok(()) => 0,
+                Err(err) => failed(&format!("could not write the result: {err}")),
+            }
         }
         Err(err) => failed(&describe(&err, timeout)),
     }
+}
+
+/// The task from stdin, or the exit code after saying why there is none. Input that could not
+/// be read whole is never searched, since a partial task can miss the Rules that apply.
+fn read_stdin() -> Result<String, i32> {
+    let mut buf = Vec::new();
+    if let Err(err) = io::stdin().take(MAX_STDIN_BYTES + 1).read_to_end(&mut buf) {
+        return Err(failed(&format!(
+            "could not read the task from stdin: {err}"
+        )));
+    }
+    if buf.len() > MAX_STDIN_BYTES as usize {
+        return Err(usage(&format!(
+            "the task on stdin is over {MAX_STDIN_BYTES} bytes; the server takes at most \
+             {MAX_TASK_CONTEXT_CHARS} characters"
+        )));
+    }
+    String::from_utf8(buf).map_err(|_| usage("the task on stdin is not UTF-8"))
+}
+
+fn write_line(text: &str) -> io::Result<()> {
+    let mut stdout = io::stdout().lock();
+    stdout.write_all(text.as_bytes())?;
+    stdout.write_all(b"\n")?;
+    stdout.flush()
+}
+
+/// `text` without the control characters a terminal acts on, except newlines and tabs: the
+/// Rules and error messages come from the server.
+fn printable(text: &str) -> String {
+    text.chars()
+        .filter(|c| !c.is_control() || matches!(c, '\n' | '\t'))
+        .collect()
 }
 
 /// What the model reads: the server's rendering of the Rules, then the delivery facts that
@@ -203,14 +247,14 @@ fn failed(message: &str) -> i32 {
 }
 
 fn say(text: &str) {
-    let _ = writeln!(io::stderr(), "{text}");
+    let _ = writeln!(io::stderr(), "{}", printable(text));
 }
 
 #[cfg(test)]
 mod tests {
     use serde_json::json;
 
-    use super::{missing_uris, render};
+    use super::{missing_uris, printable, render};
 
     const GUIDANCE: &str = "# Applicable OpenViking Rules\n\nMatched 1 active Rule(s).";
 
@@ -280,6 +324,14 @@ mod tests {
         assert_eq!(
             missing_uris(&result, rendered),
             vec!["viking://rules/a", "viking://rules/b"]
+        );
+    }
+
+    #[test]
+    fn printable_drops_terminal_controls_but_keeps_line_breaks() {
+        assert_eq!(
+            printable("a\u{1b}[31mred\u{7}\r\n\tb\u{9b}c\u{7f}"),
+            "a[31mred\n\tbc"
         );
     }
 }

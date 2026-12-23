@@ -23,13 +23,15 @@ Before modifying unfamiliar modules, cross-service contracts, database schemas, 
    - The plugin root is two directories above this `SKILL.md`; an installed plugin lives at `~/.gemini/config/plugins/openviking`. Pass the task context on stdin through a quoted heredoc, so the shell leaves `$`, backticks and quotes in it alone:
 
      ```bash
-     "$HOME/.gemini/config/plugins/openviking/scripts/ov-agy" rule-search --cwd "$PWD" <<'EOF'
+     "$HOME/.gemini/config/plugins/openviking/scripts/ov-agy" rule-search --cwd "$PWD" <<'OV_RULE_SEARCH_TASK_END'
      Goal: …
      Target scope: …
      Planned actions: …
      Known facts and open unknowns: …
-     EOF
+     OV_RULE_SEARCH_TASK_END
      ```
+
+   - The heredoc ends at the first line that is exactly `OV_RULE_SEARCH_TASK_END`, and the shell runs every line after it as a command. Never let a line of the task be that word alone; quote such a line or pick another delimiter, used at both ends.
 
    - The command uses the plugin's own server and credentials, so no key goes on the command line. `--threshold <0..1>` sets how likely a Rule must be to apply (the server uses `0.65`); `--json` prints the server's whole result instead of the text below.
    - OpenViking 0.5.10 removed the MCP `rule_search` tool; on an older server that still lists it, calling it with the same `task_context` gives the same Rules. Do **not** substitute generic `find` or `search`: compiled Rules carry structured `applies_when` and `exception` predicates.

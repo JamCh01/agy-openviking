@@ -4533,6 +4533,25 @@ async fn rule_search_posts_the_task_and_explains_failures() {
     assert!(out.stderr.contains("64001 characters"), "{}", out.stderr);
     assert_eq!(requests.lock().unwrap().len(), 2);
 
+    // The limit counts what is sent: `[REDACTED]` is longer than the six-character password,
+    // so a task at the limit goes over it once redaction is on.
+    let tail = " then mysql -pS3c9xy";
+    let at_limit = format!("{}{tail}", "x".repeat(64_000 - tail.chars().count()));
+    refs.push(("OPENVIKING_REDACT_SECRETS", "1"));
+    let out = run_hook_cmd(&["rule-search"], &at_limit, &refs);
+    refs.pop();
+    assert_eq!(out.exit_code, 2, "{}", out.stderr);
+    assert!(out.stderr.contains("64004 characters"), "{}", out.stderr);
+    assert_eq!(requests.lock().unwrap().len(), 2);
+    let out = run_hook_cmd(&["rule-search"], &at_limit, &refs);
+    assert_eq!(out.exit_code, 0, "{}", out.stderr);
+    assert_eq!(
+        requests.lock().unwrap()[2].1["task_context"]
+            .as_str()
+            .map(|sent| sent.chars().count()),
+        Some(64_000)
+    );
+
     // Failures say why the check did not run.
     let failures = [
         (

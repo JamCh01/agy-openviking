@@ -59,6 +59,8 @@ that section as the GitHub release notes.
   given up on. They printed their output only after the system resolver returned, so when
   a DNS server stopped answering, a turn could wait out the full 30-second hook timeout
   and then go on without the injected context.
+- `ov-agy doctor`, `status` and `setup` exit 1 with a message when they cannot start their
+  async runtime. They exited 0 without any output.
 
 ## [0.4.0] - 2026-12-14
 
