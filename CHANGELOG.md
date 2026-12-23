@@ -27,6 +27,13 @@ that section as the GitHub release notes.
   1.6.0, Auto mode on consumer accounts approves OpenViking's read-only tools by itself,
   while `search`, which the server marks destructive, is reviewed as before.
 
+### Fixed
+
+- The `SessionStart` and `PreInvocation` hooks no longer wait for a DNS lookup they have
+  given up on. They printed their output only after the system resolver returned, so when
+  a DNS server stopped answering, a turn could wait out the full 30-second hook timeout
+  and then go on without the injected context.
+
 ## [0.4.0] - 2026-12-14
 
 ### Added
