@@ -50,7 +50,7 @@
 | **`PreToolUse` 生命週期掛鉤** | `sh ./scripts/ov-agy hook pre-tool` | 只對檔案工具生效（`read_file`、`write_file`、`edit_file`、`view_file`、`list_dir`、`grep_search`、`find_by_name` 等）。路徑以 `viking://` 起始時予以攔截，並指出應改用的 OpenViking MCP 工具，附上採用伺服器參數名稱的呼叫範例：`read`、`write`、`edit`、`list`、`glob`、`grep` 或 `search`，寫入技能時則為 `add_skill`。檔案內文與搜尋條件可以引用此 URI。其他檔案操作一律回傳 `ask`，交由 agy 原本的權限流程處理：1.5.30 之前的 agy CLI 與 2.41.1 之前的桌面 App 收到沒有 decision 的回覆會直接拒絕這次呼叫，而 `allow` 會繞過你自己的權限規則。`search_web` 這類不帶本機路徑的工具不在比對範圍內，因為自 agy 1.5.27 起，對它們回傳 `ask` 會跳出確認，在 `-p` 執行中則直接失敗。 |
 | **`Stop` 掛鉤與背景 `worker`** | `sh ./scripts/ov-agy hook stop` -> `ov-agy worker` | 每次 Stop 只要不是以錯誤結束，就將已完成的訊息以每批 100 則寫入 `agy-{conversationId}`：內文原樣送出（去除 NUL 字元；啟用 `redactSecrets` 時也去除憑證），每個工具呼叫與其結果配成一個 `tool` part（仍在執行中的結果會留待之後的 Stop 再送出）。每則訊息以 `turn_id` 標示其對話紀錄步驟，並以 `created_at` 標示該步驟的時間；`OPENVIKING_CAPTURE_MODE=keyword` 只保留使用者要求記住某件事，或陳述偏好、決定或個人事實的批次。工作階段首次寫入後，會設定該工作階段的 `auto_commit_policy`，讓伺服器在待提交 token 達到 `commitTokenThreshold` 或閒置達 `commitIdleSeconds` 時提交（OpenViking 0.4.14+；較舊的伺服器則由外掛自行套用門檻）。重播目前身分的離線佇列，並將本次處理記錄於 `last-capture.json`。 |
 | **閒置補掃（Idle Sweep）** | `ov-agy sweep`（由 `SessionStart` 啟動） | 重播離線佇列，並清除超過 30 天的狀態。針對沒有閒置排程器的伺服器，補掃也作為保底機制：對話在閒置達 `commitIdleSeconds` 後又過 30 分鐘仍待提交時，就會提交該對話，除非伺服器回報已經提交。 |
-| **指令（Commands）** | `scripts/ov-agy doctor` / `status` / `setup` | `doctor` 檢查安裝、設定、伺服器與近期活動，並標出同一個 agy 中的第二個 OpenViking 整合；`status` 顯示外掛目前正在做什麼；`setup` 將驗證過的網址與金鑰寫入 `ovcli.conf`。 |
+| **指令（Commands）** | `scripts/ov-agy doctor` / `status` / `setup` / `rule-search` | `doctor` 檢查安裝、設定、伺服器與近期活動，並標出同一個 agy 中的第二個 OpenViking 整合；`status` 顯示外掛目前正在做什麼；`setup` 將驗證過的網址與金鑰寫入 `ovcli.conf`；`rule-search` 為 `/ov-rule-search` 技能列出適用於目前任務的團隊編譯態規範。 |
 | **非同步子代理（Subagent）** | `agents/viking-navigator.md` | 唯讀背景檢索子代理（`inheritMcp: true`，`commandExecutionPolicy: off`），依循 L0 -> L1 -> L2 漸進探索 `viking://` 知識樹並回傳附帶精確 URI 引用的摘要，避免撐爆主對話視窗。 |
 | **技能（Skills）** | `skills/*/SKILL.md` | `openviking-memory`（選擇檢索工具、何時寫入）、`openviking-skills`（已儲存的技能）、`/ov-doctor`（診斷）、`/ov-ingest`（資源與技能匯入）、`/ov-experience`（經驗檢索）與 `/ov-rule-search`（編譯態規範）。 |
 | **常駐規則（Rules）** | `rules/openviking-context.md` | 頂部明確設定 `trigger: always_on`，強制遵守 `viking://` 虛擬路徑邊界、`viking://~` 家目錄別名定址、L0 -> L1 -> L2 漸進式檢索與本機工作區程式碼優先原則。 |
@@ -157,7 +157,7 @@ printf '%s\n' "$OV_KEY" | ~/.gemini/config/plugins/openviking/scripts/ov-agy set
 - **`openviking-memory` 與 `openviking-skills`**：由模型自行呼叫的技能，與 Codex、Claude Code 外掛一致。前者涵蓋如何在脈絡搜尋、`find`、列表搜尋與 `grep` 之間選擇、讀取 `viking://` URI、何時該（或不該）寫入，以及記憶歸檔的位置；後者涵蓋尋找、使用、建立、分享與遷移儲存在 OpenViking 中的技能。
 - **`/ov-ingest`（知識與技能匯入）**：引導將外部網頁文件、本機規格書或 Git 儲存庫匯入至 `viking://resources/...`（呼叫 `add_resource`），或封裝匯入技能套件（呼叫 `add_skill`），並追蹤非同步 L0/L1 索引進度。
 - **`/ov-experience`（除錯經驗檢索）**：以 `find` 或 `search` 檢索 `viking://~/memories/experiences`，再用 `read` 讀取最多三筆相符經驗的完整內文，原封不動傳遞標準 `viking://` URI。
-- **`/ov-rule-search`（編譯態架構規範檢索）**：修改不熟悉的模組、公開介面或權限邊界前，透過 `rule_search` 查詢團隊編譯態架構規範（檢核 `applies_when` 與 `exception` 條件）；若傳回結果不完整（`delivery.complete: false`），行動前會先讀取遺漏的規範。
+- **`/ov-rule-search`（編譯態架構規範檢索）**：修改不熟悉的模組、公開介面或權限邊界前，執行 `ov-agy rule-search`：它以外掛自己的憑證將任務描述送到 `POST /api/v1/rules/search`，列出適用的團隊編譯態架構規範（檢核 `applies_when` 與 `exception` 條件）；若傳回結果不完整，技能會在行動前先讀取遺漏的規範。OpenViking 0.5.10 移除了技能先前使用的 MCP `rule_search` 工具；這個端點早於 0.5.10，輸入與該工具相同。
 - **委派 `viking-navigator` 子代理**：需要跨目錄檢視大量架構文件時，可請 `agy` 委派 `viking-navigator` 子代理依序讀取 L0 `.abstract.md` 與 L1 `.overview.md`，再精準讀取關鍵 L2 全文並回報濃縮結論。
 
 ### 設定檔與憑證優先順序鏈
@@ -218,7 +218,7 @@ printf '%s\n' "$OV_KEY" | ~/.gemini/config/plugins/openviking/scripts/ov-agy set
 | `OPENVIKING_RECALL_EXCLUDE_URIS` | *(空)* | 檢索時排除的 `viking://` URI 前綴清單（逗號分隔或 JSON 陣列）。 |
 | `OPENVIKING_RECALL_QUERY_FILTERS` | *(空)* | 檢索前套用至查詢字串的 `sed` 風格（`s/pat/rep/g`、`d/pat/`、`k/pat/`）或正規表示式過濾規則。 |
 | `OPENVIKING_CAPTURE_FILTERS` | *(空)* | 擷取前遮罩或丟棄訊息的過濾規則（支援 `user:` / `assistant:` 角色前綴）。 |
-| `OPENVIKING_REDACT_SECRETS` | `false` | 內建的憑證遮罩（個人設定中的 `redactSecrets`；儲存庫內的設定檔不能設定它）。啟用後，擷取的訊息、工具呼叫及其結果、離線佇列（包括先前已排入的項目）與檢索查詢，都會在寫入或送出前去除憑證：命令列中的密碼（`-p`、`--password`、`sshpass`、`mysql -p…`、`curl -u`、`openssl pass:`），在密碼提示下輸入的內容（以及同一批次中其他位置出現的相同值），機密的環境變數與設定指派，`user:pass@host`，`Authorization`、Bearer 與 API 金鑰標頭，已知格式的權杖（GitHub、GitLab、Slack、OpenAI 與 Anthropic、AWS、Google、Stripe、npm、PyPI、Hugging Face、JWT），私密金鑰區塊，「password is …」與簡體的「密码是 …」這類陳述，已設定的 OpenViking 金鑰，以及機密的額外標頭。程式碼、`$DB_PASSWORD` 或 `<password>` 這類預留位置、雜湊值、ID 與測試輸出則維持原樣。 |
+| `OPENVIKING_REDACT_SECRETS` | `false` | 內建的憑證遮罩（個人設定中的 `redactSecrets`；儲存庫內的設定檔不能設定它）。啟用後，擷取的訊息、工具呼叫及其結果、離線佇列（包括先前已排入的項目）、檢索查詢與規範檢索，都會在寫入或送出前去除憑證：命令列中的密碼（`-p`、`--password`、`sshpass`、`mysql -p…`、`curl -u`、`openssl pass:`），在密碼提示下輸入的內容（以及同一批次中其他位置出現的相同值），機密的環境變數與設定指派，`user:pass@host`，`Authorization`、Bearer 與 API 金鑰標頭，已知格式的權杖（GitHub、GitLab、Slack、OpenAI 與 Anthropic、AWS、Google、Stripe、npm、PyPI、Hugging Face、JWT），私密金鑰區塊，「password is …」與簡體的「密码是 …」這類陳述，已設定的 OpenViking 金鑰，以及機密的額外標頭。程式碼、`$DB_PASSWORD` 或 `<password>` 這類預留位置、雜湊值、ID 與測試輸出則維持原樣。 |
 | `OPENVIKING_CAPTURE_TOOL_CALLS` | `true` | 將工具呼叫及其結果（讀檔、指令、MCP 呼叫）作為 `tool` part 擷取。設為 `false` 時只送出對話內文。 |
 | `OPENVIKING_CAPTURE_TOOL_MAX_CHARS` | `1000000` | 防止異常超大工具載荷的上限（`200`–`1000000`），大量輸出由伺服器自行外置。超長內容保留首尾，中間以省略標記取代。 |
 | `OPENVIKING_CAPTURE_MODE` | `semantic` | `semantic` 會擷取每個已完成的輪次。`keyword` 只在使用者於該批次中的發言要求記住某件事，或陳述偏好、決定或個人事實時，才擷取該批次（沿用上游的觸發詞清單，涵蓋英文與中文）。 |

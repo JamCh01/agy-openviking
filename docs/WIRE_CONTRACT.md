@@ -193,6 +193,16 @@ This document locks the verified public HTTP REST, MCP Streamable HTTP, configur
   ```
   - Response: `{"status": "ok", "result": {"session_id": "...", "status": "accepted", "task_id": "...", "archived": true}}`.
 
+### 2.5 Rule Search (`POST /api/v1/rules/search`)
+- `ov-agy rule-search` sends the task context that the `/ov-rule-search` skill wrote, trimmed and, with `redactSecrets` on, without credentials:
+  ```json
+  {"task_context": "Goal: ...", "rule_probability_threshold": 0.65}
+  ```
+  The request model forbids other fields and takes 1 to 64,000 characters; the command refuses blank or longer input without sending it (exit 2). The threshold, from 0 to 1, goes only with `--threshold`; the server's default is `0.65`. The timeout is `timeoutMs` but at least 60 s, as for MCP tool calls, because the server's judge model scores the candidate Rules.
+- `result` carries `rules` (`atomic_id`, `revision`, `scenario_id`, `probability`, `uri`, `content`), `scenarios`, `rendered`, `delivery` (`complete`, `rule_count`, `rendered_chars`), `scenario_selection`, and `judge` and `warning` when the server sets them. The command prints `rendered`, then the delivery, judge and warning; for `delivery.complete: false` it lists the URIs of the Rules without a `Compiled Rule URI:` line in `rendered`. `--json` prints `result` whole, and so does a reply without a `rendered` text, as OpenViking's MCP tool did.
+- Errors use the standard envelope; a request that fails validation gets HTTP 400 `INVALID_ARGUMENT`. Every failure, including a 2xx that is not an envelope or carries `status: "error"`, exits 1 with the status, code and message on stderr; a 404 or 405 means a server without rule search.
+- OpenViking 0.5.10 removed the MCP `rule_search` tool, which wrapped the same service call and returned `rendered`, or the JSON result when that was empty. OpenViking 0.5.8 already serves this endpoint with the same request model.
+
 ---
 
 ## 3. MCP Streamable HTTP Endpoint (`/mcp`)
@@ -202,13 +212,13 @@ This document locks the verified public HTTP REST, MCP Streamable HTTP, configur
 - **Headers**:
   - `Content-Type: application/json`
   - `Accept: application/json, text/event-stream`
-  - `MCP-Protocol-Version: 2025-03-26` (updated from negotiated `initialize` result `protocolVersion` if returned)
+  - `MCP-Protocol-Version: 2025-03-26` (updated from negotiated `initialize` result `protocolVersion` if returned). OpenViking 0.5.10 runs MCP SDK 2.3, which accepts `2024-11-05`, `2025-03-26`, `2025-06-18` and `2025-11-25`; an `initialize` through the proxy on 2026-12-23 negotiated `2025-11-25`. Its `serverInfo.version` is empty, and the proxy does not read it.
   - `Mcp-Session-Id: <session_id>` (captured from `mcp-session-id` response header on `initialize` and sent on all subsequent requests)
 - **Response Handling**:
   - `202 Accepted` / `204 No Content` / empty body for notifications: no output written to `stdout`.
   - `application/json`: single-line compact JSON + `\n` written to `stdout` and flushed immediately.
   - `text/event-stream`: parsed via `eventsource-stream`; each non-empty JSON-RPC `data` event is compacted onto a single line + `\n` and flushed immediately.
-- **Tool annotations**: replies are re-serialized onto one line but otherwise unchanged, so the `annotations` in `tools/list` reach agy as the server sent them. Since CLI 1.6.0 (changelog), Auto mode on consumer accounts approves an MCP call by itself when the tool advertises `readOnlyHint: true` and not `destructiveHint: true`; explicit Deny and Ask rules still apply. OpenViking annotates each tool for its most consequential mode (`openviking/server/mcp_endpoint.py`). Its read tools, such as `find`, `read`, `list`, `tree`, `grep`, `glob` and `session_history`, are read-only, while `search`, which can take a `session_id`, is marked destructive, so Auto mode reviews it as before (checked with `tools/list` through the proxy on 2026-12-18).
+- **Tool annotations**: replies are re-serialized onto one line but otherwise unchanged, so the `annotations` in `tools/list` reach agy as the server sent them. Since CLI 1.6.0 (changelog), Auto mode on consumer accounts approves an MCP call by itself when the tool advertises `readOnlyHint: true` and not `destructiveHint: true`; explicit Deny and Ask rules still apply. The desktop app does the same since 2.43.0 (release notes). OpenViking annotates each tool for its most consequential mode (`openviking/server/mcp_endpoint.py`). OpenViking 0.5.10 lists 18 tools: `find_mcp_tools`, `find`, `read`, `download`, `list`, `tree`, `grep`, `glob` and `session_history` are read-only, while `search` (which can take a `session_id`), `remember`, `write`, `edit`, `add_resource`, `add_skill`, `rm`, `mv` and `invoke_mcp_tool` are marked destructive, so Auto mode reviews them as before (checked with `tools/list` through the proxy on 2026-12-23). It removed `rule_search` (see §2.5), `health`, `list_watches`, `cancel_watch`, `get_acl`, `set_acl`, `list_users`, `list_groups`, `privacy_tree`, `privacy_resolve` and `privacy_upsert`, renamed `forget` to `rm`, and added `mv`. The proxy forwards whatever the server lists; the skills name the 0.5.10 tools and the older names.
 - **Concurrency**: `initialize` is forwarded on the reader, and so is `notifications/initialized` when the server returned an `Mcp-Session-Id`, because a stateful server refuses requests until it has seen it (alone or inside a batch). Every request with both a `method` and an `id` runs on its own task, at most 16 at once, so a slow `search` does not hold up a parallel `read`. Every other notification, `initialized` on a stateless server, and the host's replies to server requests (an `id` but no `method`, forwarded without expecting an answer) run on tasks of their own, at most 16 more, so a `notifications/cancelled` never waits behind slow requests and a stateless server's `initialized` round trip does not hold up `tools/list`. Replies carry their ids and may be written out of order; each reply is one atomic line. On stdin EOF the proxy waits for everything in flight, then deletes the session.
 - **Session Recovery (`400` / `404`)**:
   - When a non-`initialize` request with a cached `initialize` payload receives HTTP `400` or `404` (the upstream proxy treats both as an expired session), `ov-agy` clears `mcp-session-id`, replays `initialize` + `notifications/initialized` once to acquire a fresh `mcp-session-id`, and retries the original request once. Concurrent requests that hit the same expired session replace it only once.
@@ -245,6 +255,8 @@ This document locks the verified public HTTP REST, MCP Streamable HTTP, configur
 ## 5. Antigravity CLI (`agy`) Hook Wire Schemas
 
 All `agy` hook payloads use `camelCase` JSON on `stdin` and expect a single JSON object on `stdout` with exit code `0`.
+
+Desktop app 2.43.0 starts rolling out workspace trust: in a folder the user has not trusted, it blocks repository-level hooks and MCP servers and executable plugin components (release notes). They do not say whether a plugin installed for the user counts; when the hooks stop running in a new folder, check its trust first.
 
 ### Common `stdin` Fields
 ```json
@@ -354,3 +366,5 @@ Commands that read them:
 - `ov-agy doctor [--json] [--offline] [--timeout-ms N] [--cwd DIR]`: sections of `ok`/`info`/`warn`/`fail` findings, each problem with a `fix`. The human report exits 1 when any finding fails; `--json` exits 0 and carries `ok`, `sections`, and the flat fields (`health_ok`, `server_user`, `server_role`, `server_ready`, `mcp_status_code`, `mcp_tool_count`, `data_dirs`, `warnings`, ...).
 - `ov-agy status [--json] [--offline] [--cwd DIR]`: one screen with the server, identity, toggles, and the last injection, recall and capture. Always exits 0.
 - `ov-agy setup [--url URL] [--api-key-stdin | --api-key-env VAR] [--account A --user U] [--no-verify] [--yes] [--dry-run]`: checks the values with `GET /health` (key accepted, not `role=root`) and `GET /api/v1/system/status`, then merges `url`, `api_key`, `account` and `user` into `ovcli.conf` (`OPENVIKING_CLI_CONFIG_FILE`), keeping every other key, after copying the old file to `ovcli.conf.bak-<epoch ms>`. Both files are mode 0600; a file that is not a JSON object is never overwritten.
+
+`ov-agy rule-search [--task-context TEXT] [--threshold P] [--json] [--cwd DIR]` reads none of these files and writes none. It takes the task from `--task-context` or stdin, searches the Rules (§2.5) and exits 0 when the server answered, also when no Rule matched, 1 when the search did not run, and 2 for input the server would refuse.

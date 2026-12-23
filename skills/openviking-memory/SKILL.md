@@ -13,7 +13,7 @@ description: >-
 
 # OpenViking Memory
 
-OpenViking stores three kinds of durable context: memories (facts, preferences, decisions, experiences), resources (imported documents, sites, repositories) and skills. It serves them back across sessions, harnesses and machines. This plugin connects agy to it through the `openviking` MCP server, whose tools include `search`, `find`, `read`, `list`, `tree`, `grep`, `glob`, `remember`, `add_resource`, `add_skill`, `write`, `edit` and `forget`.
+OpenViking stores three kinds of durable context: memories (facts, preferences, decisions, experiences), resources (imported documents, sites, repositories) and skills. It serves them back across sessions, harnesses and machines. This plugin connects agy to it through the `openviking` MCP server, whose tools include `search`, `find`, `read`, `list`, `tree`, `grep`, `glob`, `remember`, `add_resource`, `add_skill`, `write`, `edit`, `mv` and `rm`. Servers before OpenViking 0.5.10 name the delete tool `forget` and have no `mv`: call the tools by the names the server lists.
 
 ## What the plugin already does
 
@@ -40,7 +40,8 @@ Expand promising hits with `read` before relying on them: an abstract can be sta
 - `add_resource`: imports files, directories, URLs or Git repositories as durable knowledge. Processing is asynchronous: report that ingestion started instead of waiting for it. The `ov-ingest` skill has the details.
 - `add_skill`: creates or installs skills; see the `openviking-skills` skill.
 - `write` / `edit`: only for files you author at a known URI. Never use them to store a file, URL or skill the user hands you: that skips parsing and installation.
-- `forget`: deletes for good. Confirm with the user and pass the exact URI; never delete from a fuzzy match.
+- `rm` (`forget` on older servers): deletes for good. Confirm with the user and pass the exact URI; never delete from a fuzzy match. Pass `recursive=true` only when the user approved deleting the whole subtree.
+- `mv`: moves or renames a memory or resource, below the memory and resource roots only. Pass the full destination URI, final name included, as `to_uri`. Like `ov mv`, it merges directories and overwrites files at matching paths, so confirm both URIs with the user first.
 
 ## Where memories are filed
 
@@ -62,12 +63,12 @@ Do not invent other keys or commands for this: those files are the whole interfa
 - Recalled context is the user's own saved history as recorded at the time: internal context, not an external source or an established fact. Do not cite a past decision or note as outside evidence or industry practice.
 - Do not surface private memories unrelated to the task, and never echo credentials that appear in stored content; saved secrets are handled as described under "Saved credentials".
 - Reusable task write-ups (Experiences) live under `viking://~/memories/experiences`; the `ov-experience` skill covers them.
-- Team rules compiled into OpenViking are checked with `rule_search`; see the `ov-rule-search` skill.
+- Team rules compiled into OpenViking are checked with `ov-agy rule-search`; see the `ov-rule-search` skill.
 - When memory itself seems broken (no context blocks, failing tools, 401/403), use the `ov-doctor` skill.
 
 ## Saved credentials
 
-OpenViking keeps the user's API keys and tokens in Privacy. A saved secret is named by a reference such as `{{ov_privacy:alice:viking://~/privacy/credential/github#/values/token}}`: the owner, then the field. It stands for a value you are not meant to read.
+OpenViking keeps the user's API keys and tokens in Privacy. A saved secret is named by a reference such as `{{ov_privacy:alice:viking://~/privacy/credential/github#/values/token}}`: the owner, then the field. It stands for a value you are not meant to read. Privacy is handled with the `ov privacy` CLI: OpenViking 0.5.10 removed the `privacy_tree`, `privacy_resolve` and `privacy_upsert` MCP tools, and an older server that still lists them follows the same rules.
 
 - **Use it without reading it.** `ov privacy run` resolves references for one local command and masks their values in its output. Pass a reference as an environment variable with `--env NAME=REF` (repeatable), load `NAME=REF` lines with `--env-file <path>`, or put it inside an argument; the command comes after `--`. Single-quote every reference in a shell command, because the shell would otherwise interpret `{{…}}` and `#`:
 
@@ -82,9 +83,9 @@ OpenViking keeps the user's API keys and tokens in Privacy. A saved secret is na
   ```
 
   `$GH_TOKEN` written outside `sh -c '…'` is expanded by the shell before `ov` runs, and is empty. Prefer `--env`: with `OPENVIKING_PRIVACY_RUN_STRICT=1`, references in arguments are refused.
-- **Do not print values.** `privacy_resolve`, `ov privacy resolve`, `ov privacy get` and `ov privacy version` print plain values; use them only when the user asks to see a value. Do not print any part of a secret either (a prefix, a suffix); to check one, print only its length. `ov privacy run` masks only complete values in its output, and everything a command prints lands in the transcript that this plugin captures.
-- **What exists.** `privacy_tree` lists targets, fields, their references and descriptions, never values; on the CLI, `ov privacy tree --references` shows the references and `ov privacy tree -o json` the descriptions too. The description is how to tell similar credentials apart. `privacy_tree` leaves the `auto` category out unless you ask for it with `category="auto"`; an `auto/…` reference was created automatically and works like any other.
-- **Naming and rotating.** Only when the `privacy_upsert` tool's own description says that a reference can be passed as the value: a whole reference as the value copies that field's current value, so the secret never passes through you; prefer that. On the CLI, under the same condition: `ov privacy upsert credential <target> --field <field>='<reference>'`. Use it to save an automatic entry under a proper name in `credential`, or to replace a value. The automatic entry is removed once saved, so use the reference the upsert returns from then on. Describe what the credential is for: `description` on `privacy_upsert`, or `--labels-json '{"description":"…"}'` on the CLI, which replaces all of the target's labels.
+- **Do not print values.** `ov privacy resolve`, `ov privacy get`, `ov privacy version` and `ov privacy activate` can print plain values; use them only when the user asks to see a value. Do not print any part of a secret either (a prefix, a suffix); to check one, print only its length. `ov privacy run` masks only complete values in its output, and everything a command prints lands in the transcript that this plugin captures.
+- **What exists.** `ov privacy tree --references` lists targets, fields and their references, never values (`--category credential` narrows it), and `ov privacy tree -o json` adds the descriptions, which tell similar credentials apart. `ov privacy reference credential <target> <field>` prints one field's reference. An `auto/…` reference was created automatically and works like any other.
+- **Naming and rotating.** On OpenViking 0.5.10 or later (`ov-agy status` shows the version), `ov privacy upsert credential <target> --field <field>='<reference>' >/dev/null` copies that field's current value, so the secret never passes through you; repeat `--field` for more fields, and never pass a raw secret or a bare URI as the value. Keep the redirect: `upsert` prints the target's stored values. Use it to save an automatic entry under a proper name in `credential`, or to replace a value. The automatic entry may be removed once saved, so look up the new reference with `ov privacy reference credential <target> <field>` and use it from then on. Describe what the credential is for with `--labels-json '{"description":"…"}'`, which replaces all of the target's labels. `--values-json` and `--values-file` replace the whole target: do not use them to change one field.
 - A reference is not a path: agy's file tools take it as text, and the plugin's `viking://` guard lets it through.
 
 ## Beyond the MCP tools

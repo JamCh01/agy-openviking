@@ -8,6 +8,7 @@ mod git_peer;
 mod hooks;
 mod mcp_proxy;
 mod redact;
+mod rule_search;
 mod setup;
 mod startup;
 mod status;
@@ -89,6 +90,12 @@ fn main() {
         Command::Setup(args) => {
             if let Ok(runtime) = build_single_thread_runtime() {
                 let code = runtime.block_on(setup::run(args));
+                std::process::exit(code);
+            }
+        }
+        Command::RuleSearch(args) => {
+            if let Ok(runtime) = build_single_thread_runtime() {
+                let code = runtime.block_on(rule_search::run(args));
                 std::process::exit(code);
             }
         }

@@ -358,6 +358,15 @@ pub struct OvFindRequest {
     pub score_threshold: f64,
 }
 
+/// Request body for `POST /api/v1/rules/search`. The server's model forbids other fields, takes
+/// 1 to 64,000 characters of context and a threshold from 0 to 1 (`0.65` when left out).
+#[derive(Debug, Clone, Serialize)]
+pub struct OvRuleSearchRequest {
+    pub task_context: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rule_probability_threshold: Option<f64>,
+}
+
 /// Context assembly statistics inside `OvSearchResult`.
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct OvContextStats {

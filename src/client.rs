@@ -17,8 +17,9 @@ use crate::config::ResolvedConfig;
 use crate::wire::{
     OvAddMessageRequest, OvApiError, OvAutoCommitPolicy, OvBatchAddMessagesRequest,
     OvCommitRequest, OvContextSearchRequest, OvCreateSessionRequest, OvEnvelope, OvFindRequest,
-    OvFsEntry, OvHealthResponse, OvLegacyRecallRequest, OvMatchedItem, OvSearchResult,
-    OvSessionConfigRequest, OvSessionMeta, OvSkillItem, OvSkillList, OvSystemStatusResult,
+    OvFsEntry, OvHealthResponse, OvLegacyRecallRequest, OvMatchedItem, OvRuleSearchRequest,
+    OvSearchResult, OvSessionConfigRequest, OvSessionMeta, OvSkillItem, OvSkillList,
+    OvSystemStatusResult,
 };
 
 /// Errors returned by `OpenViking` HTTP operations.
@@ -672,6 +673,43 @@ impl OvClient {
         }
         let text = resp.text().await?;
         write_outcome(status, &text).map(|()| true)
+    }
+
+    /// Searches the compiled Rules that apply to a task with `POST /api/v1/rules/search` and
+    /// returns the envelope's `result`: the matched `rules`, their `rendered` text and the
+    /// `delivery`, plus `judge` and `warning` when the server sets them.
+    pub async fn search_rules(
+        &self,
+        request: &OvRuleSearchRequest,
+        timeout: Duration,
+    ) -> Result<Value, ClientError> {
+        let url = format!("{}/api/v1/rules/search", self.cfg.base_url);
+        let resp = self
+            .http
+            .post(&url)
+            .headers(self.default_headers())
+            .timeout(timeout)
+            .json(request)
+            .send_on(self)
+            .await?;
+        let status = resp.status().as_u16();
+        let text = resp.text().await?;
+        if !(200..300).contains(&status) {
+            return Err(parse_http_error(status, &text));
+        }
+        let unexpected = || ClientError::UnexpectedBody {
+            status,
+            preview: text.trim().chars().take(120).collect(),
+        };
+        let envelope =
+            serde_json::from_str::<OvEnvelope<Value>>(&text).map_err(|_| unexpected())?;
+        if envelope.status.as_deref() == Some("error") {
+            return Err(parse_http_error(status, &text));
+        }
+        match envelope.result {
+            Some(result @ Value::Object(_)) => Ok(result),
+            _ => Err(unexpected()),
+        }
     }
 }
 

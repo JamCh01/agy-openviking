@@ -41,6 +41,10 @@ pub enum Command {
     /// Writes the server url and api key to `ovcli.conf` (merged, backed up, mode 0600)
     /// after checking them against the server.
     Setup(SetupArgs),
+    /// Prints the compiled team Rules that apply to a task, from `POST /api/v1/rules/search`.
+    /// Exits 1 when the search did not run and 2 for input the server would refuse.
+    #[command(name = "rule-search")]
+    RuleSearch(RuleSearchArgs),
 }
 
 /// Lifecycle hook events invoked by `agy`.
@@ -170,4 +174,25 @@ pub struct SetupArgs {
     /// Shows the merged file (key masked) without writing it.
     #[arg(long = "dry-run")]
     pub dry_run: bool,
+}
+
+/// Arguments for `ov-agy rule-search`.
+#[derive(Args, Debug, Clone, Default)]
+pub struct RuleSearchArgs {
+    /// The task to check: goal, target scope, planned actions, known facts and open unknowns.
+    /// Read from stdin when left out.
+    #[arg(long = "task-context", value_name = "TEXT")]
+    pub task_context: Option<String>,
+
+    /// How likely a Rule must be to apply, from 0 to 1 (the server uses 0.65 when left out).
+    #[arg(long, value_name = "PROBABILITY")]
+    pub threshold: Option<f64>,
+
+    /// Prints the server's whole result as JSON.
+    #[arg(long)]
+    pub json: bool,
+
+    /// Workspace directory to evaluate (defaults to the current working directory).
+    #[arg(long)]
+    pub cwd: Option<PathBuf>,
 }
