@@ -182,26 +182,31 @@ fn write_stdout_raw_line(line: &str) {
 
 #[cfg(test)]
 mod tests {
-    use std::time::{Duration, Instant};
+    use std::sync::mpsc;
+    use std::time::Duration;
 
     use super::block_on_hook;
 
     #[test]
     fn hook_output_does_not_wait_for_abandoned_blocking_work() {
-        let started = Instant::now();
-        let output = block_on_hook(async {
-            // Stands in for a `getaddrinfo` call that a request deadline gave up on.
-            drop(tokio::task::spawn_blocking(|| {
-                std::thread::sleep(Duration::from_secs(5));
+        let (release, released) = mpsc::channel::<()>();
+        let (report, reported) = mpsc::channel::<bool>();
+        let output = block_on_hook(async move {
+            // Stands in for a `getaddrinfo` call that a request deadline gave up on. It holds its
+            // thread until the test releases it, which happens only after `block_on_hook` has
+            // returned. The timeout only turns a regression into a failure instead of a hang.
+            drop(tokio::task::spawn_blocking(move || {
+                let was_released = released.recv_timeout(Duration::from_secs(30)).is_ok();
+                let _ = report.send(was_released);
             }));
             "answered"
         })
         .expect("a current-thread runtime must build");
+        let _ = release.send(());
         assert_eq!(output, "answered");
-        let elapsed = started.elapsed();
         assert!(
-            elapsed < Duration::from_secs(2),
-            "the hook waited {elapsed:?} for the blocking pool"
+            reported.recv().expect("the blocking task reports back"),
+            "the hook waited for the blocking pool until the task gave up"
         );
     }
 }
