@@ -80,7 +80,7 @@ Pass `target_uri="viking://agent/skills"` to `add_skill`. Do this only when the 
 
 ## Delete a skill
 
-Prefer `ov skills remove <name>` or OpenViking Studio; both also drop the skill's stored privacy values. `forget(uri="<skill uri>", recursive=true)` removes the directory but leaves those values behind, so use it only after the user confirms the exact URI.
+Prefer `ov skills remove <name> -p <parent>` or OpenViking Studio; both also drop the skill's stored privacy values. A personal and a shared skill can have the same name, so first check `ov skills show <name> -p <parent> --format json`, and stop if its `root_uri` is missing or is not the skill the user means; pass `--yes` to `remove` only after the user confirms. `rm(uri="<skill uri>", recursive=true)` (`forget` on servers before OpenViking 0.5.10) removes the directory but leaves those values behind, so use it only after the user confirms the exact URI.
 
 To rename a skill, install it under the new name with `add_skill` and remove the old one. Moving or copying the directory does not rename it: the skill's own metadata still carries the old name.
 

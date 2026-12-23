@@ -4396,3 +4396,205 @@ async fn subagents_skip_injection_and_the_sweep_trusts_server_commits() {
             .unwrap();
     assert_eq!(capture["commit"], "skipped");
 }
+
+fn rule_search_result() -> Value {
+    json!({
+        "rules": [{
+            "atomic_id": "wire-1",
+            "revision": 2,
+            "scenario_id": "api",
+            "probability": 0.91,
+            "uri": "viking://user/alice/rules/wire-1.md",
+            "content": "Keep JSON field names stable."
+        }],
+        "scenarios": ["api"],
+        "rendered": "# Applicable OpenViking Rules\n\nMatched 1 active Rule(s).\n\n## [wire-1] Stable wire format\n\nConstraint:\nKeep JSON field names stable.\n\nApplies when: Every situation, except as stated below.\n\nCompiled Rule URI: viking://user/alice/rules/wire-1.md",
+        "delivery": {"complete": true, "rule_count": 1, "rendered_chars": 210},
+        "scenario_selection": {"mode": "judge"},
+        "judge": "pass",
+        "warning": "every candidate scored 1.0"
+    })
+}
+
+/// `rule-search` posts the trimmed task with the plugin's key, without credentials when
+/// `redactSecrets` is on and with the threshold only when one is given. It prints the rendered
+/// Rules with the delivery facts, or the whole result as JSON; refuses input the server would
+/// refuse without sending it; and says why a search did not run.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rule_search_posts_the_task_and_explains_failures() {
+    let requests = Arc::new(Mutex::new(Vec::<(String, Value)>::new()));
+    let reply = Arc::new(Mutex::new(None::<(u16, String)>));
+    let app = Router::new().route(
+        "/api/v1/rules/search",
+        post({
+            let requests = Arc::clone(&requests);
+            let reply = Arc::clone(&reply);
+            move |headers: HeaderMap, Json(body): Json<Value>| {
+                let authorization = headers
+                    .get("authorization")
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or_default()
+                    .to_string();
+                requests.lock().unwrap().push((authorization, body));
+                let reply = reply.lock().unwrap().clone();
+                async move {
+                    match reply {
+                        Some((status, body)) => {
+                            (StatusCode::from_u16(status).unwrap(), body).into_response()
+                        }
+                        None => Json(json!({"status": "ok", "result": rule_search_result()}))
+                            .into_response(),
+                    }
+                }
+            }
+        }),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let temp = TempDir::new().unwrap();
+    let paths = setup_test_ovcli(
+        temp.path(),
+        &format!("http://{}", listener.local_addr().unwrap()),
+        "rule-key-0123",
+    );
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let envs = worker_envs(temp.path(), &paths);
+    let mut refs: Vec<(&str, &str)> = envs.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+    let cwd = temp.path().display().to_string();
+    let token = format!("ghp_{}", "a1B2c3D4e5".repeat(4));
+
+    // The task arrives on stdin and loses the token on the way out.
+    refs.push(("OPENVIKING_REDACT_SECRETS", "1"));
+    let task = format!("\n  Goal: rename a field in the public API, pushed with {token}.\n\n");
+    let out = run_hook_cmd(&["rule-search", "--cwd", &cwd], &task, &refs);
+    assert_eq!(out.exit_code, 0, "stderr: {}", out.stderr);
+    assert!(out.stderr.is_empty(), "stderr: {}", out.stderr);
+    assert!(out.stdout.starts_with("# Applicable OpenViking Rules"));
+    assert!(out.stdout.ends_with(
+        "Compiled Rule URI: viking://user/alice/rules/wire-1.md\n\n---\nDelivery: complete, 1 \
+         Rule.\nJudge: pass\nWarning: every candidate scored 1.0\n"
+    ));
+    {
+        let requests = requests.lock().unwrap();
+        let (authorization, body) = &requests[0];
+        assert_eq!(authorization, "Bearer rule-key-0123");
+        let sent = body["task_context"].as_str().unwrap();
+        assert!(sent.starts_with("Goal: rename a field in the public API, pushed with "));
+        assert!(!sent.contains(&token), "the token left the machine: {sent}");
+        assert!(sent.ends_with('.'), "the context was not trimmed: {sent:?}");
+        assert!(body.get("rule_probability_threshold").is_none());
+        assert_eq!(
+            body.as_object().unwrap().len(),
+            1,
+            "unexpected fields: {body}"
+        );
+    }
+    refs.pop();
+
+    // A flag carries the task; the threshold goes along, and --json prints the whole result.
+    let out = run_hook_cmd(
+        &[
+            "rule-search",
+            "--task-context",
+            "Goal: bump a dependency",
+            "--threshold",
+            "0.4",
+            "--json",
+        ],
+        "",
+        &refs,
+    );
+    assert_eq!(out.exit_code, 0, "stderr: {}", out.stderr);
+    assert_eq!(
+        serde_json::from_str::<Value>(&out.stdout).unwrap(),
+        rule_search_result()
+    );
+    assert_eq!(
+        requests.lock().unwrap()[1].1,
+        json!({"task_context": "Goal: bump a dependency", "rule_probability_threshold": 0.4})
+    );
+
+    // Input the server would refuse never leaves the machine.
+    for args in [
+        &["rule-search", "--task-context", " \n "][..],
+        &[
+            "rule-search",
+            "--task-context",
+            "Goal: x",
+            "--threshold",
+            "1.5",
+        ][..],
+    ] {
+        let out = run_hook_cmd(args, "", &refs);
+        assert_eq!(out.exit_code, 2, "{args:?}: {}", out.stderr);
+        assert_eq!(out.stdout, "");
+    }
+    let out = run_hook_cmd(&["rule-search"], &"y".repeat(64_001), &refs);
+    assert_eq!(out.exit_code, 2);
+    assert!(out.stderr.contains("64001 characters"), "{}", out.stderr);
+    assert_eq!(requests.lock().unwrap().len(), 2);
+
+    // The limit counts what is sent: `[REDACTED]` is longer than the six-character password,
+    // so a task at the limit goes over it once redaction is on.
+    let tail = " then mysql -pS3c9xy";
+    let at_limit = format!("{}{tail}", "x".repeat(64_000 - tail.chars().count()));
+    refs.push(("OPENVIKING_REDACT_SECRETS", "1"));
+    let out = run_hook_cmd(&["rule-search"], &at_limit, &refs);
+    refs.pop();
+    assert_eq!(out.exit_code, 2, "{}", out.stderr);
+    assert!(out.stderr.contains("64004 characters"), "{}", out.stderr);
+    assert_eq!(requests.lock().unwrap().len(), 2);
+    let out = run_hook_cmd(&["rule-search"], &at_limit, &refs);
+    assert_eq!(out.exit_code, 0, "{}", out.stderr);
+    assert_eq!(
+        requests.lock().unwrap()[2].1["task_context"]
+            .as_str()
+            .map(|sent| sent.chars().count()),
+        Some(64_000)
+    );
+
+    // Failures say why the check did not run.
+    let failures = [
+        (
+            400,
+            r#"{"status":"error","error":{"code":"INVALID_ARGUMENT","message":"task_context must not be empty"}}"#,
+            "OpenViking answered HTTP 400 INVALID_ARGUMENT: task_context must not be empty",
+        ),
+        (
+            404,
+            r#"{"status":"error","error":{"code":"NOT_FOUND","message":"Not Found"}}"#,
+            "This server has no rule search (POST /api/v1/rules/search).",
+        ),
+        (
+            401,
+            r#"{"status":"error","error":{"code":"UNAUTHENTICATED","message":"Invalid API key"}}"#,
+            "Check the credentials with `ov-agy doctor`.",
+        ),
+        (
+            200,
+            "<html>Sign in</html>",
+            "HTTP 200 without an OpenViking JSON envelope",
+        ),
+        (
+            200,
+            r#"{"status":"error","error":{"code":"INTERNAL","message":"judge failed"}}"#,
+            "OpenViking answered HTTP 200 INTERNAL: judge failed",
+        ),
+    ];
+    for (status, body, expected) in failures {
+        *reply.lock().unwrap() = Some((status, body.to_string()));
+        let out = run_hook_cmd(&["rule-search", "--task-context", "Goal: x"], "", &refs);
+        assert_eq!(out.exit_code, 1, "HTTP {status}: {}", out.stderr);
+        assert!(out.stdout.is_empty(), "HTTP {status}: {}", out.stdout);
+        assert!(
+            out.stderr.contains(expected),
+            "HTTP {status}: {}",
+            out.stderr
+        );
+        assert!(
+            out.stderr.contains("The Rule check did not run"),
+            "HTTP {status}: {}",
+            out.stderr
+        );
+    }
+    server.abort();
+}

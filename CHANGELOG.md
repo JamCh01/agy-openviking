@@ -11,6 +11,16 @@ that section as the GitHub release notes.
 
 ## [Unreleased]
 
+### Added
+
+- `ov-agy rule-search` prints the compiled team Rules that apply to a task, from
+  `POST /api/v1/rules/search`, with the plugin's own server and credentials. It reads the
+  task from `--task-context` or stdin and sends `--threshold` when one is given. It prints
+  the server's rendering of the Rules, then the delivery, judge and warning, or the whole
+  result with `--json`. With `redactSecrets` on, the task loses credentials first, as
+  recall queries do. It exits 1 when the search did not run and 2 for input the server
+  would refuse, which it never sends.
+
 ### Changed
 
 - The README, `docs/WIRE_CONTRACT.md` and code comments now name desktop app 2.41.1 as the
@@ -26,6 +36,22 @@ that section as the GitHub release notes.
   says so and notes that the MCP proxy hands tool annotations to agy unchanged: since
   1.6.0, Auto mode on consumer accounts approves OpenViking's read-only tools by itself,
   while `search`, which the server marks destructive, is reviewed as before.
+- The skills follow OpenViking 0.5.10, which cut its MCP tools from 28 to 18.
+  `/ov-rule-search` runs `ov-agy rule-search`, since the `rule_search` tool is gone.
+  `openviking-memory` and `openviking-skills` delete with `rm` (`forget` on older servers)
+  and describe `mv`. Saved credentials go through the `ov privacy` CLI instead of the
+  removed `privacy_*` tools, and the output of `ov privacy upsert` goes to `/dev/null`,
+  because it prints the stored values. Deleting a skill first checks `ov skills show`,
+  because a personal and a shared skill can have the same name.
+- `docs/WIRE_CONTRACT.md` documents the rule search endpoint, the 18 tools of OpenViking
+  0.5.10 with their annotations, and its MCP SDK 2.3 handshake, which negotiated
+  `2025-11-25` through the proxy.
+- Checked against agy CLI 1.6.1 and 1.6.2: the hooks reference embedded in the CLI is
+  unchanged since 1.5.30, and the plugin passes `agy plugin validate --strict` on 1.6.2.
+  `docs/WIRE_CONTRACT.md` notes two desktop app 2.43.0 changes from its release notes: it
+  approves read-only MCP tools by itself, as the CLI does since 1.6.0, and its workspace
+  trust can block hooks, MCP servers and executable plugin components in untrusted
+  folders.
 
 ### Fixed
 
@@ -33,6 +59,8 @@ that section as the GitHub release notes.
   given up on. They printed their output only after the system resolver returned, so when
   a DNS server stopped answering, a turn could wait out the full 30-second hook timeout
   and then go on without the injected context.
+- `ov-agy doctor`, `status` and `setup` exit 1 with a message when they cannot start their
+  async runtime. They exited 0 without any output.
 
 ## [0.4.0] - 2026-12-14
 
