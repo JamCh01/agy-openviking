@@ -451,7 +451,9 @@ def test_the_command_fails_when_it_stopped_early(command: Command) -> None:
         ({}, ["--env", "head:OPENVIKING_RECALL_LIMIT"], "is not NAME:KEY=VALUE"),
         ({}, ["--env", "other:OPENVIKING_RECALL_LIMIT=1"], "no plugin is named other"),
         ({}, ["--env", "head:OPENVIKING_URL=http://127.0.0.1:1"], "OPENVIKING_URL"),
-        ({}, ["--env", "head:OPENVIKING_API_KEY=x"], "OPENVIKING_API_KEY"),
+        ({}, ["--env", "head:OPENVIKING_API_KEY=typed-value"], "OPENVIKING_API_KEY"),
+        ({}, ["--env", "OPENVIKING_API_KEY=typed-value"], "is not NAME:KEY=VALUE"),
+        ({}, ["--env", "other:OPENVIKING_API_KEY=typed-value"], "no plugin is named other"),
         ({}, ["--env", "head:OPENVIKING_PLUGIN_DATA=/x"], "OPENVIKING_PLUGIN_DATA"),
         ({}, ["--env", "head:PATH=/x"], "PATH"),
         ({"cwd": "/no/such/folder"}, [], "a: no folder"),
@@ -467,6 +469,7 @@ def test_the_command_rejects(command: Command, fields: dict[str, Any], args: lis
     assert code == 2
     assert message in text
     assert "a private question" not in text
+    assert "typed-value" not in text  # it may be a key
     assert not (command.tmp / "work" / "runs").exists()
     assert command.server.seen == []
 

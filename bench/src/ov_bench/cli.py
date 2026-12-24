@@ -313,14 +313,15 @@ def _plugin_env(specs: list[str], plugins: list[str]) -> dict[str, dict[str, str
     """The settings of each `--env`, by plugin name."""
     env: dict[str, dict[str, str]] = {}
     for spec in specs:
-        name, colon, setting = spec.partition(":")
-        key, equals, value = setting.partition("=")
-        if not (colon and equals and name and key):
-            die(f"--env {spec!r} is not NAME:KEY=VALUE")
+        target, equals, value = spec.partition("=")
+        name, _, key = target.partition(":")
+        # The messages leave the value out: it could be a key.
+        if not (equals and name and key):
+            die(f"--env {target} is not NAME:KEY=VALUE")
         if name not in plugins:
-            die(f"--env {spec!r}: no plugin is named {name}; there are {', '.join(plugins)}")
+            die(f"--env {target}: no plugin is named {name}; there are {', '.join(plugins)}")
         if not RECALL_SETTING.fullmatch(key):
-            die(f"--env {spec!r}: {key} is not a recall setting; those are {RECALL_SETTING_NAMES}")
+            die(f"--env {target}: {key} is not a recall setting; those are {RECALL_SETTING_NAMES}")
         env.setdefault(name, {})[key] = value
     return env
 
