@@ -4,9 +4,18 @@ on:
   push:
     tags:
       - "v*"
+  # Only builds. A dependency can fail on one of the targets, and that must not come up in the
+  # middle of a release.
+  pull_request:
+    paths:
+      - Cargo.toml
+      - Cargo.lock
+      - .cargo/**
+      - rust-toolchain.toml
+      - .github/workflows/release.yml
 
 permissions:
-  contents: write
+  contents: read
 
 env:
   CARGO_TERM_COLOR: always
@@ -64,6 +73,8 @@ jobs:
         uses: Swatinem/rust-cache@v2
         with:
           key: ${{ matrix.target }}
+          # No other run can use the cache of a pull request.
+          save-if: ${{ github.event_name == 'push' }}
 
       - name: Build release binary (Linux musl)
         if: matrix.use_zigbuild
@@ -74,6 +85,7 @@ jobs:
         run: cargo build --locked --release --target ${{ matrix.target }}
 
       - name: Verify tag matches plugin.json version
+        if: github.event_name == 'push'
         shell: bash
         run: |
           set -euo pipefail
@@ -85,6 +97,7 @@ jobs:
           fi
 
       - name: Package flat archive & verify layout
+        if: github.event_name == 'push'
         shell: bash
         run: |
           set -euo pipefail
@@ -110,6 +123,7 @@ jobs:
           rm -rf dist
 
       - name: Upload build artifact
+        if: github.event_name == 'push'
         uses: actions/upload-artifact@v4
         with:
           name: archive-${{ matrix.target }}
@@ -118,7 +132,10 @@ jobs:
   publish:
     name: Publish Release & Checksums
     needs: build
+    if: github.event_name == 'push'
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
       # Before the download: checkout cleans the workspace.
       - name: Checkout repository
