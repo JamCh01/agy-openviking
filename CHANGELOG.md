@@ -97,6 +97,12 @@ that section as the GitHub release notes.
 - `OPENVIKING_RESUME_ARCHIVE_TOKEN_BUDGET` has no effect any more.
   `OPENVIKING_RESUME_ARCHIVE_MAX_CHARS` limits the size of the summary.
 
+### Removed
+
+- Releases have no binary for Intel Macs (`x86_64-apple-darwin`) any more; v0.4.1 is the last
+  one with it. Build from source there: the launcher shows the command. A terminal that runs
+  under Rosetta on a Mac with Apple Silicon gets the arm64 binary.
+
 ### Fixed
 
 - A large memory index no longer disappears from the startup block. An estimate that was

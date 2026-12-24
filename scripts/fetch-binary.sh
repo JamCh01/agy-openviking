@@ -43,9 +43,17 @@ BIN_EXT=""
 
 case "$OS" in
     Darwin)
+        # In a terminal under Rosetta `uname` names the wrong processor; `sysctl` knows better.
+        if [ "$(sysctl -n hw.optional.arm64 2>/dev/null || :)" = "1" ]; then
+            ARCH="arm64"
+        fi
         case "$ARCH" in
             arm64|aarch64) TARGET="aarch64-apple-darwin" ;;
-            x86_64)        TARGET="x86_64-apple-darwin" ;;
+            x86_64)
+                echo "[ov-agy] There is no prebuilt binary for Intel Macs. Build one, which takes Rust (https://rustup.rs):" >&2
+                echo "[ov-agy]   cd \"$PLUGIN_ROOT_RESOLVED\" && cargo build --release" >&2
+                exit 1
+                ;;
             *) echo "[ov-agy] Unsupported macOS architecture: $ARCH" >&2; exit 1 ;;
         esac
         ;;

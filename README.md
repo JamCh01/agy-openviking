@@ -44,7 +44,7 @@
 
 ### Prerequisites
 
-1. **Google Antigravity CLI (`agy`)** on macOS or Linux. Windows is untested: the hooks and the MCP server start `sh ./scripts/ov-agy`, so `sh` from Git for Windows must be on `PATH` (choose "Use Git and optional Unix tools from the Command Prompt" when installing it).
+1. **Google Antigravity CLI (`agy`)** on macOS or Linux. There is no prebuilt binary for Intel Macs, so [build the plugin from source](#build-from-source-local-development) there. Windows is untested: the hooks and the MCP server start `sh ./scripts/ov-agy`, so `sh` from Git for Windows must be on `PATH` (choose "Use Git and optional Unix tools from the Command Prompt" when installing it).
 2. **OpenViking Server**, running locally (`http://127.0.0.1:1933`) or reachable over HTTPS.
    - **Idle commits**: agy has no session-end event, so let the server commit quiet conversations. This takes OpenViking 0.4.14 or later with `"memory": {"session_auto_commit": {"enabled": true}}` in its `ov.conf`.
    - **TLS**: `ov-agy` uses rustls and trusts the bundled Mozilla roots plus the operating system's trust store (macOS keychain, the Linux CA bundle, the Windows store; `SSL_CERT_FILE` / `SSL_CERT_DIR` replace that store when set). For a private CA outside the store, point `OPENVIKING_CA_CERTS` at its PEM file.
@@ -66,7 +66,7 @@ agy's `/plugin` marketplaces list only the catalogs Google curates, so the plugi
 If there is no local Cargo build, the first start of `./scripts/ov-agy` downloads a prebuilt binary:
 
 1. It reads the plugin `version` from `.antigravity-plugin/plugin.json`.
-2. It downloads the archive for that version and your platform (`aarch64-apple-darwin`, `x86_64-apple-darwin`, `x86_64-unknown-linux-musl`, `aarch64-unknown-linux-musl` or `x86_64-pc-windows-msvc`) into a temporary directory of its own.
+2. It downloads the archive for that version and your platform (`aarch64-apple-darwin`, `x86_64-unknown-linux-musl`, `aarch64-unknown-linux-musl` or `x86_64-pc-windows-msvc`) into a temporary directory of its own.
 3. It checks the archive's **SHA-256** digest against `checksums.txt`.
 4. It puts the executable at `${PLUGIN_DATA}/bin/ov-agy-v<version>` with an atomic rename (`mv -f`), so `mcp-proxy` and `SessionStart` can start at the same time without a conflict.
 

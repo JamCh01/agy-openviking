@@ -34,6 +34,7 @@ mod known_credentials;
 mod late_transcript;
 mod learned;
 mod mcp_workspace;
+mod platforms;
 mod private_turns;
 mod recall_on_error;
 mod recall_preview;
@@ -1700,6 +1701,9 @@ async fn test_8_cold_start_concurrent_fetch_and_sha256_guard() {
     use sha2::Digest;
     use std::os::unix::fs::PermissionsExt;
 
+    if cfg!(all(target_os = "macos", target_arch = "x86_64")) {
+        return; // A release has nothing to download for an Intel Mac.
+    }
     let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let temp_dir = TempDir::new().expect("cold-start tempdir must create");
 
@@ -1734,7 +1738,6 @@ async fn test_8_cold_start_concurrent_fetch_and_sha256_guard() {
     // 2. Determine expected target triple matching scripts/fetch-binary.sh on this host.
     let expected_target = match (std::env::consts::OS, std::env::consts::ARCH) {
         ("macos", "aarch64") => "aarch64-apple-darwin",
-        ("macos", "x86_64") => "x86_64-apple-darwin",
         ("linux", "aarch64") => "aarch64-unknown-linux-musl",
         ("linux", "x86_64") => "x86_64-unknown-linux-musl",
         (os, arch) => panic!("unsupported unix test host {os}/{arch}"),
