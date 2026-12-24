@@ -96,6 +96,7 @@ impl Recorder {
                 "session_id": session, "status": "accepted", "task_id": "t1", "archived": true,
                 "archive_uri": archive_of(session, earlier + 1),
             })),
+            ("GET", ["sessions", _]) => ok(json!({"pending_tokens": 100})),
             ("GET", ["content", "read"]) => {
                 let text = self.files.lock().unwrap().get(&address).cloned();
                 text.map_or_else(not_found, |text| ok(json!(text)))

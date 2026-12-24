@@ -411,7 +411,7 @@ After a turn's final answer, it shows a user-only line naming the OpenViking sou
 - Every Stop that did not end in an error sends the finished messages to `agy-{conversationId}` in batches of 100. Text is sent verbatim, without NUL characters, and without credentials when `redactSecrets` is on. Each tool call is paired with its result as a `tool` part; a result still running waits for a later Stop.
 - Each message carries its transcript step as `turn_id` and the step's time as `created_at`.
 - `OPENVIKING_CAPTURE_MODE=keyword` keeps only batches in which the user asks to remember something or states a preference, decision or personal fact.
-- After the session's first write the worker sets the session's `auto_commit_policy`, so the server commits it at `commitTokenThreshold` pending tokens or after `commitIdleSeconds` idle (OpenViking 0.4.14+; on older servers the worker commits at the threshold itself).
+- After the session's first write the worker sets the session's `auto_commit_policy`, so the server commits it at `commitTokenThreshold` pending tokens or after `commitIdleSeconds` idle (OpenViking 0.4.14+; on older servers the worker commits at the threshold itself). The policy and the event tags go out again in three cases: they have changed, the settings name another server, or there are new messages more than a day after the last time, because the server may have deleted the session in the meantime.
 - The worker also replays the matching offline queue and records the pass in `last-capture.json`.
 
 ### Idle Sweep

@@ -747,8 +747,8 @@ pub struct ConversationState {
     /// Turn whose source summary was already shown.
     #[serde(default)]
     pub usage_reported_turn: Option<u64>,
-    /// The auto-commit policy the server accepted for this session, as JSON; a changed
-    /// configuration sends it again.
+    /// The auto-commit policy the server accepted for this session, as JSON. The worker decides
+    /// when it goes out again.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub commit_policy: Option<String>,
     /// The server has no session config endpoint (older than 0.4.14): the worker commits at
@@ -792,6 +792,12 @@ pub struct ConversationState {
     /// Hashes of the names of the skills searched for with `skillExperience`, at most five.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub skill_searches: Vec<String>,
+    /// When the server last accepted the commit policy and the event tags of this session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_config_ms: Option<u64>,
+    /// Which server that was, and for whom: the scope of its offline queue.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_config_scope: Option<String>,
 }
 
 impl ConversationState {
@@ -885,8 +891,8 @@ pub struct LastCaptureSnapshot {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pending_tokens: Option<u64>,
     pub commit_threshold: u64,
-    /// `committed`, `queued`, `failed`, `skipped` (the server had already committed), or
-    /// `pending`: the server commits by the session's policy.
+    /// `committed`, `queued`, `failed`, `skipped` (the server had already committed, or has
+    /// deleted the session), or `pending`: the server commits by the session's policy.
     pub commit: String,
     /// The session's auto-commit policy: `set`, `kept`, `unsupported` (an older server; the
     /// worker commits at the threshold itself) or `failed`.
