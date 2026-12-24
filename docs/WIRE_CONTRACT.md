@@ -278,7 +278,7 @@ Desktop app 2.43.0 starts rolling out workspace trust: in a folder the user has 
 - agy 1.5.16 restores history on ACP `session/load`. The next prompt sends `PreInvocation` without another `SessionStart`. It can recall newly stored memories.
 - `SessionStart` injects an `<openviking-session>` status block and `<openviking-context source="startup">` (profiles, memory index, skill catalog, capped at `sessionStartMaxBytes`), records it in `<plugin data>/last-inject.md`, and starts the idle sweep. Building the block is bounded by `sessionStartTimeoutMs` (default 10000, 1000–28000; each request gets that budget less 500 ms), inside the 30 s `hooks.json` timeout.
 - **Subagents**: since 1.5.22 agy runs hooks inside subagents, with `rootConversationId` naming the top-level conversation. When it differs from `conversationId`, `SessionStart` and `PreInvocation` inject nothing and `PostInvocation` shows no source line. `Stop` captures the subagent as its own session `agy-<subagent id>` (recording `root_conversation_id` in its state) unless `skipSubagentSessions` is on; a compaction inside a subagent is committed the same way.
-- After a compaction, when the server reports version 0.5.7 or later on `/health`, a second block `<openviking-context source="session-history">` follows the startup block. It names the session (`agy-<conversationId>`) and the `session_history` MCP tool's `search` / `read` / `overview` actions; agy's MCP calls carry no conversation id, so the model is told to pass `session` itself. Capture strips the block like every `<openviking-context>`.
+- After a compaction, when the conversation is captured and the server reports version 0.5.7 or later on `/health`, a second block `<openviking-context source="session-history">` follows the startup block. It names the session (`agy-<conversationId>`) and the `session_history` MCP tool's `search` / `read` / `overview` actions; agy's MCP calls carry no conversation id, so the model is told to pass `session` itself. Capture strips the block like every `<openviking-context>`.
 - **`PreInvocation` additional `stdin` fields**: `invocationNum` (zero-based integer, recall only on 0), `initialNumSteps` (integer).
 - **`stdout` (Context Injected)**:
   ```json
@@ -355,7 +355,7 @@ Files in the plugin data directory (`OPENVIKING_PLUGIN_DATA`, by default `~/.gem
 
 | File | Writer | Content |
 | :--- | :--- | :--- |
-| `state/<conversation>.json` | worker, hooks | Transcript cursor, uncommitted turns and bytes, pinned peer, last checkpoint, recall and usage bookkeeping. |
+| `state/<conversation>.json` | worker, hooks | Transcript cursor, uncommitted turns and bytes, pinned peer, last checkpoint, recall and usage bookkeeping. `capture_off`, when set, says why the conversation is not captured: the worker and the sweep send and commit nothing of it, and the sweep, which retires other states after 30 idle days, keeps this one while the transcript exists. |
 | `wal/<scope>/pending.jsonl` | worker | Offline queue for one URL/account/user/key/peer scope; entries expire after `pendingTtlDays` or `pendingMaxRetries`. |
 | `last-recall.json` | `PreInvocation` | `outcome` (`injected`, `no_relevant`, `failed`), `via` (`context`, `recall`, `find`), latency, the deadline it had (`deadline_ms`), query and injected sizes in characters, error. |
 | `last-capture.json` | worker | `turns_captured`, `turns_queued`, `turns_failed` (rejected for good), `batches`, `pending_tokens`, `commit_threshold`, `commit` (`committed`, `queued`, `failed`, `pending`), error. |
@@ -363,7 +363,7 @@ Files in the plugin data directory (`OPENVIKING_PLUGIN_DATA`, by default `~/.gem
 
 Commands that read them:
 
-- `ov-agy doctor [--json] [--offline] [--timeout-ms N] [--cwd DIR]`: sections of `ok`/`info`/`warn`/`fail` findings, each problem with a `fix`. The human report exits 1 when any finding fails; `--json` exits 0 and carries `ok`, `sections`, and the flat fields (`health_ok`, `server_user`, `server_role`, `server_ready`, `mcp_status_code`, `mcp_tool_count`, `data_dirs`, `warnings`, ...).
+- `ov-agy doctor [--json] [--offline] [--timeout-ms N] [--cwd DIR]`: sections of `ok`/`info`/`warn`/`fail` findings, each problem with a `fix`. The human report exits 1 when any finding fails; `--json` exits 0 and carries `ok`, `sections`, and the flat fields (`health_ok`, `server_user`, `server_role`, `server_ready`, `mcp_status_code`, `mcp_tool_count`, `data_dirs`, `warnings`, ...). An entry of `data_dirs` names the agy product it belongs to in `host` (`cli`, `desktop` or `ide`).
 - `ov-agy status [--json] [--offline] [--cwd DIR]`: one screen with the server, identity, toggles, and the last injection, recall and capture. Always exits 0.
 - `ov-agy setup [--url URL] [--api-key-stdin | --api-key-env VAR] [--account A --user U] [--no-verify] [--yes] [--dry-run]`: checks the values with `GET /health` (key accepted, not `role=root`) and `GET /api/v1/system/status`, then merges `url`, `api_key`, `account` and `user` into `ovcli.conf` (`OPENVIKING_CLI_CONFIG_FILE`), keeping every other key, after copying the old file to `ovcli.conf.bak-<epoch ms>`. Both files are mode 0600; a file that is not a JSON object is never overwritten.
 

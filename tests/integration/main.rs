@@ -26,6 +26,8 @@ use tokio::sync::mpsc;
 use tokio::task::{self, JoinHandle};
 use tokio::time::Instant;
 
+mod capture_off;
+
 fn ov_agy_bin() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_ov-agy"))
 }
@@ -94,6 +96,15 @@ struct SpawnedServer {
 }
 
 async fn spawn_mock_ov_server(state: Arc<MockServerState>) -> SpawnedServer {
+    spawn_mock_ov_server_with(state, Router::new()).await
+}
+
+/// The mock server plus the routes only one group of tests needs. `extra` may add a method to
+/// a path the mock already serves, but not a method it already answers.
+async fn spawn_mock_ov_server_with(
+    state: Arc<MockServerState>,
+    extra: Router<Arc<MockServerState>>,
+) -> SpawnedServer {
     let app = Router::new()
         .route("/health", get(handle_health))
         .route("/api/v1/system/status", get(handle_system_status))
@@ -124,6 +135,7 @@ async fn spawn_mock_ov_server(state: Arc<MockServerState>) -> SpawnedServer {
             post(handle_commit_session),
         )
         .route("/mcp", post(handle_mcp_post).delete(handle_mcp_delete))
+        .merge(extra)
         .with_state(state);
 
     let listener = TcpListener::bind("127.0.0.1:0")
@@ -3022,6 +3034,8 @@ fn doctor_reports_agy_data_directories_and_foreign_queues() {
                 .ends_with("antigravity-cli/plugin_data/openviking")
         })
         .expect("doctor must find the agy CLI data directory");
+    assert_eq!(agy["host"], "cli");
+    assert_eq!(active.get("host"), None, "outside agy there is no product");
     assert_eq!(agy["conversations"], 1);
     assert_eq!(agy["wal_scopes"][0]["entries"], 2);
     assert_eq!(agy["wal_scopes"][0]["current_identity"], false);
@@ -3041,6 +3055,34 @@ fn doctor_reports_agy_data_directories_and_foreign_queues() {
     assert!(warnings
         .iter()
         .any(|w| w.contains("agy last wrote plugin state to")));
+}
+
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64
+}
+
+/// Writes agy transcript records, one per line.
+fn write_transcript(path: &Path, records: &[Value]) {
+    let lines: Vec<String> = records.iter().map(Value::to_string).collect();
+    fs::write(path, lines.join("\n") + "\n").unwrap();
+}
+
+/// Writes the plugin's state for conversation `id`; the ids are filled in.
+fn write_state(paths: &TestConfigPaths, id: &str, mut state: Value) {
+    let dir = paths.plugin_data.join("state");
+    fs::create_dir_all(&dir).unwrap();
+    state["conversation_id"] = json!(id);
+    state["ov_session_id"] = json!(format!("agy-{id}"));
+    fs::write(dir.join(format!("{id}.json")), state.to_string()).unwrap();
+}
+
+/// The session of every message the mock server accepted, in order.
+fn captured_sessions(mock: &MockServerState) -> Vec<String> {
+    let captured = mock.captured_messages.lock().unwrap();
+    captured.iter().map(|m| m.session_id.clone()).collect()
 }
 
 fn worker_envs(temp: &Path, paths: &TestConfigPaths) -> Vec<(String, String)> {

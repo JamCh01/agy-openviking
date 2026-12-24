@@ -629,6 +629,12 @@ pub struct ConversationState {
     /// Set for an agy subagent conversation: the conversation it belongs to.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub root_conversation_id: Option<String>,
+    /// Why this conversation must not be captured; `None` for one that is. The worker and the
+    /// sweep send and commit nothing of it, and its state outlives the usual 30 days while agy
+    /// keeps the transcript, because resuming it without the mark would capture it from the
+    /// start.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capture_off: Option<String>,
 }
 
 impl ConversationState {
@@ -713,6 +719,9 @@ pub struct WalScopeReport {
 pub struct DataDirReport {
     pub path: String,
     pub active: bool,
+    /// The agy product it belongs to: `cli`, `desktop` or `ide`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host: Option<String>,
     pub conversations: usize,
     pub last_activity_ms: Option<u64>,
     pub wal_scopes: Vec<WalScopeReport>,
