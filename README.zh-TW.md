@@ -154,7 +154,7 @@ agy 的 CLI、桌面 App 和 IDE 各有一份外掛資料。`doctor` 和 `status
 
 - **外掛安裝**：manifest、掛鉤、啟動器、MCP 項目、是否在 agy 中啟用、其他 OpenViking 整合。
 - **設定**：來源、網址格式檢查、遮蔽後的金鑰、root key 誤用檢查、peer、開關、代理伺服器變數、TLS 根憑證。
-- **伺服器**：`/health` 以及金鑰對應的身分、`/ready`、`/api/v1/system/status`、試讀 `viking://~/memories`、MCP `tools/list`。如果伺服器就在本機，還會檢查 `ov.conf` 中讓它無法啟動或讓閒置提交維持停用的設定，以及它的連接埠上有沒有程式在監聽。
+- **伺服器**：`/health` 以及金鑰對應的身分、`/ready`、`/api/v1/system/status`、試讀 `viking://~/memories`、MCP `tools/list`。如果伺服器就在本機，還會檢查 `ov.conf` 中只有外掛才讀取的設定和讓閒置提交維持停用的設定，以及它的連接埠上有沒有程式在監聽。
 - **記憶萃取**：最近 7 天的提交中，萃取成功、失敗和仍在進行的各有多少，以及失敗的原因。
 - **近期活動**：最近一次注入、檢索以及提供結果的路徑、擷取、離線佇列、除錯日誌中的掛鉤錯誤。
 

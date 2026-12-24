@@ -43,6 +43,7 @@ mod redact_preview;
 mod resource_index;
 mod resume;
 mod retry;
+mod server_conf;
 mod session_config;
 mod skill_experience;
 mod statusline;

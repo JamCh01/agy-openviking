@@ -124,6 +124,46 @@ async fn it_lists_both_roots_once_it_is_turned_on() {
     );
 }
 
+/// For a folder without a description the server has a placeholder, which says no more than the
+/// name does: the folder is listed without it. A real description can begin in the same way.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_placeholder_is_not_shown_as_a_description() {
+    let bench = Bench::start().await;
+    let not_ready = "# viking://resources/papers [Directory abstract is not ready]";
+    let not_generated = "[Directory overview is not generated]";
+    bench.server.folder(
+        SHARED,
+        &[
+            entry(SHARED, "Acme", 9, "# Acme\n"),
+            entry(SHARED, "papers", 8, not_ready),
+            entry(SHARED, "drafts", 7, not_generated),
+            entry(SHARED, "inbox", 6, &format!("# inbox\n\n{not_generated}")),
+            // The heading has the name as the server stores it, not as the list shows it.
+            entry(SHARED, "Q3  report", 5, "# Q3  report"),
+            entry(SHARED, "atlas", 4, "# atlas\n\nMaps of every region."),
+            entry(SHARED, "maps", 3, "# atlas"),
+        ],
+    );
+    let acme = "viking://resources/Acme";
+    bench
+        .server
+        .folder(acme, &[entry(acme, "Next_js", 1, "# Next_js")]);
+    bench.repository("clone", Some("git@example.com:acme/Next.js.git"));
+    let message = bench.session("clone", &[ON]);
+    let expected = list(&[
+        "  viking://resources/",
+        "    - Acme/Next_js",
+        "    - Acme",
+        "    - papers",
+        "    - drafts",
+        "    - inbox",
+        "    - Q3 report",
+        "    - atlas — # atlas Maps of every region.",
+        "    - maps — # atlas",
+    ]);
+    assert_eq!(list_in(&message), expected);
+}
+
 /// The server keeps a repository below the folder of its owner and replaces every character but
 /// letters, digits, `-` and `_`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

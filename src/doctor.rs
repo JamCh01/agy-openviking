@@ -18,7 +18,7 @@ use serde_json::{json, Value};
 
 use crate::archives::{self, Cause, Commit, Outcome, DAYS, OUTPUT_LIMIT_FIX, READS_AT_ONCE};
 use crate::cli::{DoctorArgs, HostArg};
-use crate::client::{build_ov_headers, ActorPeer, OvClient};
+use crate::client::{build_ov_headers, server_at_least, ActorPeer, OvClient};
 use crate::config::{self, ResolvedConfig};
 use crate::data_dirs::{self, DataDir};
 use crate::wal::{self, WalStore};
@@ -159,7 +159,7 @@ async fn build_report(args: &DoctorArgs) -> Result<DoctorReport, String> {
         f.section("Server");
         f.info("server checks skipped (--offline)", "");
         // The local ov.conf lint needs no network; the port check needs a failed request.
-        check_local_server(&mut f, &cfg, true);
+        check_local_server(&mut f, &cfg, true, None);
     } else {
         let timeout = Duration::from_millis(args.timeout_ms.clamp(250, 30_000));
         if check_server(&mut f, &cfg, timeout, &mut facts).await {
@@ -1264,7 +1264,7 @@ async fn check_server(
     )
     .await;
     let usable = assess_health(f, cfg, &http, &base, &health, timeout, facts).await;
-    check_local_server(f, cfg, health.status.is_some());
+    check_local_server(f, cfg, health.status.is_some(), facts.version.as_deref());
     if !usable {
         return false;
     }
@@ -1369,9 +1369,8 @@ async fn check_server(
     true
 }
 
-/// Harness blocks that only plugins read; `openviking-server` validates `ov.conf` strictly and
-/// refuses to start on any of them.
-const PLUGIN_ONLY_OV_CONF_KEYS: [&str; 14] = [
+/// Harness blocks that only plugins read.
+const PLUGIN_ONLY_OV_CONF_KEYS: [&str; 15] = [
     "antigravity",
     "claude_code",
     "codebuddy",
@@ -1380,6 +1379,7 @@ const PLUGIN_ONLY_OV_CONF_KEYS: [&str; 14] = [
     "cursor",
     "dsh",
     "kimicode",
+    "mcode",
     "opencode",
     "pi",
     "qoder",
@@ -1390,7 +1390,12 @@ const PLUGIN_ONLY_OV_CONF_KEYS: [&str; 14] = [
 
 /// Checks that apply only when the server runs on this machine: its `ov.conf`, and whether
 /// anything listens on the port when `/health` got no HTTP answer at all.
-fn check_local_server(f: &mut Findings, cfg: &ResolvedConfig, answered: bool) {
+fn check_local_server(
+    f: &mut Findings,
+    cfg: &ResolvedConfig,
+    answered: bool,
+    version: Option<&str>,
+) {
     let Ok(url) = url::Url::parse(cfg.base_url.trim()) else {
         return;
     };
@@ -1405,7 +1410,7 @@ fn check_local_server(f: &mut Findings, cfg: &ResolvedConfig, answered: bool) {
     {
         let idle_commits = cfg.auto_capture && cfg.commit_idle_seconds > 0;
         for (level, title, detail, fix) in
-            lint_server_conf(&conf, port, idle_commits, cfg.idle_sweep)
+            lint_server_conf(&conf, port, idle_commits, cfg.idle_sweep, version)
         {
             f.push(level, title, &detail, &fix);
         }
@@ -1442,12 +1447,14 @@ fn check_local_server(f: &mut Findings, cfg: &ResolvedConfig, answered: bool) {
 }
 
 /// Server settings in a local `ov.conf` that break or change what the plugin relies on. An
-/// `ov.conf` with no server sections (an old client-only file) is not linted.
+/// `ov.conf` with no server sections (an old client-only file) is not linted. `version` is that
+/// of the server, when it answered.
 fn lint_server_conf(
     conf: &Value,
     url_port: u16,
     idle_commits: bool,
     sweep: bool,
+    version: Option<&str>,
 ) -> Vec<(DoctorLevel, String, String, String)> {
     let mut out = Vec::new();
     if !["server", "storage", "embedding", "vlm", "memory"]
@@ -1457,24 +1464,29 @@ fn lint_server_conf(
         return out;
     }
     let ignore = "if this ov.conf never starts a server, ignore this";
+    let unread = "only plugins read it; a server before 0.4.22 refuses to start because of it";
+    let level = if version.is_some_and(|version| server_at_least(version, (0, 4, 22))) {
+        DoctorLevel::Info
+    } else {
+        DoctorLevel::Warn
+    };
     for key in PLUGIN_ONLY_OV_CONF_KEYS
         .iter()
         .filter(|key| conf.get(**key).is_some())
     {
         out.push((
-            DoctorLevel::Warn,
-            format!("ov.conf has a top-level `{key}` block, which openviking-server rejects at startup"),
-            "plugins read it and the server does not; a running server is unaffected until its next restart".to_string(),
+            level,
+            format!("ov.conf has a top-level `{key}` block, which openviking-server does not read"),
+            unread.to_string(),
             format!("move those settings to `plugin.{key}` in ovcli.conf (or OPENVIKING_* variables) and delete the block; {ignore}"),
         ));
     }
     let server = &conf["server"];
     if server.get("url").is_some() {
         out.push((
-            DoctorLevel::Warn,
-            "ov.conf server.url is rejected by openviking-server at startup".to_string(),
-            "only plugins and the CLI read server.url; the server validates its section strictly"
-                .to_string(),
+            level,
+            "ov.conf has server.url, which openviking-server does not read".to_string(),
+            unread.to_string(),
             format!("put the url in ovcli.conf (`url`) and remove server.url; {ignore}"),
         ));
     }
@@ -1679,7 +1691,7 @@ async fn assess_health(
     if health.latency_ms > 1000 {
         f.warn(
             format!("/health took {} ms", health.latency_ms),
-            "SessionStart has 4 s for all of its reads, and recall has OPENVIKING_RECALL_TIMEOUT_MS",
+            "SessionStart has OPENVIKING_SESSION_START_TIMEOUT_MS for all of its reads, and recall has OPENVIKING_RECALL_TIMEOUT_MS",
             "check the network path to the server",
         );
     }
@@ -2272,7 +2284,7 @@ fn check_activity(f: &mut Findings, dir: &DataDirReport) {
                 f.warn(
                     line,
                     capture.error.as_deref().unwrap_or(""),
-                    "the server rejected those turns for good (401/403/404/422); fix the credentials, the turns after that are captured again",
+                    "what the server refuses for good (such as 400, 404 or 422) is not sent again; the messages after it are captured as usual",
                 );
             } else if capture.turns_queued > 0 {
                 f.warn(
@@ -2702,9 +2714,9 @@ mod tests {
     }
 
     #[test]
-    fn server_conf_lint_names_what_the_server_rejects_and_what_commits_need() {
+    fn server_conf_lint_names_what_only_plugins_read_and_what_commits_need() {
         let titles = |conf: Value, idle: bool, sweep: bool| {
-            lint_server_conf(&conf, 1933, idle, sweep)
+            lint_server_conf(&conf, 1933, idle, sweep, None)
                 .into_iter()
                 .map(|(level, title, _, _)| (level, title))
                 .collect::<Vec<_>>()
@@ -2756,6 +2768,35 @@ mod tests {
             titles(json!({"server": {}}), true, true)[0].0,
             DoctorLevel::Info
         );
+    }
+
+    /// Since 0.4.22 the server ignores what only plugins read. It is a problem for an earlier one,
+    /// and can be one when the version is not known.
+    #[test]
+    fn what_only_plugins_read_is_a_problem_before_0_4_22() {
+        let conf = json!({"server": {"url": "http://127.0.0.1:1933"}, "antigravity": {}});
+        let titles = [
+            "ov.conf has a top-level `antigravity` block, which openviking-server does not read",
+            "ov.conf has server.url, which openviking-server does not read",
+        ];
+        let detail = "only plugins read it; a server before 0.4.22 refuses to start because of it";
+        for (version, level) in [
+            (None, DoctorLevel::Warn),
+            (Some("unknown"), DoctorLevel::Warn),
+            (Some("0.0.0+unknown"), DoctorLevel::Warn),
+            (Some("0.4.21"), DoctorLevel::Warn),
+            (Some("0.4.22"), DoctorLevel::Info),
+            (Some("v0.5.7.dev44"), DoctorLevel::Info),
+            (Some("0.10.0"), DoctorLevel::Info),
+        ] {
+            let found = lint_server_conf(&conf, 1933, false, true, version);
+            let found: Vec<_> = found
+                .iter()
+                .map(|(level, title, detail, _)| (*level, title.as_str(), detail.as_str()))
+                .collect();
+            let expected = titles.map(|title| (level, title, detail));
+            assert_eq!(found, expected, "{version:?}");
+        }
     }
 
     #[test]
