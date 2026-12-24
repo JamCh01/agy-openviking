@@ -131,6 +131,7 @@ printf '%s\n' "$OV_KEY" | ~/.gemini/config/plugins/openviking/scripts/ov-agy set
 | `ov-agy status` | 用一屏显示插件当前在做什么。 |
 | `ov-agy statusline` | 输出一行文字，供 agy 的状态栏显示（见下文）。 |
 | `ov-agy setup` | 把验证过的服务地址和密钥写入 `ovcli.conf`（见上文）。 |
+| `ov-agy redact <文件>` | 输出一段文本经过凭证脱敏后的样子。 |
 | `ov-agy rule-search` | 列出适用于某个任务的团队规则（编译后的），供 `/ov-rule-search` 技能使用。 |
 
 在终端里运行时，写启动器的完整路径：
@@ -188,6 +189,8 @@ agy 的 CLI、桌面 App 和 IDE 各有一份插件数据。`doctor` 和 `status
 - 已配置的 OpenViking 密钥，以及机密的额外请求头。
 
 代码、`$DB_PASSWORD` 或 `<password>` 这类占位符、哈希值、ID 和测试输出保持原样。
+
+想看它会怎样处理一段文本，运行 `ov-agy redact <文件>`（`-` 表示读取标准输入）。它输出脱敏后的文本，并在标准错误输出中列出每一类替换了多少处。无论脱敏是否开启都能用。
 
 ### 配置优先级
 
@@ -300,7 +303,7 @@ flowchart LR
 | **`PreToolUse` 钩子** | `sh ./scripts/ov-agy hook pre-tool` | 阻止文件工具打开 `viking://` 路径。 |
 | **`Stop` 钩子与 worker** | `sh ./scripts/ov-agy hook stop` -> `ov-agy worker` | 在后台保存已完成的轮次。 |
 | **空闲补扫** | `ov-agy sweep`（由 `SessionStart` 启动） | 重放离线队列，清理旧状态。 |
-| **命令** | `scripts/ov-agy doctor` / `status` / `statusline` / `setup` / `rule-search` | 见[命令](#命令)。 |
+| **命令** | `scripts/ov-agy doctor` / `status` / `statusline` / `setup` / `redact` / `rule-search` | 见[命令](#命令)。 |
 | **子 Agent** | `agents/viking-navigator.md` | 在后台查阅 `viking://` 目录树。 |
 | **技能** | `skills/*/SKILL.md` | 见[技能与子 Agent](#技能与子-agent)。 |
 | **常驻规则** | `rules/openviking-context.md` | 告诉模型怎样使用 `viking://` 路径。 |

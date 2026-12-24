@@ -131,6 +131,7 @@ printf '%s\n' "$OV_KEY" | ~/.gemini/config/plugins/openviking/scripts/ov-agy set
 | `ov-agy status` | 用一個畫面顯示外掛目前在做什麼。 |
 | `ov-agy statusline` | 輸出一行文字，供 agy 的狀態列顯示（見下文）。 |
 | `ov-agy setup` | 將驗證過的網址和金鑰寫入 `ovcli.conf`（見上文）。 |
+| `ov-agy redact <檔案>` | 輸出一段文字經過憑證遮罩後的樣子。 |
 | `ov-agy rule-search` | 列出適用於某個任務的團隊規範（編譯後的），供 `/ov-rule-search` 技能使用。 |
 
 在終端機裡執行時，請寫啟動器的完整路徑：
@@ -188,6 +189,8 @@ agy 的 CLI、桌面 App 和 IDE 各有一份外掛資料。`doctor` 和 `status
 - 已設定的 OpenViking 金鑰，以及機密的額外標頭。
 
 程式碼、`$DB_PASSWORD` 或 `<password>` 這類預留位置、雜湊值、ID 和測試輸出維持原樣。
+
+想知道它會如何處理一段文字，執行 `ov-agy redact <檔案>`（`-` 表示讀取標準輸入）。它會輸出遮罩後的文字，並在標準錯誤輸出中列出每一類替換了幾處。無論遮罩是否啟用都能使用。
 
 ### 設定優先順序
 
@@ -300,7 +303,7 @@ flowchart LR
 | **`PreToolUse` 掛鉤** | `sh ./scripts/ov-agy hook pre-tool` | 阻止檔案工具開啟 `viking://` 路徑。 |
 | **`Stop` 掛鉤與 worker** | `sh ./scripts/ov-agy hook stop` -> `ov-agy worker` | 在背景儲存已完成的輪次。 |
 | **閒置補掃** | `ov-agy sweep`（由 `SessionStart` 啟動） | 重播離線佇列，清除舊狀態。 |
-| **指令** | `scripts/ov-agy doctor` / `status` / `statusline` / `setup` / `rule-search` | 見[指令](#指令)。 |
+| **指令** | `scripts/ov-agy doctor` / `status` / `statusline` / `setup` / `redact` / `rule-search` | 見[指令](#指令)。 |
 | **子代理** | `agents/viking-navigator.md` | 在背景查閱 `viking://` 目錄樹。 |
 | **技能** | `skills/*/SKILL.md` | 見[技能與子代理](#技能與子代理)。 |
 | **常駐規則** | `rules/openviking-context.md` | 告訴模型如何使用 `viking://` 路徑。 |

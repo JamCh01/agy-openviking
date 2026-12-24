@@ -131,6 +131,7 @@ printf '%s\n' "$OV_KEY" | ~/.gemini/config/plugins/openviking/scripts/ov-agy set
 | `ov-agy status` | Shows on one screen what the plugin is doing right now. |
 | `ov-agy statusline` | Prints one line for agy's status bar (see below). |
 | `ov-agy setup` | Writes a verified url and key to `ovcli.conf` (see above). |
+| `ov-agy redact <file>` | Prints a text as credential redaction would send it. |
 | `ov-agy rule-search` | Prints the compiled team Rules that apply to a task, for the `/ov-rule-search` skill. |
 
 From a terminal, use the launcher's full path:
@@ -188,6 +189,8 @@ This is off by default. Turn it on with `OPENVIKING_REDACT_SECRETS=true` or with
 - the configured OpenViking key and secret extra headers.
 
 Code, placeholders such as `$DB_PASSWORD` or `<password>`, hashes, ids and test output stay as they are.
+
+To see what it does to a text, run `ov-agy redact <file>` (`-` reads stdin). It prints the redacted text, and on stderr how many values of each kind it replaced. It works whether redaction is on or off.
 
 ### Configuration Priority
 
@@ -300,7 +303,7 @@ flowchart LR
 | **`PreToolUse` Hook** | `sh ./scripts/ov-agy hook pre-tool` | Stops file tools from opening `viking://` paths. |
 | **`Stop` Hook & Worker** | `sh ./scripts/ov-agy hook stop` -> `ov-agy worker` | Saves finished turns in the background. |
 | **Idle Sweep** | `ov-agy sweep` (started by `SessionStart`) | Replays offline queues and retires old state. |
-| **Commands** | `scripts/ov-agy doctor` / `status` / `statusline` / `setup` / `rule-search` | See [Commands](#commands). |
+| **Commands** | `scripts/ov-agy doctor` / `status` / `statusline` / `setup` / `redact` / `rule-search` | See [Commands](#commands). |
 | **Subagent** | `agents/viking-navigator.md` | Explores `viking://` trees in the background. |
 | **Skills** | `skills/*/SKILL.md` | See [Skills and Subagent](#skills-and-subagent). |
 | **Always-On Rule** | `rules/openviking-context.md` | Tells the model how to work with `viking://` paths. |

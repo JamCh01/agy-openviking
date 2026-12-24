@@ -14,6 +14,8 @@
 //! key and any credential in `OPENVIKING_EXTRA_HEADERS` are removed by exact match.
 
 use std::borrow::Cow;
+use std::collections::BTreeMap;
+use std::ops::Range;
 use std::sync::LazyLock;
 
 use regex::{Captures, Match, Regex};
@@ -340,7 +342,7 @@ impl Redactor {
             return;
         }
         let mut found = Vec::new();
-        let _ = apply_rules(text, &mut found);
+        let _ = apply_rules(text, &mut found, None);
         for known in found {
             self.learn_secret(&known.value, known.kind);
         }
@@ -381,11 +383,24 @@ impl Redactor {
     /// `text` without the credentials the rules and the learned values find.
     #[must_use]
     pub fn redact<'a>(&self, text: &'a str) -> Cow<'a, str> {
+        self.redact_with(text, None)
+    }
+
+    /// The same result as `redact`, and how many values of each kind it replaced, most frequent
+    /// first: one for each marker the result has and `text` had not.
+    #[must_use]
+    pub fn redact_counted<'a>(&self, text: &'a str) -> (Cow<'a, str>, Vec<(&'static str, usize)>) {
+        let mut tally = Tally::default();
+        let out = self.redact_with(text, Some(&mut tally));
+        (out, tally.counts())
+    }
+
+    fn redact_with<'a>(&self, text: &'a str, mut tally: Option<&mut Tally>) -> Cow<'a, str> {
         if !self.enabled || text.is_empty() {
             return Cow::Borrowed(text);
         }
         let mut found = Vec::new();
-        let out = apply_rules(text, &mut found);
+        let out = apply_rules(text, &mut found, tally.as_deref_mut());
         // A secret the rules found in this text is also removed where it appears bare.
         let local: Vec<Known> = found
             .into_iter()
@@ -393,7 +408,7 @@ impl Redactor {
                 propagates(&k.value) && !self.known.iter().any(|known| known.value == k.value)
             })
             .collect();
-        replace_known(out, self.known.iter().chain(local.iter()))
+        replace_known(out, self.known.iter().chain(local.iter()), tally)
     }
 
     /// A copy of `value` without credentials: the whole string under a secret-named key,
@@ -517,10 +532,61 @@ pub fn redact_typed_input(input: &Value) -> Value {
     out
 }
 
-fn apply_rules<'a>(text: &'a str, found: &mut Vec<Known>) -> Cow<'a, str> {
-    let mut out = redact_private_keys(text);
+/// Counts the values a redaction replaces, by following their markers from pass to pass. A later
+/// pass can replace a value that holds an earlier marker, as in `token: "Bearer [REDACTED:jwt]"`,
+/// so only the markers still there at the end count.
+#[derive(Default)]
+struct Tally {
+    /// Where each marker starts in the text of the last pass, and the kind of value it replaced.
+    marks: Vec<(usize, &'static str)>,
+    /// What the current pass replaces, in text order: the range, the marker's length, the kind.
+    edits: Vec<(Range<usize>, usize, &'static str)>,
+}
+
+impl Tally {
+    fn replaced(&mut self, range: Range<usize>, marker: &str, kind: &'static str) {
+        self.edits.push((range, marker.len(), kind));
+    }
+
+    /// Drops the marks inside the ranges the pass replaced and moves the others with the text.
+    fn end_pass(&mut self) {
+        let mut earlier = std::mem::take(&mut self.marks).into_iter().peekable();
+        // How many bytes the pass took out and put in ahead of the current position.
+        let (mut taken, mut put) = (0, 0);
+        for (range, marker, kind) in self.edits.drain(..) {
+            while let Some((start, kind)) = earlier.next_if(|(start, _)| *start < range.end) {
+                if start < range.start {
+                    self.marks.push((start + put - taken, kind));
+                }
+            }
+            self.marks.push((range.start + put - taken, kind));
+            taken += range.len();
+            put += marker;
+        }
+        self.marks
+            .extend(earlier.map(|(start, kind)| (start + put - taken, kind)));
+    }
+
+    /// How many markers of each kind are left, most frequent first, then by name.
+    fn counts(&self) -> Vec<(&'static str, usize)> {
+        let mut by_kind = BTreeMap::new();
+        for (_, kind) in &self.marks {
+            *by_kind.entry(*kind).or_insert(0) += 1;
+        }
+        let mut counts: Vec<_> = by_kind.into_iter().collect();
+        counts.sort_by_key(|(_, count)| std::cmp::Reverse(*count));
+        counts
+    }
+}
+
+fn apply_rules<'a>(
+    text: &'a str,
+    found: &mut Vec<Known>,
+    mut tally: Option<&mut Tally>,
+) -> Cow<'a, str> {
+    let mut out = redact_private_keys(text, tally.as_deref_mut());
     for rule in RULES.iter() {
-        if let Some(next) = replace_rule(rule, &out, found) {
+        if let Some(next) = replace_rule(rule, &out, found, tally.as_deref_mut()) {
             out = Cow::Owned(next);
         }
     }
@@ -528,7 +594,12 @@ fn apply_rules<'a>(text: &'a str, found: &mut Vec<Known>) -> Cow<'a, str> {
 }
 
 /// `text` with the secrets `rule` accepts replaced, or `None` when it accepted none.
-fn replace_rule(rule: &Rule, text: &str, found: &mut Vec<Known>) -> Option<String> {
+fn replace_rule(
+    rule: &Rule,
+    text: &str,
+    found: &mut Vec<Known>,
+    mut tally: Option<&mut Tally>,
+) -> Option<String> {
     if !rule.re.is_match(text) {
         return None;
     }
@@ -564,11 +635,17 @@ fn replace_rule(rule: &Rule, text: &str, found: &mut Vec<Known>) -> Option<Strin
         } else {
             REDACTED.to_string()
         };
+        if let Some(tally) = tally.as_deref_mut() {
+            tally.replaced(span.0..span.1, &label, kind_of(rule, caps));
+        }
         let rel_start = span.0 - whole.start();
         let rel_end = span.1 - whole.start();
         let w = whole.as_str();
         format!("{}{label}{}", &w[..rel_start], &w[rel_end..])
     });
+    if let Some(tally) = tally {
+        tally.end_pass();
+    }
     changed.then(|| replaced.into_owned())
 }
 
@@ -865,11 +942,19 @@ pub fn is_secret_key(key: &str) -> bool {
 fn replace_known<'a, 'k>(
     text: Cow<'a, str>,
     known: impl Iterator<Item = &'k Known>,
+    mut tally: Option<&mut Tally>,
 ) -> Cow<'a, str> {
     let mut out = text;
     for k in known {
         if out.contains(k.value.as_str()) {
-            out = Cow::Owned(out.replace(k.value.as_str(), &format!("[REDACTED:{}]", k.kind)));
+            let label = format!("[REDACTED:{}]", k.kind);
+            if let Some(tally) = tally.as_deref_mut() {
+                for (start, value) in out.match_indices(k.value.as_str()) {
+                    tally.replaced(start..start + value.len(), &label, k.kind);
+                }
+                tally.end_pass();
+            }
+            out = Cow::Owned(out.replace(k.value.as_str(), &label));
         }
     }
     out
@@ -877,7 +962,8 @@ fn replace_known<'a, 'k>(
 
 /// PEM private-key blocks, whole or cut off: a `-----BEGIN … PRIVATE KEY-----` marker followed
 /// by key material. A marker without key material (code that looks for one) stays.
-fn redact_private_keys(text: &str) -> Cow<'_, str> {
+fn redact_private_keys<'a>(text: &'a str, mut tally: Option<&mut Tally>) -> Cow<'a, str> {
+    const MARKER: &str = "[REDACTED:private-key]";
     static BEGIN: LazyLock<Option<Regex>> =
         LazyLock::new(|| Regex::new(r"-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY(?: BLOCK)?-----").ok());
     static END: LazyLock<Option<Regex>> =
@@ -908,11 +994,17 @@ fn redact_private_keys(text: &str) -> Cow<'_, str> {
             .count();
         if material >= 40 {
             out.push_str(&text[cursor..begin.start()]);
-            out.push_str("[REDACTED:private-key]");
+            out.push_str(MARKER);
+            if let Some(tally) = tally.as_deref_mut() {
+                tally.replaced(begin.start()..block_end, MARKER, "private-key");
+            }
             cursor = block_end;
             changed = true;
         }
         search_from = block_end.max(after);
+    }
+    if let Some(tally) = tally {
+        tally.end_pass();
     }
     if changed {
         out.push_str(&text[cursor..]);
@@ -978,7 +1070,35 @@ mod tests {
     }
 
     fn clean(text: &str) -> String {
-        redactor().redact(text).into_owned()
+        counted_by(&redactor(), text).0
+    }
+
+    /// What `redact_counted` gives after learning from the text, as a capture does.
+    fn counted(text: &str) -> (String, Vec<(&'static str, usize)>) {
+        let mut r = redactor();
+        r.learn(text);
+        counted_by(&r, text)
+    }
+
+    /// What `redact_counted` gives. Every text these tests redact also checks that counting
+    /// changes nothing, and that each marker the result gained is counted where it is.
+    fn counted_by(r: &Redactor, text: &str) -> (String, Vec<(&'static str, usize)>) {
+        let (out, counts) = r.redact_counted(text);
+        assert_eq!(out, r.redact(text), "counting changed the result");
+        let mut tally = Tally::default();
+        let _ = r.redact_with(text, Some(&mut tally));
+        let markers: Vec<usize> = out.match_indices("[REDACTED").map(|(at, _)| at).collect();
+        let marks: Vec<usize> = tally.marks.iter().map(|(start, _)| *start).collect();
+        assert!(
+            marks.iter().all(|mark| markers.contains(mark)),
+            "{marks:?} are not the markers in {out:?}"
+        );
+        assert_eq!(
+            marks.len(),
+            markers.len() - text.matches("[REDACTED").count(),
+            "{counts:?} for {out:?}"
+        );
+        (out.into_owned(), counts)
     }
 
     #[track_caller]
@@ -1251,6 +1371,72 @@ mod tests {
         let mut r = redactor();
         r.learn("root 密码：admin");
         assert_eq!(r.redact("the admin panel"), "the admin panel");
+    }
+
+    #[test]
+    fn counts_every_replaced_value_by_kind() {
+        let github = format!("ghp_{}", "a1B2c3D4e5".repeat(4));
+        let bearer = "a1B2c3D4e5".repeat(2);
+        let key = format!(
+            "-----BEGIN PRIVATE KEY-----\n{}\n-----END PRIVATE KEY-----",
+            "MIIEvQIBADANBgkq".repeat(4)
+        );
+        let (out, counts) = counted(&format!(
+            "export DB_PASSWORD=S3cret9xyz\n\
+             mysql -u root -pS3cret9xyz app\n\
+             curl -H 'Authorization: Bearer {bearer}' https://api.example.com\n\
+             {key}\n\
+             git remote add ci https://bot:{github}@git.example.com/app.git\n\
+             push with {github}\n\
+             then log in with S3cret9xyz, yes, S3cret9xyz"
+        ));
+        assert_eq!(
+            out,
+            "export DB_PASSWORD=[REDACTED]\n\
+             mysql -u root -p[REDACTED] app\n\
+             curl -H 'Authorization: Bearer [REDACTED]' https://api.example.com\n\
+             [REDACTED:private-key]\n\
+             git remote add ci https://bot:[REDACTED:github-token]@git.example.com/app.git\n\
+             push with [REDACTED:github-token]\n\
+             then log in with [REDACTED:password], yes, [REDACTED:password]"
+        );
+        assert_eq!(
+            counts,
+            [
+                ("password", 4),
+                ("github-token", 2),
+                ("private-key", 1),
+                ("token", 1)
+            ]
+        );
+        assert_eq!(counted("nothing to see here").1, []);
+        // What an earlier run replaced is not replaced again.
+        assert_eq!(counted(&out).1, []);
+    }
+
+    /// A later rule can replace a value that holds an earlier marker, which then no longer counts.
+    /// No password here is as long as its marker, so the other markers move in every pass.
+    #[test]
+    fn a_value_replaced_twice_counts_once() {
+        let (out, counts) = counted(
+            "password: hunter22x9yz\n\
+             APP_SECRET=postgres://app:S3cret9@db/app\n\
+             Authorization: Bearer abcdef0123456789xyz\n\
+             retry postgres://app:S3cret9@db/app\n\
+             and postgres://ops:0therS3cret@db/ops",
+        );
+        assert_eq!(
+            out,
+            "password: [REDACTED]\n\
+             APP_SECRET=[REDACTED]\n\
+             Authorization: Bearer [REDACTED]\n\
+             retry [REDACTED:secret]\n\
+             and postgres://ops:[REDACTED]@db/ops"
+        );
+        assert_eq!(counts, [("password", 2), ("secret", 2), ("token", 1)]);
+        let (out, counts) = counted(r#"{"token": "Bearer abcdef0123456789xyz"}"#);
+        assert_eq!(out, r#"{"token": "[REDACTED]"}"#);
+        assert_eq!(counts, [("token", 1)]);
     }
 
     #[test]

@@ -48,6 +48,10 @@ pub enum Command {
     /// Prints one line for the status bar of agy's CLI: whether the conversation is captured,
     /// its last recall and the offline queue. Reads agy's JSON on stdin and local files only.
     Statusline,
+    /// Prints a text without the credentials `redactSecrets` removes from a captured message,
+    /// and counts them by kind on stderr. Works while the setting is off. Exits 2 when the input
+    /// cannot be read, is not UTF-8 or is larger than 16 MiB.
+    Redact(RedactArgs),
 }
 
 /// Lifecycle hook events invoked by `agy`.
@@ -220,4 +224,12 @@ pub enum HostArg {
     Ide,
     /// Every product's.
     All,
+}
+
+/// Arguments for `ov-agy redact`.
+#[derive(Args, Debug, Clone, Default)]
+pub struct RedactArgs {
+    /// The text file to redact, or `-` for stdin.
+    #[arg(value_name = "FILE")]
+    pub file: PathBuf,
 }

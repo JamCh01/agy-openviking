@@ -131,6 +131,7 @@ printf '%s\n' "$OV_KEY" | ~/.gemini/config/plugins/openviking/scripts/ov-agy set
 | `ov-agy status` | プラグインが今何をしているかを 1 画面で表示します。 |
 | `ov-agy statusline` | agy のステータスバーに表示する 1 行を出力します（後述）。 |
 | `ov-agy setup` | 確認済みの URL とキーを `ovcli.conf` に書き込みます（前述）。 |
+| `ov-agy redact <ファイル>` | テキストを、認証情報をマスクした後の形で出力します。 |
 | `ov-agy rule-search` | タスクに適用されるチームルール（コンパイル済み）を表示します。`/ov-rule-search` スキルが使います。 |
 
 ターミナルでは、ランチャーのフルパスで実行します。
@@ -188,6 +189,8 @@ agy は CLI、デスクトップアプリ、IDE ごとに別々のプラグイ�
 - 設定した OpenViking のキーと、秘密の追加ヘッダー
 
 コード、`$DB_PASSWORD` や `<password>` のようなプレースホルダー、ハッシュ、ID、テスト出力はそのまま残します。
+
+テキストがどう処理されるかは `ov-agy redact <ファイル>`（`-` は標準入力）で確認できます。マスク後のテキストを出力し、標準エラー出力に種類ごとの置換件数を示します。マスクの有効・無効にかかわらず使えます。
 
 ### 設定の優先順位
 
@@ -300,7 +303,7 @@ flowchart LR
 | **`PreToolUse` フック** | `sh ./scripts/ov-agy hook pre-tool` | ファイルツールが `viking://` パスを開くのを止めます。 |
 | **`Stop` フックと worker** | `sh ./scripts/ov-agy hook stop` -> `ov-agy worker` | 完了したターンをバックグラウンドで保存します。 |
 | **アイドル掃除** | `ov-agy sweep`（`SessionStart` が起動） | オフラインキューを再送し、古い状態を削除します。 |
-| **コマンド** | `scripts/ov-agy doctor` / `status` / `statusline` / `setup` / `rule-search` | [コマンド](#コマンド)を参照。 |
+| **コマンド** | `scripts/ov-agy doctor` / `status` / `statusline` / `setup` / `redact` / `rule-search` | [コマンド](#コマンド)を参照。 |
 | **サブエージェント** | `agents/viking-navigator.md` | `viking://` のツリーをバックグラウンドで調べます。 |
 | **スキル** | `skills/*/SKILL.md` | [スキルとサブエージェント](#スキルとサブエージェント)を参照。 |
 | **常駐ルール** | `rules/openviking-context.md` | `viking://` パスの扱い方をモデルに伝えます。 |
