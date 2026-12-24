@@ -10,6 +10,7 @@ use serde_json::{json, Value};
 
 use crate::config::{self, ResolvedConfig};
 use crate::hooks::transcript;
+use crate::output::plural;
 use crate::wire::{InjectOutput, PreInvocationInput};
 
 /// The final answer and the turn's own `OpenViking` calls sit at the end of the transcript.
@@ -215,12 +216,6 @@ fn group_of(uri: &str) -> &'static str {
     } else {
         "source"
     }
-}
-
-/// `n` with the noun that fits it.
-#[must_use]
-pub fn plural(n: usize, one: &str, many: &str) -> String {
-    format!("{n} {}", if n == 1 { one } else { many })
 }
 
 /// Upstream's summary line, e.g. `OpenViking · 3 sources · 2 memories · 1 resource · 1 read`.
