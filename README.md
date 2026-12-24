@@ -388,7 +388,7 @@ After a turn's final answer, it shows a user-only line naming the OpenViking sou
 
 ### Idle Sweep
 
-It replays offline queues and retires state older than 30 days. As a fallback for servers without the idle scheduler, it commits a conversation still pending 30 minutes after `commitIdleSeconds`, unless the server reports it already committed.
+It replays offline queues and removes state that has been idle for 30 days once agy has deleted the transcript. As a fallback for servers without the idle scheduler, it commits a conversation still pending 30 minutes after `commitIdleSeconds`, unless the server reports it already committed.
 
 ### Subagent and Always-On Rule
 

@@ -3515,13 +3515,17 @@ async fn idle_sweep_commits_idle_conversations_and_retires_old_state() {
             "uncommitted_turns": 1, "updated_at_ms": now - 2 * hour
         }),
     );
-    write_state(
-        "ancient",
-        json!({
-            "conversation_id": "ancient", "ov_session_id": "agy-ancient",
-            "uncommitted_turns": 0, "updated_at_ms": now - 40 * 24 * hour
-        }),
-    );
+    // Versions before 0.2.0 did not record the transcript.
+    for (id, captured_up_to) in [("ancient", 0), ("ancient-captured", 120)] {
+        write_state(
+            id,
+            json!({
+                "conversation_id": id, "ov_session_id": format!("agy-{id}"),
+                "uncommitted_turns": 0, "updated_at_ms": now - 40 * 24 * hour,
+                "last_byte_offset": captured_up_to
+            }),
+        );
+    }
     let forty_days_ago = std::time::SystemTime::now() - Duration::from_hours(40 * 24);
     for name in ["ancient.lock", "orphan.lock", "wal-shared.lock"] {
         let file = fs::File::create(locks_dir.join(name)).unwrap();
@@ -3548,7 +3552,11 @@ async fn idle_sweep_commits_idle_conversations_and_retires_old_state() {
     drop(captured);
     assert!(
         !state_dir.join("ancient.json").exists(),
-        "committed state is retired after 30 days"
+        "state nothing depends on is retired after 30 days"
+    );
+    assert!(
+        state_dir.join("ancient-captured.json").exists(),
+        "agy may still have the transcript, and only the state says how far it was captured"
     );
     assert!(!locks_dir.join("ancient.lock").exists());
     assert!(!locks_dir.join("orphan.lock").exists());
@@ -3559,6 +3567,68 @@ async fn idle_sweep_commits_idle_conversations_and_retires_old_state() {
     let idle_state: Value =
         serde_json::from_slice(&fs::read(state_dir.join("idle-old.json")).unwrap()).unwrap();
     assert_eq!(idle_state["uncommitted_turns"], 0);
+}
+
+/// agy keeps its transcripts, so a conversation can go on after any pause. Only its state knows
+/// how far the capture had come: without it, the next turn sends the whole conversation again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_conversation_that_goes_on_after_a_month_is_not_sent_again() {
+    let mock = Arc::new(MockServerState::default());
+    let server = spawn_mock_ov_server(mock.clone()).await;
+    let temp = TempDir::new().unwrap();
+    let paths = setup_test_ovcli(temp.path(), &format!("http://{}", server.addr), "key");
+    let envs = worker_envs(temp.path(), &paths);
+    let cwd = temp.path().display().to_string();
+    let transcript = |id: &str| temp.path().join(format!("{id}.jsonl"));
+    let state_file = |id: &str| paths.plugin_data.join(format!("state/{id}.json"));
+    let texts = [
+        "Where do the backups live?",
+        "Who can read them?",
+        "Move them to the new host.",
+    ];
+    let capture = |id: &str, messages: usize| {
+        let records: Vec<Value> = texts[..messages]
+            .iter()
+            .enumerate()
+            .map(|(step, text)| json!({"step_index": step, "source": "USER_EXPLICIT", "type": "USER_INPUT", "status": "DONE", "content": text}))
+            .collect();
+        write_transcript(&transcript(id), &records);
+        let path = transcript(id).display().to_string();
+        let args = [
+            "worker",
+            "--conversation-id",
+            id,
+            "--transcript-path",
+            &path,
+            "--cwd",
+            &cwd,
+        ];
+        let out = run_with(&args, &envs);
+        assert_eq!(out.exit_code, 0, "{}", out.stderr);
+        let mut captured = mock.captured_messages.lock().unwrap();
+        captured
+            .drain(..)
+            .map(|message| message.body["parts"][0]["text"].clone())
+            .collect::<Vec<_>>()
+    };
+
+    for id in ["resumed", "deleted"] {
+        assert_eq!(capture(id, 2), texts[..2], "{id}");
+        // The server has committed it, and then nothing happened for 40 days.
+        let mut state: Value = serde_json::from_slice(&fs::read(state_file(id)).unwrap()).unwrap();
+        state["uncommitted_turns"] = json!(0);
+        state["updated_at_ms"] = json!(now_ms() - 40 * 24 * 60 * 60 * 1000);
+        fs::write(state_file(id), state.to_string()).unwrap();
+    }
+    fs::remove_file(transcript("deleted")).unwrap();
+    let out = run_with(&["sweep", "--cwd", &cwd], &envs);
+    assert_eq!(out.exit_code, 0, "{}", out.stderr);
+    assert!(
+        !state_file("deleted").exists(),
+        "agy cannot resume a conversation without its transcript"
+    );
+
+    assert_eq!(capture("resumed", 3), texts[2..]);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

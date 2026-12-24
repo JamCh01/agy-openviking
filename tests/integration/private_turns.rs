@@ -926,31 +926,34 @@ fn the_answer_of_a_private_turn_is_followed_by_one_line() {
     }
 }
 
-/// The sweep deletes the state of a conversation that was idle for 30 days, and a conversation
-/// without one is captured again from the start. When agy shortened a private message, nothing
-/// but the state knows the marker, so it stays as long as the transcript does.
+/// The sweep deletes state that was idle for 30 days and that nothing depends on any more. When
+/// agy shortened a private message, only the state knows the marker, so it stays as long as the
+/// transcript does, or for good when agy did not name the transcript.
 #[test]
 fn the_sweep_keeps_what_a_shortened_message_has_lost() {
     let plugin = Plugin::new("http://127.0.0.1:9");
     let transcript = plugin.transcript("c", &[shortened(0, "PRIVATE que"), answer(1, "PRIVATE")]);
     let deleted = plugin.temp.path().join("deleted.jsonl");
     for (id, steps, path) in [
-        ("resumable", json!([0]), &transcript),
-        ("transcript-deleted", json!([0]), &deleted),
-        ("public", json!([]), &transcript),
+        ("resumable", json!([0]), Some(&transcript)),
+        ("transcript-unknown", json!([0]), None),
+        ("transcript-deleted", json!([0]), Some(&deleted)),
+        ("public", json!([]), None),
     ] {
         write_state(
             &plugin.paths,
             id,
             json!({"private_step": steps, "transcript_path": path,
-                "last_byte_offset": fs::metadata(&transcript).unwrap().len(),
+                "last_byte_offset": path.map_or(0, |_| fs::metadata(&transcript).unwrap().len()),
                 "updated_at_ms": now_ms() - 40 * 24 * 60 * 60 * 1000}),
         );
     }
     let cwd = plugin.temp.path().display().to_string();
     let out = run_with(&["sweep", "--cwd", &cwd], &plugin.envs(&[]));
     assert_eq!(out.exit_code, 0, "{}", out.stderr);
-    assert_eq!(plugin.state("resumable")["private_step"], json!([0]));
+    for id in ["resumable", "transcript-unknown"] {
+        assert_eq!(plugin.state(id)["private_step"], json!([0]), "{id}");
+    }
     for id in ["transcript-deleted", "public"] {
         assert_eq!(
             plugin.state(id),

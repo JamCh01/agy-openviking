@@ -20,7 +20,8 @@ use crate::worker;
 /// `SessionStart` starts at most one sweep per interval.
 pub const SWEEP_INTERVAL: Duration = Duration::from_mins(10);
 
-/// Committed conversations, and lock files nothing refers to, are removed after this long.
+/// State nothing depends on any more, and lock files nothing refers to, are removed after this
+/// long.
 const RETIRE_AFTER_MS: u64 = 30 * 24 * 60 * 60 * 1000;
 
 /// Bounds the work of one sweep; the rest waits for the next one.
@@ -103,7 +104,7 @@ pub async fn run(args: SweepArgs) -> Result<()> {
             );
         } else if !pending
             && idle_ms >= RETIRE_AFTER_MS
-            && !guards_a_transcript(&state)
+            && !still_needed(&state)
             && retire(&cfg, &path, &state)
         {
             retired.push(state.conversation_id);
@@ -156,17 +157,19 @@ fn list_states(state_dir: &Path) -> Vec<(PathBuf, ConversationState)> {
         .collect()
 }
 
-/// Whether this state still has a use: it keeps something from being captured, a whole conversation
-/// or a private turn, or it is the only thing that tells `ov-agy forget` which conversation a
-/// subagent belongs to. agy can resume either as long as the transcript exists.
-fn guards_a_transcript(state: &ConversationState) -> bool {
-    (state.capture_off.is_some()
-        || !state.private_step.is_empty()
-        || state.root_conversation_id.is_some())
-        && state
-            .transcript_path
-            .as_deref()
-            .is_none_or(|path| transcript::preferred_transcript(Path::new(path)).exists())
+/// Whether something is lost with this state. It holds how far the capture has come and what must
+/// not be captured, and agy can resume a conversation as long as the transcript exists: the next
+/// turn would then send all of it again. `ov-agy forget` also finds a subagent by its state.
+fn still_needed(state: &ConversationState) -> bool {
+    match state.transcript_path.as_deref() {
+        Some(path) => transcript::preferred_transcript(Path::new(path)).exists(),
+        // Nothing was captured yet, or a version before 0.2.0 wrote it, which recorded no path.
+        None => {
+            state.last_byte_offset > 0
+                || state.capture_off.is_some()
+                || !state.private_step.is_empty()
+        }
+    }
 }
 
 /// Only states written by this version record their transcript; older cursors may refer to

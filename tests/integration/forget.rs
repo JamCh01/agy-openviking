@@ -1926,13 +1926,13 @@ async fn a_subagent_is_forgotten_without_its_conversation() {
     );
 }
 
-/// The sweep retires state that was idle for a month. That of a subagent stays as long as its
-/// transcript, because nothing else says which conversation the subagent belongs to.
+/// Only its state says which conversation a subagent belongs to. After a month the sweep removes
+/// the state of those whose transcript is gone, and of no other.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_subagent_that_was_idle_for_a_month_is_still_found() {
     let t = Setup::new().await;
     let transcript = |id: &str| t.temp.path().join(format!("{id}.jsonl"));
-    for (id, days) in [("c1", 2), ("s1", 31), ("s2", 31), ("quiet", 31)] {
+    for (id, days) in [("c1", 2), ("s1", 31), ("s2", 31)] {
         fs::write(transcript(id), "{}\n").unwrap();
         let mut idle = json!({"updated_at_ms": now_ms() - days * 24 * HOUR_MS,
             "total_captured_turns": 3, "last_byte_offset": 3,
@@ -1948,12 +1948,12 @@ async fn a_subagent_that_was_idle_for_a_month_is_still_found() {
     let cwd = t.temp.path().display().to_string();
     let swept = run_with(&["sweep", "--cwd", &cwd], &t.envs);
     assert_eq!(swept.exit_code, 0, "{}", swept.stderr);
-    for (id, stays) in [("c1", true), ("s1", true), ("s2", false), ("quiet", false)] {
+    for (id, stays) in [("c1", true), ("s1", true), ("s2", false)] {
         assert_eq!(state(t.data(), id).is_some(), stays, "{id}");
     }
     let out = t.forget(&["c1", "--yes"]);
     assert_eq!((out.exit_code, out.stderr.as_str()), (0, ""));
-    assert_eq!(t.store.session_ids(), ["agy-quiet", "agy-s2"]);
+    assert_eq!(t.store.session_ids(), ["agy-s2"]);
 }
 
 // ── Staying forgotten ──────────────────────────────────────────────────────
@@ -1968,17 +1968,17 @@ async fn a_sweep_under_way_leaves_a_new_mark_alone() {
     let mut old = Vec::new();
     for at in 0..24 {
         let id = format!("c{at}");
-        let path = t.temp.path().join(format!("{id}.jsonl"));
-        let message = json!({"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","content":"Where do the backups live?"});
-        write_transcript(&path, &[message]);
-        let (days, read) = if at % 3 == 0 {
-            (2, 0)
+        let idle = |days: u64| json!({"updated_at_ms": now_ms() - days * 24 * HOUR_MS});
+        let mut state = idle(31);
+        if at % 3 == 0 {
+            let path = t.temp.path().join(format!("{id}.jsonl"));
+            let message = json!({"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","content":"Where do the backups live?"});
+            write_transcript(&path, &[message]);
+            state = idle(2);
+            state["transcript_path"] = json!(path);
         } else {
             old.push(id.clone());
-            (31, fs::metadata(&path).unwrap().len())
-        };
-        let state = json!({"last_byte_offset": read, "transcript_path": path.display().to_string(),
-            "updated_at_ms": now_ms() - days * 24 * HOUR_MS});
+        }
         put_state(t.data(), &id, state);
     }
 
@@ -1993,7 +1993,7 @@ async fn a_sweep_under_way_leaves_a_new_mark_alone() {
     };
     let out = t.forget(&[forgotten, "--yes"]);
     assert_eq!((out.exit_code, out.stderr.as_str()), (0, ""));
-    // The first message after a month: a hook writes to the state, and nothing is captured yet.
+    // The first message after a month: a hook writes to the state.
     let mut resumed = state(t.data(), back).unwrap();
     resumed["last_recall_hash"] = json!("5f");
     put_state(t.data(), back, resumed.clone());

@@ -173,6 +173,11 @@ async fn the_sweep_keeps_the_mark_as_long_as_the_transcript() {
         json!({"capture_off": "forgotten", "uncommitted_turns": 1,
             "updated_at_ms": now_ms() - 40 * day, "transcript_path": deleted}),
     );
+    write_state(
+        &paths,
+        "unknown",
+        json!({"capture_off": "forgotten", "updated_at_ms": now_ms() - 40 * day}),
+    );
 
     let envs = worker_envs(temp.path(), &paths);
     let cwd = temp.path().display().to_string();
@@ -191,6 +196,7 @@ async fn the_sweep_keeps_the_mark_as_long_as_the_transcript() {
     };
     assert!(kept("idle") && kept("old"), "the transcript still exists");
     assert!(!kept("gone"), "nothing is left to capture");
+    assert!(kept("unknown"), "agy may still have a transcript");
 }
 
 /// After a compaction the model is told that `OpenViking` keeps the full conversation. That is

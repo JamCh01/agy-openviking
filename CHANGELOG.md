@@ -61,8 +61,9 @@ that section as the GitHub release notes.
 - `ov-agy doctor` names the agy product each plugin data directory belongs to (`cli`,
   `desktop` or `ide`), also as `host` in the JSON report.
 - A subagent is not captured once the conversation it belongs to must not be captured.
-- The idle sweep keeps the state of a subagent as long as its transcript exists instead of
-  30 days, because nothing else says which conversation the subagent belongs to.
+- The `openviking-memory` skill says which parameters each mode of the `search` tool takes.
+  OpenViking refuses a digest search with `target_uri` or `read_content`, and a list search
+  with `max_tokens` and the other parameters that shape a digest.
 - The README is rewritten in plainer language, in all four languages. Installing comes
   before the architecture, commands and credential redaction have sections of their own, and
   what each hook does is a list instead of one long table cell.
@@ -110,9 +111,9 @@ that section as the GitHub release notes.
 - When agy starts the hook before your message is in the transcript, the hook waits for it, at
   most 300 ms. A message that repeated the one before got no recall in that case, and the
   source line after the answer was missing.
-- The idle sweep leaves a conversation alone that came back while the sweep ran. It could
-  remove the state of one that had been idle for 30 days, and the conversation was then
-  captured again from its start.
+- A conversation that goes on after more than 30 idle days is captured from where the capture
+  had stopped. The idle sweep used to remove its state after that time, and the next turn sent
+  the whole conversation again. The state now stays as long as agy keeps the transcript.
 
 ## [0.4.1] - 2026-12-23
 

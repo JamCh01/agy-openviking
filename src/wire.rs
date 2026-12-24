@@ -695,8 +695,7 @@ pub struct ConversationState {
     pub root_conversation_id: Option<String>,
     /// Why this conversation must not be captured; `None` for one that is. The worker and the
     /// sweep send and commit nothing of it, a queue replay drops what it had queued, and its
-    /// recall names no session. The state outlives the usual 30 days while agy keeps the
-    /// transcript, because resuming it without the mark would capture it from the start.
+    /// recall names no session.
     /// Whoever sets this holds the conversation's lock and its recall lock, so that no worker is
     /// halfway through sending its turns and no search is about to name its session.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -708,8 +707,7 @@ pub struct ConversationState {
     /// Where the messages stand that the `PreInvocation` hook saw as private, in step order: the
     /// step of the message, or the last step before the model call when the transcript did not
     /// have the message yet. The hook reads the whole message, while the transcript may have
-    /// lost the marker with the end of a long one. The sweep keeps such a state as long as the
-    /// transcript exists.
+    /// lost the marker with the end of a long one.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub private_step: Vec<u64>,
     /// `last_byte_offset` stands inside a private turn, so what follows up to the next user
