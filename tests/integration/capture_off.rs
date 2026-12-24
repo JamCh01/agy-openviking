@@ -57,6 +57,85 @@ async fn the_worker_skips_the_conversation_and_still_replays_the_queue() {
     assert_eq!(*mock.committed_sessions.lock().unwrap(), nothing);
 }
 
+/// What the conversation queued while the server was away is dropped once the mark is set, even
+/// when another conversation's worker replays the shared queue.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_replay_drops_what_the_conversation_had_queued() {
+    let mock = Arc::new(MockServerState::default());
+    mock.fail_messages_503.store(true, Ordering::SeqCst);
+    let server = spawn_mock_ov_server(mock.clone()).await;
+    let temp = TempDir::new().unwrap();
+    let paths = setup_test_ovcli(temp.path(), &format!("http://{}", server.addr), "key");
+    let transcript = temp.path().join("transcript.jsonl");
+    write_transcript(
+        &transcript,
+        &[
+            json!({"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","content":"Where do the backups live?"}),
+        ],
+    );
+    let envs = worker_envs(temp.path(), &paths);
+    let transcript = transcript.display().to_string();
+    let cwd = temp.path().display().to_string();
+    let worker = |id: &str| {
+        let args = [
+            "worker",
+            "--finalize",
+            "--conversation-id",
+            id,
+            "--transcript-path",
+            &transcript,
+            "--cwd",
+            &cwd,
+        ];
+        let out = run_with(&args, &envs);
+        assert_eq!(out.exit_code, 0, "{}", out.stderr);
+    };
+
+    worker("quiet");
+    worker("loud");
+    let queue = active_wal_path(&paths.plugin_data);
+    let queued = fs::read_to_string(&queue).unwrap();
+    let of_quiet: Vec<Value> = queued
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .filter(|entry| entry["session_id"] == "agy-quiet")
+        .map(|entry| entry["op"].clone())
+        .collect();
+    assert_eq!(of_quiet, ["add_message", "commit"]);
+    write_state(&paths, "quiet", json!({"capture_off": "forgotten"}));
+    mock.fail_messages_503.store(false, Ordering::SeqCst);
+
+    worker("loud");
+    assert_eq!(captured_sessions(&mock), ["agy-loud"]);
+    assert_eq!(*mock.committed_sessions.lock().unwrap(), ["agy-loud"]);
+    assert!(!queue.exists(), "nothing stays behind in the queue");
+}
+
+/// Recall still runs, since a search stores no text of the conversation. It names no session
+/// then: the server creates the session a search names, to remember what it already returned.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn recall_names_no_session() {
+    let mock = Arc::new(MockServerState::default());
+    let server = spawn_mock_ov_server(mock.clone()).await;
+    let temp = TempDir::new().unwrap();
+    let paths = setup_test_ovcli(temp.path(), &format!("http://{}", server.addr), "key");
+    write_state(&paths, "quiet", json!({"capture_off": "forgotten"}));
+    let envs = worker_envs(temp.path(), &paths);
+    let refs: Vec<(&str, &str)> = envs.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+    let searched_session = |id: &str| {
+        let input = json!({"conversationId": id, "cwd": temp.path(), "invocationNum": 0,
+            "lastUserInput": "Where do the nightly backups live?"});
+        let out = run_hook_cmd(&["hook", "pre-invocation"], &input.to_string(), &refs);
+        assert_eq!(out.exit_code, 0, "{}", out.stderr);
+        let body = mock.last_search_body.lock().unwrap().take();
+        body.expect("recall searches either way")
+            .get("session_id")
+            .cloned()
+    };
+    assert_eq!(searched_session("loud"), Some(json!("agy-loud")));
+    assert_eq!(searched_session("quiet"), None);
+}
+
 /// The sweep neither commits such a conversation nor drops its state while agy still has the
 /// transcript: without the state, resuming it would capture it again from the start.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
