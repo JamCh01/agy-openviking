@@ -2811,9 +2811,11 @@ async fn legacy_find_respects_scope_and_recovers_partial_results() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn recall_falls_back_to_the_legacy_preset_then_to_find() {
-    // Stage 0: the context search fails inside the server and `/recall` answers. Stage 1:
-    // `/recall` is gone too, so `find` answers. Stage 2: the context search rejects the request
-    // itself, which ends recall without touching the older paths.
+    // Stage 0: the server does not know a field of the context search, and `/recall` answers.
+    // Stage 1: `/recall` is gone too, so `find` answers. Stage 2: the context search rejects the
+    // request itself, which ends recall without touching the other paths. Stage 3: the context
+    // search fails inside the server. `/recall` would run the same code there, so only `find` is
+    // left.
     let stage = Arc::new(AtomicUsize::new(0));
     let recall_bodies = Arc::new(Mutex::new(Vec::<Value>::new()));
     let finds = Arc::new(AtomicUsize::new(0));
@@ -2824,18 +2826,18 @@ async fn recall_falls_back_to_the_legacy_preset_then_to_find() {
                 let stage = Arc::clone(&stage);
                 move || {
                     let stage = stage.load(Ordering::SeqCst);
-                    async move {
-                        if stage == 2 {
-                            (
-                                StatusCode::BAD_REQUEST,
-                                Json(json!({"status": "error", "error": {"code": "INVALID_ARGUMENT", "message": "the embedding model rejected the query"}})),
-                            )
-                                .into_response()
-                        } else {
-                            (StatusCode::INTERNAL_SERVER_ERROR, "context assembly failed")
-                                .into_response()
-                        }
-                    }
+                    let refused = |message: &str| {
+                        let error = json!({"code": "INVALID_ARGUMENT", "message": message});
+                        let body = Json(json!({"status": "error", "error": error}));
+                        (StatusCode::BAD_REQUEST, body).into_response()
+                    };
+                    let reply = match stage {
+                        2 => refused("the embedding model rejected the query"),
+                        3 => (StatusCode::INTERNAL_SERVER_ERROR, "context assembly failed")
+                            .into_response(),
+                        _ => refused("body.purpose: Extra inputs are not permitted"),
+                    };
+                    async move { reply }
                 }
             }),
         )
@@ -2883,17 +2885,19 @@ async fn recall_falls_back_to_the_legacy_preset_then_to_find() {
         "key",
     );
     let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-    let recall = |conversation: &str| {
+    let recall_in = |conversation: &str, scope: &str| {
         run_hook_cmd(
             &["hook", "pre-invocation"],
             &json!({"conversationId": conversation, "cwd": temp.path(), "lastUserInput": "look up previously recorded notes"}).to_string(),
             &[
                 ("OPENVIKING_CLI_CONFIG_FILE", paths.cli_conf.to_str().unwrap()),
                 ("OPENVIKING_PLUGIN_DATA", paths.plugin_data.to_str().unwrap()),
+                ("OPENVIKING_RECALL_PEER_SCOPE", scope),
                 ("HOME", temp.path().to_str().unwrap()),
             ],
         )
     };
+    let recall = |conversation: &str| recall_in(conversation, "all");
     let last_recall = || -> Value {
         serde_json::from_str(
             &fs::read_to_string(paths.plugin_data.join("last-recall.json")).unwrap(),
@@ -2976,6 +2980,15 @@ async fn recall_falls_back_to_the_legacy_preset_then_to_find() {
             .contains("embedding model"),
         "{failed}"
     );
+
+    stage.store(3, Ordering::SeqCst);
+    assert!(recall("stage-3").stdout.contains("find note"));
+    assert_eq!(last_recall()["via"], "find");
+    assert_eq!(finds.load(Ordering::SeqCst), 4);
+    let actor = recall_in("stage-3-actor", "actor");
+    assert_eq!(actor.stdout.trim(), "{}", "find cannot honour that scope");
+    assert_eq!(finds.load(Ordering::SeqCst), 4);
+    assert_eq!(recall_bodies.lock().unwrap().len(), before);
     server.abort();
 }
 
@@ -3150,6 +3163,42 @@ fn doctor_reports_agy_data_directories_and_foreign_queues() {
             .any(|w| w.contains("last recall") && w.contains("failed")),
         "the activity is that of agy's directory: {warnings:?}"
     );
+}
+
+#[test]
+fn doctor_says_what_a_fallback_of_recall_means() {
+    let temp = TempDir::new().unwrap();
+    let home = temp.path().display().to_string();
+    let data = temp.path().join("data");
+    fs::create_dir_all(&data).unwrap();
+    let doctor = |via: &str| {
+        let recall = json!({
+            "timestamp_ms": 1, "conversation_id": "c", "ov_session_id": "agy-c", "peer_id": "",
+            "outcome": "injected", "latency_ms": 700, "query_chars": 12, "injected_chars": 90,
+            "via": via,
+        });
+        fs::write(data.join("last-recall.json"), recall.to_string()).unwrap();
+        let out = run_hook_cmd(
+            &["doctor", "--offline", "--cwd", &home],
+            "",
+            &[
+                ("HOME", home.as_str()),
+                ("OPENVIKING_PLUGIN_DATA", data.to_str().unwrap()),
+                ("OPENVIKING_MEMORY_ENABLED", "1"),
+            ],
+        );
+        let text = out.stdout;
+        assert!(text.contains("90 chars injected"), "{text}");
+        let says = |what: &str| text.contains(what);
+        (
+            says("! last recall"),
+            says("upgrade the OpenViking server to 0.4.23 or later"),
+            says("check the server log for errors from POST /api/v1/search/search"),
+        )
+    };
+    assert_eq!(doctor("context"), (false, false, false));
+    assert_eq!(doctor("recall"), (true, true, false));
+    assert_eq!(doctor("find"), (true, false, true));
 }
 
 fn now_ms() -> u64 {

@@ -400,8 +400,8 @@ pub struct OvContextEntry {
     pub detail: Option<Value>,
 }
 
-/// Body of the deprecated `POST /api/v1/search/recall` preset, sent only when the server has
-/// no context search. Its request model forbids extra fields.
+/// Body of the `POST /api/v1/search/recall` preset, sent only to a server that does not know the
+/// context search or a field of it. Its request model forbids extra fields. Gone since 0.6.0.
 #[derive(Debug, Clone, Serialize)]
 pub struct OvLegacyRecallRequest {
     pub query: String,

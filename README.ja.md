@@ -390,7 +390,7 @@ agy 1.5.16 の ACP `session/load` は会話履歴を復元しますが、`Sessio
 - `lastUserInput` とログ（`transcript_full.jsonl` があれば優先）からユーザーのターンを判定し、そのターンのために開発用のコンテキストをリコールします。サブエージェントと、`/compact` のようにスラッシュコマンドだけのプロンプトではリコールしません。
 - 検索には常にプロンプトの全文を使います。制限時間はプロンプトが長いほど延び、短いものは 3.8 秒、4000 文字以上は 15 秒です。
 - イベントメモリは 30 日間、本来のスコアを保ちます（`events_time_decay_protection`）。
-- サーバーで使えるコンテキスト検索がない場合（404、405、5xx、または未知のフィールドを指摘する 400/422）、リコールは非推奨の `/api/v1/search/recall` プリセットに、次にメモリとスキルを対象とする `find` にフォールバックします。`OPENVIKING_RECALL_PEER_SCOPE=actor` または `OPENVIKING_RECALL_EXCLUDE_URIS` で絞り込んだリコールは、範囲を広げずにそこで止まります。
+- コンテキスト検索がサーバー側で失敗した場合（5xx）、リコールは代わりに `find` でメモリとスキルを検索します。0.4.23 より前の OpenViking のように、サーバーがこの検索やそのフィールドを知らない場合（404、405、またはフィールドを指摘する 400/422）は、先に旧来の `/api/v1/search/recall` プリセットを試します。`OPENVIKING_RECALL_PEER_SCOPE=actor` または `OPENVIKING_RECALL_EXCLUDE_URIS` で絞り込んだリコールは、範囲を広げずにそこで止まります。
 - `OPENVIKING_RECALL_ON_ERROR` を有効にすると、コマンドが失敗したときにも経験メモリを検索します。`OPENVIKING_SKILL_EXPERIENCE` を有効にすると、モデルがスキルを開いたときにも検索します。
 - `/compact` の後は、起動時ブロックをもう一度注入し（`source="compaction"`）、セッションをコミットします。`session_history` を備えたサーバー（0.5.7+）では、圧縮後の要約から抜け落ちた詳細の調べ方もモデルに伝えます。`OPENVIKING_RESUME_ARCHIVE_INJECT` を有効にすると、その後のいずれかのステップで、サーバーが書いた会話の要約（`source="session-summary"`）をモデルに渡します。
 - 注入するブロックでは、リコールしたコンテキストがユーザー自身の保存した履歴であり、外部の情報源でも確定した事実でもないことをモデルに伝えます。リコールしたテキストが独自にコンテキストブロック（`openviking-context`、`relevant-memories`。大文字と小文字は区別しません）を開いたり閉じたりすることはできません。

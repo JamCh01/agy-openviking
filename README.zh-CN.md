@@ -390,7 +390,7 @@ flowchart LR
 - 它根据 `lastUserInput` 和对话日志（优先读 `transcript_full.jsonl`）确定当前是哪一轮提问，为这一轮召回编程所需的上下文。子 Agent 和 `/compact` 这类单独的斜杠命令不触发召回。
 - 搜索用的总是完整的提示。召回时限随提示变长而增加，短提示是 3.8 秒，4000 字符及以上是 15 秒。
 - 事件记忆在 30 天内分数不衰减（`events_time_decay_protection`）。
-- 服务端没有可用的上下文搜索时（返回 404、405、5xx，或返回指出未知字段的 400/422），召回先回退到已弃用的 `/api/v1/search/recall` 预设，再回退到用 `find` 搜索记忆和技能。用 `OPENVIKING_RECALL_PEER_SCOPE=actor` 或 `OPENVIKING_RECALL_EXCLUDE_URIS` 收窄过范围的召回会直接停止，不会扩大搜索范围。
+- 上下文搜索在服务端出错时（5xx），召回改用 `find` 搜索记忆和技能。如果服务端不认识这种搜索或其中某个字段（返回 404、405，或返回指出该字段的 400/422），例如 0.4.23 之前的 OpenViking，召回先试它旧的 `/api/v1/search/recall` 预设。用 `OPENVIKING_RECALL_PEER_SCOPE=actor` 或 `OPENVIKING_RECALL_EXCLUDE_URIS` 收窄过范围的召回会直接停止，不会扩大搜索范围。
 - 开启 `OPENVIKING_RECALL_ON_ERROR` 后，命令执行失败时，它也会搜索你的经验记忆；开启 `OPENVIKING_SKILL_EXPERIENCE` 后，模型打开技能时也会。
 - `/compact` 之后，它重新注入启动块（`source="compaction"`）并提交会话。如果服务端支持 `session_history`（0.5.7+），它还会告诉模型怎样查找压缩摘要丢掉的细节。开启 `OPENVIKING_RESUME_ARCHIVE_INJECT` 后，模型在之后的某一步会收到服务端写的对话摘要（`source="session-summary"`）。
 - 注入块会告诉模型：召回的上下文是用户自己保存的历史，不是外部来源，也不是既定事实。召回的文本不能自行开启或关闭上下文块（`openviking-context`、`relevant-memories`，不区分大小写）。
