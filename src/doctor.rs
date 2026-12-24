@@ -16,7 +16,7 @@ use reqwest::header::{HeaderMap, HeaderName, HeaderValue, ACCEPT, CONTENT_TYPE, 
 use reqwest::{Client, Method};
 use serde_json::{json, Value};
 
-use crate::archives::{self, Cause, Commit, Outcome, DAYS, READS_AT_ONCE};
+use crate::archives::{self, Cause, Commit, Outcome, DAYS, OUTPUT_LIMIT_FIX, READS_AT_ONCE};
 use crate::cli::{DoctorArgs, HostArg};
 use crate::client::{build_ov_headers, ActorPeer, OvClient};
 use crate::config::{self, ResolvedConfig};
@@ -2083,6 +2083,8 @@ fn judge_extraction(f: &mut Findings, report: &ExtractionReport, in_a_row: usize
     let (failed, ended) = (report.failed, report.extracted + report.failed);
     let found = format!("found in the last {DAYS} days");
     let age = |ms: Option<u64>| describe_age(ms.unwrap_or(0));
+    let output_limit = Cause::OutputLimit.to_string();
+    let is_cut_off = report.reasons.iter().any(|r| r.reason == output_limit);
     if report.conversations == 0 {
         let title = format!("no conversation was active in the last {DAYS} days");
         f.info(title, "");
@@ -2108,7 +2110,11 @@ fn judge_extraction(f: &mut Findings, report: &ExtractionReport, in_a_row: usize
                 "{failed} of {ended} commits {found} failed; the newest extraction worked, {age}"
             ),
             &reasons_in_lines(report),
-            &format!("`ov-agy retry` {RETRY_DOES}"),
+            &if is_cut_off {
+                format!("for the {output_limit}, {OUTPUT_LIMIT_FIX}; `ov-agy retry` {RETRY_DOES}")
+            } else {
+                format!("`ov-agy retry` {RETRY_DOES}")
+            },
         );
     } else {
         let which = match (in_a_row, ended) {
@@ -2128,13 +2134,19 @@ fn judge_extraction(f: &mut Findings, report: &ExtractionReport, in_a_row: usize
         if failed > in_a_row {
             let _ = write!(title, "; {failed} failed in all");
         }
+        let model = "check the model settings of the server (`vlm` in its ov.conf) and the \
+                     account they use";
+        let first = if !is_cut_off {
+            model.to_string()
+        } else if report.reasons.len() == 1 {
+            OUTPUT_LIMIT_FIX.to_string()
+        } else {
+            format!("for the {output_limit}, {OUTPUT_LIMIT_FIX}; for the others, {model}")
+        };
         f.warn(
             title,
             &reasons_in_lines(report),
-            &format!(
-                "check the model settings of the server (`vlm` in its ov.conf) and the account \
-                 they use; once that works, `ov-agy retry` {RETRY_DOES}"
-            ),
+            &format!("{first}; once that works, `ov-agy retry` {RETRY_DOES}"),
         );
     }
 }

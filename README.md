@@ -178,7 +178,7 @@ The text report exits 1 when a check fails. `--json` exits 0 and carries `ok`.
 
 After each commit, OpenViking extracts memories from the new messages in the background. `ov-agy learned <id>` shows which memories each commit of a conversation added, changed and deleted; `--diff` adds the changed lines. Without an id it takes the running conversation, or lists the recent ones.
 
-An extraction can fail, for example when the language model behind the server has reached a limit. The server does not repeat it, and a later commit covers only its own messages. `ov-agy doctor` counts the failures of the last 7 days, and `ov-agy retry` lists them with the reasons. With `--yes` the server extracts those commits again, the oldest failure first and one at a time (OpenViking 0.5.4+). Each one takes several model calls and some minutes. The command stops at a failure that the next commit would run into as well, such as a rate limit, a used-up quota or a refused key, and after two failures in a row.
+An extraction can fail, for example when the language model behind the server has reached a limit. The server does not repeat it, and a later commit covers only its own messages. `ov-agy doctor` counts the failures of the last 7 days, and `ov-agy retry` lists them with the reasons. When the reason is the model's output limit, both name the server settings to change. With `--yes` the server extracts those commits again, the oldest failure first and one at a time (OpenViking 0.5.4+). Each one takes several model calls and some minutes. The command stops at a failure that the next commit would run into as well, such as a rate limit, a used-up quota or a refused key, and after two failures in a row.
 
 ### Importing Old Conversations
 
