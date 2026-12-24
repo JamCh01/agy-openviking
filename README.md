@@ -180,6 +180,8 @@ After each commit, OpenViking extracts memories from the new messages in the bac
 
 An extraction can fail, for example when the language model behind the server has reached a limit. The server does not repeat it, and a later commit covers only its own messages. `ov-agy doctor` counts the failures of the last 7 days, and `ov-agy retry` lists them with the reasons. When the reason is the model's output limit, both name the server settings to change. With `--yes` the server extracts those commits again, the oldest failure first and one at a time (OpenViking 0.5.4+). Each one takes several model calls and some minutes. The command stops at a failure that the next commit would run into as well, such as a rate limit, a used-up quota or a refused key, and after two failures in a row.
 
+OpenViking 0.6.0 and later can delete sessions that nobody has used for some days. It does so only on request (`ov task emit --task-type directory_expire`), never by itself. Afterwards `learned` and `forget` say that the session is gone and why that can be, `retry` finds no commit in it, and `forget --memories` can no longer tell which memories came from it. When the conversation goes on, the plugin creates the session again.
+
 ### Importing Old Conversations
 
 `ov-agy import` is for conversations of agy that the plugin has never captured, such as those from before you installed it:

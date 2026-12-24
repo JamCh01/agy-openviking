@@ -1446,6 +1446,31 @@ async fn a_server_without_the_sent_messages_is_no_success() {
     assert_eq!(t.store.session_ids(), ["agy-other", "agy-other-sub"]);
 }
 
+/// Why the server may not have what was sent, word for word as `learned` says it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_missing_session_comes_with_the_reasons() {
+    let t = Setup::new().await;
+    let sent = json!({"total_captured_turns": 39, "last_byte_offset": 9});
+    put_state(t.data(), "c1", sent);
+    let expected = format!(
+        "ov-agy forget: this machine has sent 39 messages, but http://{}/store has no session \
+         agy-c1.\n\
+         It was deleted there, by hand or by the server's cleanup of old sessions \
+         (`directory_expire`, OpenViking 0.6.0+), or it is on another server: run this again with \
+         the settings of that one.\n",
+        t.server.addr
+    );
+    for args in [
+        &["c1"][..],
+        &["c1", "--yes"],
+        &["c1", "--yes", "--memories"],
+    ] {
+        let out = t.forget(args);
+        assert_eq!(out.exit_code, 1, "{args:?}: {}", out.stdout);
+        assert_eq!(out.stderr, expected, "{args:?}");
+    }
+}
+
 /// Messages that never left the offline queue are on no server. They are gone after the first run,
 /// also when that did not reach the server, and the next one does not ask for them.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

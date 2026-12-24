@@ -56,7 +56,10 @@ that section as the GitHub release notes.
   It leaves no session on the server and writes no file.
 - `ov-agy learned <id>` shows for each commit of a conversation which memories OpenViking
   added, changed and deleted, or why it could not extract any. `--diff` adds the changed
-  lines. Without an id it takes the running conversation or lists the recent ones.
+  lines. Without an id it takes the running conversation or lists the recent ones. When the
+  server no longer has the session, it says why that can be, as `forget` does: it was deleted
+  there, by hand or by the cleanup of old sessions that OpenViking 0.6.0 can run on request
+  (`directory_expire`), or the settings name another server.
 - `ov-agy doctor` has a section on memory extraction: how many commits of the last 7 days
   OpenViking extracted memories from, how many failed and why. `extraction` in the JSON
   report has the same numbers.

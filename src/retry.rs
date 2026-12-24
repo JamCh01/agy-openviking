@@ -378,10 +378,7 @@ async fn attempt(client: &OvClient, commit: &Commit) -> Attempt {
                     message,
                     ..
                 } => Attempt::Skipped(format!("it cannot be retried: {message}")),
-                // The server answers an unknown path with the code of a missing archive.
-                ClientError::HttpStatus { message, .. }
-                    if err.is_not_found() && message != "Not Found" =>
-                {
+                _ if err.is_not_found() => {
                     Attempt::Skipped("the server does not have it any more".to_string())
                 }
                 ClientError::HttpStatus {

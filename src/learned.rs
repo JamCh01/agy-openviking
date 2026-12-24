@@ -32,10 +32,14 @@ pub async fn run(args: LearnedArgs) -> i32 {
     };
 
     let local = Local::find(&base, id);
+    let sent = local.sent();
     let sessions = match local.ask(&base).await {
         Ok(sessions) => sessions,
         Err(reason) => return failed(&reason),
     };
+    if let Some(reason) = archives::missing(&sessions, sent) {
+        return failed(&reason);
+    }
     if !sessions.iter().any(Session::exists) {
         let url = &base.base_url;
         return failed(&format!(

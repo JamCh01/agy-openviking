@@ -648,6 +648,27 @@ c1 archive_003 2d ago timeout (504)
     assert_eq!(out.stderr, expected);
 }
 
+/// The server answers the same for a session that is gone and for one that was never committed. So
+/// `retry` says only that there is no commit, also when this machine has sent messages.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_session_that_is_gone_has_no_commit() {
+    let t = Setup::new().await;
+    t.captured("gone", &json!({}));
+    t.captured("new", &json!({}));
+    t.store.session("agy-new", vec![]);
+    for id in ["gone", "new"] {
+        let out = t.retry(&[id]);
+        assert_eq!((out.exit_code, out.stdout.as_str()), (1, ""), "{id}");
+        let expected = format!(
+            "ov-agy retry: nothing was found for {id}: there is no commit of agy-{id} at \
+             http://{}/store\n",
+            t.server.addr
+        );
+        assert_eq!(out.stderr, expected);
+        assert_eq!(t.store.take_requests(), [format!("GET fs/tree agy-{id}")]);
+    }
+}
+
 /// `learned` shows a failed commit, so it also says what to do about it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn learned_ends_with_the_way_to_retry() {

@@ -74,23 +74,6 @@ impl Local {
         self.own.iter().all(Stored::is_only_a_mark)
     }
 
-    /// How many of its messages went to a server: those captured without those still queued.
-    fn sent(&self) -> usize {
-        let own = self.own.iter();
-        own.map(|found| {
-            found
-                .state
-                .total_captured_turns
-                .saturating_sub(self.unsent(&found.dir))
-        })
-        .sum()
-    }
-
-    /// The entries of its own session in the queues of a data directory.
-    fn unsent(&self, dir: &DataDir) -> usize {
-        wal::queued_for(&dir.path, &[format!("agy-{}", self.id)])
-    }
-
     /// Whether all of it is marked already.
     fn is_forgotten(&self) -> bool {
         !self.own.is_empty() && self.stored().all(|found| found.state.capture_off.is_some())
@@ -472,6 +455,7 @@ impl Memories {
 
 async fn preview(base: &ResolvedConfig, local: &Local, with_memories: bool) -> i32 {
     let queued = local.queued(base);
+    let sent = local.sent();
     let show_queue = || {
         if queued > 0 {
             let entries = plural(queued, "entry waits", "entries wait");
@@ -489,7 +473,7 @@ async fn preview(base: &ResolvedConfig, local: &Local, with_memories: bool) -> i
     };
     show_sessions(&sessions);
     show_queue();
-    if let Some(reason) = missing(&sessions, local.sent()) {
+    if let Some(reason) = archives::missing(&sessions, sent) {
         return failed(&reason);
     }
     let memories = check_memories(&sessions, false).await;
@@ -579,7 +563,7 @@ async fn delete(base: &ResolvedConfig, local: &Local, with_memories: bool) -> i3
         Ok(sessions) => sessions,
         Err(reason) => return unfinished(&reason, &names),
     };
-    if let Some(reason) = missing(&sessions, sent) {
+    if let Some(reason) = archives::missing(&sessions, sent) {
         return failed(&reason);
     }
     let there = sessions.iter().filter(|session| session.exists());
@@ -661,22 +645,6 @@ async fn delete(base: &ResolvedConfig, local: &Local, with_memories: bool) -> i3
          know which conversation that came from.",
     );
     0
-}
-
-/// Says that the server does not have what this machine has sent. Another one can have it.
-fn missing(sessions: &[Session], sent: usize) -> Option<String> {
-    if sent == 0 || sessions.iter().any(Session::exists) {
-        return None;
-    }
-    let own = &sessions[0];
-    Some(format!(
-        "this machine has sent {}, but {} has no session {}.\n\
-         It was deleted there, or it is on another server: run this again with the settings of \
-         that one.",
-        plural(sent, "message", "messages"),
-        own.client.config().base_url,
-        own.name,
-    ))
 }
 
 // ── Output ────────────────────────────────────────────────────────────────

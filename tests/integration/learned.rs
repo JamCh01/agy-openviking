@@ -521,6 +521,16 @@ impl Setup {
         write_state_in(&self.cli, id, 2 * 3600 + 1800, state);
     }
 
+    /// Puts messages of conversation `c1` into the offline queue of the CLI and returns its file.
+    fn queued(&self, messages: usize) -> PathBuf {
+        let entry = json!({"op": "add_message", "session_id": "agy-c1", "role": "user",
+            "parts": [{"type": "text", "text": "a queued turn"}], "created_at_ms": now_ms()});
+        let queue = self.cli.join("wal/scope/pending.jsonl");
+        fs::create_dir_all(queue.parent().unwrap()).unwrap();
+        fs::write(&queue, format!("{entry}\n").repeat(messages)).unwrap();
+        queue
+    }
+
     /// Every file on this machine with its text.
     pub(super) fn files(&self) -> BTreeMap<PathBuf, String> {
         let mut found = BTreeMap::new();
@@ -848,7 +858,7 @@ async fn a_server_that_does_not_answer_is_a_failure() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_conversation_without_a_session_is_not_found() {
     let t = Setup::new().await;
-    t.captured("c1", &json!({}));
+    t.captured("c1", &json!({"total_captured_turns": 0}));
     t.captured("s1", &json!({"root_conversation_id": "c1"}));
     t.store.session("agy-other", vec![]);
     for id in ["c1", "nobody"] {
@@ -882,6 +892,74 @@ Subagent s1
         t.server.addr
     );
     assert_eq!(out.stdout, expected);
+}
+
+/// Messages that this machine has sent were on the server, so it says why their session can be
+/// gone. It counts those of every product, and not those of a subagent.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_session_that_is_gone_is_explained() {
+    let t = Setup::new().await;
+    t.captured("c1", &json!({"total_captured_turns": 30}));
+    let desktop = t.home.data_dir("antigravity", "openviking");
+    write_state_in(&desktop, "c1", 3600, json!({"total_captured_turns": 9}));
+    t.captured("s1", &json!({"root_conversation_id": "c1"}));
+    let expected = format!(
+        "ov-agy learned: this machine has sent 39 messages, but http://{}/store has no session \
+         agy-c1.\n\
+         It was deleted there, by hand or by the server's cleanup of old sessions \
+         (`directory_expire`, OpenViking 0.6.0+), or it is on another server: run this again with \
+         the settings of that one.\n",
+        t.server.addr
+    );
+    for args in [&["c1"][..], &["agy-c1", "--diff"]] {
+        let out = t.learned(args);
+        assert_eq!((out.exit_code, out.stdout.as_str()), (1, ""), "{args:?}");
+        assert_eq!(out.stderr, expected, "{args:?}");
+    }
+
+    // What a subagent left is shown all the same.
+    t.store
+        .session("agy-s1", vec![Archive::without_record(DAY_MS)]);
+    let out = t.learned(&["c1"]);
+    assert_eq!((out.exit_code, out.stderr.as_str()), (0, ""));
+    let gone = format!("  no session agy-c1 at http://{}/store\n", t.server.addr);
+    assert!(out.stdout.contains(&gone), "{}", out.stdout);
+}
+
+/// Messages in the offline queue are on no server yet, so none of them is missing there.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn queued_messages_are_not_missed_on_the_server() {
+    let t = Setup::new().await;
+    t.captured("c1", &json!({"total_captured_turns": 6}));
+    for (queued, said) in [
+        (5, "this machine has sent 1 message, but "),
+        (6, "nothing was found for c1: "),
+    ] {
+        t.queued(queued);
+        let out = t.learned(&["c1"]);
+        assert_eq!((out.exit_code, out.stdout.as_str()), (1, ""), "{queued}");
+        let said = format!("ov-agy learned: {said}");
+        assert!(out.stderr.starts_with(&said), "{queued}: {}", out.stderr);
+    }
+}
+
+/// A replay can send the queue right after the server was asked. Its answer is older than these
+/// messages, so it says nothing about them. `forget` goes by the same count.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn messages_sent_after_the_question_are_not_missed() {
+    let t = Setup::new().await;
+    t.captured("c1", &json!({"total_captured_turns": 6}));
+    let nothing = "ov-agy learned: nothing was found for c1: ";
+    for (command, exit_code, said) in [("learned", 1, nothing), ("forget", 0, "")] {
+        let queue = t.queued(6);
+        let replayed = queue.clone();
+        let replay = move || fs::remove_file(replayed).unwrap();
+        t.store.meanwhile("GET sessions/agy-c1", replay);
+        let out = t.run(command, &["c1"], &[("ANTIGRAVITY_CONVERSATION_ID", "")]);
+        assert_eq!(out.exit_code, exit_code, "{command}: {}", out.stderr);
+        assert!(out.stderr.starts_with(said), "{command}: {}", out.stderr);
+        assert!(!queue.exists(), "{command}: nothing was replayed");
+    }
 }
 
 /// What is no conversation id is refused before anything is looked up with it.
