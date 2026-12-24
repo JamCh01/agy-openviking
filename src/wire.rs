@@ -633,8 +633,8 @@ pub struct ConversationState {
     /// sweep send and commit nothing of it, a queue replay drops what it had queued, and its
     /// recall names no session. The state outlives the usual 30 days while agy keeps the
     /// transcript, because resuming it without the mark would capture it from the start.
-    /// Whoever sets this holds the conversation's lock, so that no worker is halfway through
-    /// sending its turns.
+    /// Whoever sets this holds the conversation's lock and its recall lock, so that no worker is
+    /// halfway through sending its turns and no search is about to name its session.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub capture_off: Option<String>,
 }

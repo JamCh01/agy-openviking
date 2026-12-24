@@ -95,11 +95,13 @@ async fn a_replay_drops_what_the_conversation_had_queued() {
     worker("loud");
     let queue = active_wal_path(&paths.plugin_data);
     let queued = fs::read_to_string(&queue).unwrap();
-    assert_eq!(
-        queued.matches("\"agy-quiet\"").count(),
-        2,
-        "a turn and a commit wait in the queue: {queued}"
-    );
+    let of_quiet: Vec<Value> = queued
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .filter(|entry| entry["session_id"] == "agy-quiet")
+        .map(|entry| entry["op"].clone())
+        .collect();
+    assert_eq!(of_quiet, ["add_message", "commit"]);
     write_state(&paths, "quiet", json!({"capture_off": "forgotten"}));
     mock.fail_messages_503.store(false, Ordering::SeqCst);
 
