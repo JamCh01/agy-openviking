@@ -107,7 +107,7 @@ pub struct ResolvedConfig {
     /// or its older spelling `recallRewrite`.
     pub recall_rewrite: Option<Value>,
     /// `rewrite_max_bullets`, sent with a rewrite only when configured
-    /// (`recallCompressMaxBullets`).
+    /// (`recallCompressMaxBullets`). The server accepts 1 to 20.
     pub recall_rewrite_max_bullets: Option<u32>,
     pub inject_startup_memories: bool,
     pub recall_dedup_turns: u32,
@@ -704,7 +704,7 @@ impl ResolvedConfig {
             });
         let recall_rewrite_max_bullets = env_u64(env, "OPENVIKING_RECALL_COMPRESS_MAX_BULLETS")
             .or_else(|| layer_u64(&layers, &["recallCompressMaxBullets"]))
-            .map(|v| u32::try_from(v.clamp(1, 50)).unwrap_or(6));
+            .map(|v| u32::try_from(v.clamp(1, 20)).unwrap_or(6));
         let inject_startup_memories = !env_bool(env, "OPENVIKING_NO_AUTO_INJECT")
             .or_else(|| layer_bool(&layers, &["noAutoInject"]))
             .unwrap_or(false);
@@ -2331,7 +2331,8 @@ mod tests {
             &[],
         );
         assert_eq!(server.recall_rewrite, Some(Value::Bool(true)));
-        assert_eq!(server.recall_rewrite_max_bullets, Some(50));
+        // OpenViking rejects a search that asks for more than 20.
+        assert_eq!(server.recall_rewrite_max_bullets, Some(20));
         let auto = plugin_config(&serde_json::json!({"recallRewrite": "Auto"}), &[]);
         assert_eq!(auto.recall_rewrite, Some(Value::String("auto".into())));
         // agy has no local compressor.

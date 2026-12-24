@@ -214,7 +214,7 @@ printf '%s\n' "$OV_KEY" | ~/.gemini/config/plugins/openviking/scripts/ov-agy set
 | `OPENVIKING_RECALL_LIMIT` | 伺服器預設 | 明確設定的值（1–50）會依權重分配給六類程式開發來源，每類至少一項。舊版 `find` 預設取 6 項。 |
 | `OPENVIKING_RECALL_MAX_TOKENS` | 伺服器預設 | 脈絡檢索的 token 預算（64–32000）。以每個 token 4 個字元換算（未設定時以 1600 token 計），也限制回退到 `/recall` 與 `find` 時注入的長度。 |
 | `OPENVIKING_RECALL_COMPRESS` / `OPENVIKING_RECALL_REWRITE` | 關閉 | 設為 `server` 或 `auto` 啟用伺服器端改寫（設定鍵為上游使用的 `recallCompress`，或舊名 `recallRewrite`；agy 沒有本機壓縮器，因此 `client` 不會啟用改寫）。改寫一律使用長提示的檢索時限。 |
-| `OPENVIKING_RECALL_COMPRESS_MAX_BULLETS` | 伺服器預設 | 改寫的要點數上限（`1`–`50`），僅在啟用改寫時以 `rewrite_max_bullets` 送出。 |
+| `OPENVIKING_RECALL_COMPRESS_MAX_BULLETS` | 伺服器預設 | 改寫的要點數上限（`1`–`20`），僅在啟用改寫時以 `rewrite_max_bullets` 送出。 |
 | `OPENVIKING_RECALL_TIMEOUT_MS` | `3800` | `PreInvocation` 中短提示的檢索時限（`1000`–`25000`）。每個新提示都要等待檢索，因此短提示維持這個較短的時限。 |
 | `OPENVIKING_RECALL_LONG_TIMEOUT_MS` | `15000` | 長提示的檢索時限（`1000`–`25000`，不低於短提示的時限）。時限從 500 字元時的短時限線性增加到 4000 字元時的此值；一個 CJK 字元以三個字元計。伺服器需要這些時間：在正式環境的伺服器上，4000 字元以上的提示需要 4–7 秒，曾有一次達 9.4 秒。提示一律整段搜尋，因為每次測試中，截短後的查詢檢索到的記憶都不同。 |
 | `OPENVIKING_RECALL_CONTEXT_TIMEOUT_MS` | *（未設定）* | 所有提示共用的固定時限（上游名稱為 `recallContextTimeoutMs`；`1000`–`25000`，`0` 表示沿用上述規則）。任何時限都會在掛鉤 27 秒的預算耗盡前 1 秒截止。 |

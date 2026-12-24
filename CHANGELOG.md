@@ -26,6 +26,9 @@ that section as the GitHub release notes.
   looking for one.
 - The README says which agy versions fail a tool call whose `PreToolUse` hook times out:
   the CLI before 1.5.25 and the desktop app before 2.39.0, not every version.
+- `OPENVIKING_RECALL_COMPRESS_MAX_BULLETS` is limited to 20, the most OpenViking accepts. The
+  plugin allowed 50, and with rewriting on, the server rejected every search that asked for
+  more than 20 bullets.
 
 ## [0.4.1] - 2026-12-23
 

@@ -214,7 +214,7 @@ printf '%s\n' "$OV_KEY" | ~/.gemini/config/plugins/openviking/scripts/ov-agy set
 | `OPENVIKING_RECALL_LIMIT` | サーバー設定 | 明示した値（1–50）を開発用の 6 つのソースに配分し、それぞれに最低 1 枠を割り当てます。旧式の `find` の既定値は 6 件です。 |
 | `OPENVIKING_RECALL_MAX_TOKENS` | サーバー設定 | コンテキスト検索のトークン予算（64–32000）。1 トークンを 4 文字として換算し（未設定時は 1600 トークン）、`/recall` と `find` にフォールバックしたときの注入量の上限にもなります。 |
 | `OPENVIKING_RECALL_COMPRESS` / `OPENVIKING_RECALL_REWRITE` | 無効 | サーバーの書き換えを使う場合は `server` または `auto`（設定キーは上流の名前の `recallCompress`、または旧名の `recallRewrite`。agy にはローカルの圧縮機能がないため、`client` では無効のままです）。書き換えには常に長いプロンプト用の制限時間を使います。 |
-| `OPENVIKING_RECALL_COMPRESS_MAX_BULLETS` | サーバー設定 | 書き換えの箇条書きの上限（`1`–`50`）。書き換えを使う場合にのみ `rewrite_max_bullets` として送ります。 |
+| `OPENVIKING_RECALL_COMPRESS_MAX_BULLETS` | サーバー設定 | 書き換えの箇条書きの上限（`1`–`20`）。書き換えを使う場合にのみ `rewrite_max_bullets` として送ります。 |
 | `OPENVIKING_RECALL_TIMEOUT_MS` | `3800` | `PreInvocation` での短いプロンプトのリコール制限時間（`1000`–`25000`）。新しいプロンプトのたびにリコールを待つため、短いプロンプトにはこの短い制限時間を使います。 |
 | `OPENVIKING_RECALL_LONG_TIMEOUT_MS` | `15000` | 長いプロンプトのリコール制限時間（`1000`–`25000`。短いプロンプトの制限時間より短くはなりません）。制限時間は、500 文字での短い制限時間から 4000 文字でのこの値まで直線的に延びます。CJK の文字は 3 文字として数えます。サーバーにはこの時間が必要です。本番サーバーでは、4000 文字以上のプロンプトに 4–7 秒、一度は 9.4 秒かかりました。プロンプトは常に全文で検索します。短くしたクエリは、どのテストでも異なるメモリを返したためです。 |
 | `OPENVIKING_RECALL_CONTEXT_TIMEOUT_MS` | *(未設定)* | すべてのプロンプトに使う固定の制限時間（上流の名前は `recallContextTimeoutMs`。`1000`–`25000`、`0` なら上記の規則を使います）。どの制限時間も、フックの 27 秒の予算が尽きる 1 秒前に打ち切ります。 |
