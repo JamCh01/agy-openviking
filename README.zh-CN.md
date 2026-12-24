@@ -133,6 +133,7 @@ printf '%s\n' "$OV_KEY" | ~/.gemini/config/plugins/openviking/scripts/ov-agy set
 | `ov-agy setup` | 把验证过的服务地址和密钥写入 `ovcli.conf`（见上文）。 |
 | `ov-agy recall [问题]` | 按自动召回的方式搜索一次，并说明结果（见[检查召回与提取](#检查召回与提取)）。 |
 | `ov-agy learned [id]` | 显示一个对话的每次提交新增、修改、删除了哪些记忆（见[检查召回与提取](#检查召回与提取)）。 |
+| `ov-agy retry [id]` | 列出没能提取出记忆的提交；加上 `--yes` 就让服务端重新提取。 |
 | `ov-agy forget [id]` | 显示 OpenViking 保存了一个对话的哪些内容；加上 `--yes` 就删除它们（见[删除已保存的对话](#删除已保存的对话)）。 |
 | `ov-agy redact <文件>` | 输出一段文本经过凭证脱敏后的样子。 |
 | `ov-agy rule-search` | 列出适用于某个任务的团队规则（编译后的），供 `/ov-rule-search` 技能使用。 |
@@ -148,11 +149,12 @@ printf '%s\n' "$OV_KEY" | ~/.gemini/config/plugins/openviking/scripts/ov-agy set
 
 agy 的 CLI、桌面 App 和 IDE 各有一份插件数据。`doctor` 和 `status` 默认读取最近使用的那一份；在对话中运行时，读取保存该对话的那一份。用 `--host cli`、`desktop`、`ide` 或 `all` 可以指定；插件没有在该产品中运行过时，退出码是 2。
 
-`doctor` 的检查结果标为 ok/info/warn/fail，分四部分：
+`doctor` 的检查结果标为 ok/info/warn/fail，分五部分：
 
 - **插件安装**：manifest、钩子、启动器、MCP 条目、是否在 agy 中启用、其他 OpenViking 集成。
 - **配置**：来源、url 检查、隐去的密钥、Root Key 误用检查、peer、开关、代理变量、TLS 根证书。
 - **服务端**：`/health` 以及密钥对应的身份、`/ready`、`/api/v1/system/status`、试读 `viking://~/memories`、MCP `tools/list`。如果服务端就在本机，还会检查 `ov.conf` 中让它无法启动或让空闲提交保持关闭的设置，以及它的端口上有没有程序在监听。
+- **记忆提取**：最近 7 天的提交中，提取成功、失败和仍在进行的各有多少，以及失败的原因。
 - **近期活动**：最近一次注入、召回以及给出结果的路径、采集、离线队列、调试日志中的钩子错误。
 
 有检查失败时，文本报告的退出码是 1。`--json` 的退出码是 0，并带有 `ok` 字段。
@@ -174,6 +176,8 @@ agy 的 CLI、桌面 App 和 IDE 各有一份插件数据。`doctor` 和 `status
 `ov-agy recall "<问题>"` 用当前目录的配置搜索一次，方式与你在 agy 里发送这段文字时的自动召回相同。它输出实际发出的查询、每条结果的分数和来源（本项目、其他项目或共享）、舍弃了什么，以及用时。如果自动召回不会为这条消息搜索，它会说明原因。加上 `--show`，还会输出 agy 会收到的文本。召回关闭时也可以用这条命令。这次搜索不属于任何对话：不在服务端留下会话，也不写本机文件，对话中已经给过的记忆也不会被排除。
 
 每次提交之后，OpenViking 会在后台从新消息中提取记忆。`ov-agy learned <id>` 按提交列出一个对话新增、修改、删除了哪些记忆；加上 `--diff` 还会显示改动的行。不写 id 时，它取正在进行的对话；没有的话，就列出最近的对话。
+
+提取可能失败，例如服务端使用的语言模型达到了限额。服务端不会自己重做，之后的提交也只处理它自己的消息。`ov-agy doctor` 统计最近 7 天的失败次数，`ov-agy retry` 列出这些提交和失败的原因。加上 `--yes`，服务端就重新提取它们，从最早失败的开始，一次一个（需要 OpenViking 0.5.4 及以上）。每个提交要调用几次模型，花几分钟。遇到下一个提交同样会碰到的错误，例如限流、额度用完或密钥被拒绝，命令就停下；连续失败两次也会停下。
 
 ### 技能与子 Agent
 
@@ -344,7 +348,7 @@ flowchart LR
 | **`PreToolUse` 钩子** | `sh ./scripts/ov-agy hook pre-tool` | 阻止文件工具打开 `viking://` 路径。 |
 | **`Stop` 钩子与 worker** | `sh ./scripts/ov-agy hook stop` -> `ov-agy worker` | 在后台保存已完成的轮次。 |
 | **空闲补扫** | `ov-agy sweep`（由 `SessionStart` 启动） | 重放离线队列，清理旧状态。 |
-| **命令** | `scripts/ov-agy doctor` / `status` / `statusline` / `setup` / `recall` / `learned` / `forget` / `redact` / `rule-search` | 见[命令](#命令)。 |
+| **命令** | `scripts/ov-agy doctor` / `status` / `statusline` / `setup` / `recall` / `learned` / `retry` / `forget` / `redact` / `rule-search` | 见[命令](#命令)。 |
 | **子 Agent** | `agents/viking-navigator.md` | 在后台查阅 `viking://` 目录树。 |
 | **技能** | `skills/*/SKILL.md` | 见[技能与子 Agent](#技能与子-agent)。 |
 | **常驻规则** | `rules/openviking-context.md` | 告诉模型怎样使用 `viking://` 路径。 |

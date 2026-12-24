@@ -3,6 +3,7 @@
 //! The human report exits 1 when a check fails; `--json` exits 0 and carries `ok`. Both exit 2
 //! without a report when `--host` names a product that has no plugin data.
 
+use std::cmp::Reverse;
 use std::fmt::Write as _;
 use std::fs;
 use std::io::{self, Read, Seek, SeekFrom, Write as _};
@@ -10,18 +11,20 @@ use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
+use futures_util::stream::{self, StreamExt};
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue, ACCEPT, CONTENT_TYPE, LOCATION};
 use reqwest::{Client, Method};
 use serde_json::{json, Value};
 
+use crate::archives::{self, Cause, Commit, Outcome, DAYS, READS_AT_ONCE};
 use crate::cli::{DoctorArgs, HostArg};
-use crate::client::{build_ov_headers, ActorPeer};
+use crate::client::{build_ov_headers, ActorPeer, OvClient};
 use crate::config::{self, ResolvedConfig};
 use crate::data_dirs::{self, DataDir};
 use crate::wal::{self, WalStore};
 use crate::wire::{
-    DataDirReport, DoctorFinding, DoctorLevel, DoctorReport, DoctorSection, LastCaptureSnapshot,
-    LastRecallSnapshot, WalScopeReport,
+    DataDirReport, DoctorFinding, DoctorLevel, DoctorReport, DoctorSection, ExtractionReason,
+    ExtractionReport, LastCaptureSnapshot, LastRecallSnapshot, WalScopeReport,
 };
 
 /// Hook events the plugin registers; a missing one silently disables a feature.
@@ -37,6 +40,16 @@ const CORE_MCP_TOOLS: [&str; 7] = ["search", "find", "read", "list", "tree", "gr
 const MCP_PROTOCOL_VERSION: &str = "2025-03-26";
 /// The debug log tail scanned for recent errors.
 const LOG_TAIL_BYTES: u64 = 256 * 1024;
+/// The check of the extraction looks at that many conversations, the most recent ones,
+const MAX_CONVERSATIONS: usize = 50;
+/// reads that many errors, the newest ones,
+const MAX_ERRORS: usize = 20;
+/// and takes no longer than this,
+const EXTRACTION_WITHIN: Duration = Duration::from_secs(15);
+/// of which the errors get the rest.
+const COMMITS_WITHIN: Duration = Duration::from_secs(10);
+/// What the fixes say about `ov-agy retry`.
+const RETRY_DOES: &str = "lists the failed commits and can have the server extract them again";
 
 /// Runs the doctor and returns the process exit code.
 pub async fn run(args: DoctorArgs) -> i32 {
@@ -141,6 +154,7 @@ async fn build_report(args: &DoctorArgs) -> Result<DoctorReport, String> {
         root_key_warning: cfg.root_key_warning.clone(),
         ..ServerFacts::default()
     };
+    let mut extraction = None;
     if args.offline {
         f.section("Server");
         f.info("server checks skipped (--offline)", "");
@@ -148,7 +162,9 @@ async fn build_report(args: &DoctorArgs) -> Result<DoctorReport, String> {
         check_local_server(&mut f, &cfg, true);
     } else {
         let timeout = Duration::from_millis(args.timeout_ms.clamp(250, 30_000));
-        check_server(&mut f, &cfg, timeout, &mut facts).await;
+        if check_server(&mut f, &cfg, timeout, &mut facts).await {
+            extraction = check_extraction(&mut f, &cfg, &chosen).await;
+        }
     }
 
     let wal = WalStore::new(&cfg);
@@ -242,6 +258,7 @@ async fn build_report(args: &DoctorArgs) -> Result<DoctorReport, String> {
         server_user: facts.user,
         server_role: facts.role,
         server_ready: facts.ready,
+        extraction,
         installed_plugin_version: install.version,
         installed_plugin_path: install.root.map(|p| p.display().to_string()),
         ok,
@@ -1193,12 +1210,13 @@ fn classify_error(err: &reqwest::Error) -> (&'static str, &'static str) {
     }
 }
 
+/// Returns whether the server can be used.
 async fn check_server(
     f: &mut Findings,
     cfg: &ResolvedConfig,
     timeout: Duration,
     facts: &mut ServerFacts,
-) {
+) -> bool {
     f.section("Server");
     let http = match crate::client::http_client_builder(cfg)
         .connect_timeout(timeout.min(Duration::from_secs(5)))
@@ -1207,7 +1225,7 @@ async fn check_server(
         Ok(http) => http,
         Err(err) => {
             f.fail("cannot build the HTTP client", &err.to_string(), "");
-            return;
+            return false;
         }
     };
     let base = cfg.base_url.trim().trim_end_matches('/').to_string();
@@ -1225,7 +1243,7 @@ async fn check_server(
     let usable = assess_health(f, cfg, &http, &base, &health, timeout, facts).await;
     check_local_server(f, cfg, health.status.is_some());
     if !usable {
-        return;
+        return false;
     }
 
     let ready = probe(
@@ -1325,6 +1343,7 @@ async fn check_server(
     }
 
     check_mcp(f, cfg, &http, timeout, facts).await;
+    true
 }
 
 /// Harness blocks that only plugins read; `openviking-server` validates `ov.conf` strictly and
@@ -1923,6 +1942,205 @@ fn mcp_failure(f: &mut Findings, probe: &Probe, step: &str, facts: &mut ServerFa
     );
 }
 
+// ── Memory extraction ──────────────────────────────────────────────────────
+
+/// What came of the commits of the last days. The server extracts memories from them in the
+/// background, so neither a capture nor a commit tells that it fails.
+async fn check_extraction(
+    f: &mut Findings,
+    cfg: &ResolvedConfig,
+    dirs: &[DataDir],
+) -> Option<ExtractionReport> {
+    let client = archives::client(cfg).ok()?;
+    f.section("Memory extraction");
+    let start = tokio::time::Instant::now();
+    let since_ms = archives::days_ago(DAYS);
+    let mut sessions = archives::active_since(cfg, dirs, since_ms);
+    let active = sessions.len();
+    sessions.truncate(MAX_CONVERSATIONS);
+    if active > MAX_CONVERSATIONS {
+        let title = format!(
+            "looked at the {MAX_CONVERSATIONS} most recent of {active} conversations that were \
+             active in the last {DAYS} days"
+        );
+        f.info(title, "");
+    }
+
+    let until = start + archives::wait(COMMITS_WITHIN);
+    let survey = archives::survey(&client, &sessions, since_ms, Some(until)).await;
+    if survey.seen < sessions.len() {
+        let title = if survey.seen == 0 {
+            format!("the commits of the last {DAYS} days could not be looked at")
+        } else {
+            let (seen, all) = (survey.seen, sessions.len());
+            format!("looked at {seen} of {all} conversations only")
+        };
+        let too_slow = "the server did not answer in time";
+        f.warn(title, survey.problem.as_deref().unwrap_or(too_slow), "");
+    }
+
+    let of = |outcome: Outcome| {
+        let commits = survey.commits.iter();
+        commits.filter(move |commit| commit.archive.outcome == outcome)
+    };
+    let failed: Vec<&Commit> = of(Outcome::Failed).collect();
+    let until = start + archives::wait(EXTRACTION_WITHIN);
+    let ended = survey.commits.iter().rev();
+    let ended = ended.filter(|commit| commit.archive.outcome != Outcome::Running);
+    let newest_failed = ended.take_while(|commit| commit.archive.outcome == Outcome::Failed);
+    let report = ExtractionReport {
+        days: DAYS,
+        conversations: active,
+        conversations_checked: survey.seen,
+        extracted: of(Outcome::Extracted).count(),
+        failed: failed.len(),
+        running: of(Outcome::Running).count(),
+        reasons: failure_reasons(&client, &failed, until).await,
+        last_extracted_ms: of(Outcome::Extracted).filter_map(|c| c.archive.at_ms).max(),
+        failing_since_ms: newest_failed.clone().filter_map(|c| c.archive.at_ms).min(),
+    };
+    if survey.seen > 0 || sessions.is_empty() {
+        judge_extraction(f, &report, newest_failed.count());
+        if let Some(oldest) = of(Outcome::Running).next() {
+            let which = match report.running {
+                1 => "1 commit is still being extracted,".to_string(),
+                n => format!("{n} commits are still being extracted, the oldest"),
+            };
+            let age = describe_age(oldest.archive.at_ms.unwrap_or(0));
+            f.info(format!("{which} committed {age}"), "");
+        }
+    }
+    Some(report)
+}
+
+/// Why the newest of these commits failed, the most frequent reason first. An error that cannot
+/// be read until then is left out.
+async fn failure_reasons(
+    client: &OvClient,
+    failed: &[&Commit],
+    until: tokio::time::Instant,
+) -> Vec<ExtractionReason> {
+    let newest = failed.iter().rev().take(MAX_ERRORS).enumerate();
+    let reads = newest.map(|(at, commit)| async move {
+        let cause = archives::cause(client, &commit.session, &commit.archive.name).await;
+        Some((at, cause.ok()?))
+    });
+    let mut reads = stream::iter(reads).buffer_unordered(READS_AT_ONCE);
+    let mut causes: Vec<(usize, Cause)> = Vec::new();
+    let collected = async {
+        while let Some(cause) = reads.next().await {
+            causes.extend(cause);
+        }
+    };
+    drop(tokio::time::timeout_at(until, collected).await);
+
+    causes.sort_by_key(|(at, _)| *at);
+    let mut reasons: Vec<ExtractionReason> = Vec::new();
+    for (_, cause) in causes {
+        let (reason, example) = match cause {
+            Cause::Other(error) => ("other".to_string(), Some(error)),
+            cause => (cause.to_string(), None),
+        };
+        if let Some(known) = reasons.iter_mut().find(|known| known.reason == reason) {
+            known.commits += 1;
+        } else {
+            reasons.push(ExtractionReason {
+                reason,
+                commits: 1,
+                example: example.filter(|error| !error.is_empty()),
+            });
+        }
+    }
+    reasons.sort_by_key(|reason| Reverse(reason.commits));
+    reasons
+}
+
+/// Says what the numbers mean. `in_a_row` is how many commits have failed since one was extracted.
+fn judge_extraction(f: &mut Findings, report: &ExtractionReport, in_a_row: usize) {
+    let (failed, ended) = (report.failed, report.extracted + report.failed);
+    let found = format!("found in the last {DAYS} days");
+    let age = |ms: Option<u64>| describe_age(ms.unwrap_or(0));
+    if report.conversations == 0 {
+        let title = format!("no conversation was active in the last {DAYS} days");
+        f.info(title, "");
+    } else if ended == 0 {
+        if report.running == 0 {
+            f.info(format!("no commit {found}"), "");
+        }
+    } else if failed == 0 {
+        let age = age(report.last_extracted_ms);
+        let title = match ended {
+            1 => format!("the only commit {found} was extracted, {age}"),
+            n => format!("all {n} commits {found} were extracted, the newest {age}"),
+        };
+        if report.conversations_checked == report.conversations.min(MAX_CONVERSATIONS) {
+            f.ok(title);
+        } else {
+            f.info(title, "");
+        }
+    } else if in_a_row == 0 {
+        let age = age(report.last_extracted_ms);
+        f.warn(
+            format!(
+                "{failed} of {ended} commits {found} failed; the newest extraction worked, {age}"
+            ),
+            &reasons_in_lines(report),
+            &format!("`ov-agy retry` {RETRY_DOES}"),
+        );
+    } else {
+        let which = match (in_a_row, ended) {
+            (_, 1) => "the only commit".to_string(),
+            (1, _) => format!("the newest of {ended} commits"),
+            _ => format!("the newest {in_a_row} of {ended} commits"),
+        };
+        let first = if in_a_row > 1 {
+            "the first of them "
+        } else {
+            ""
+        };
+        let mut title = format!(
+            "memory extraction fails at the moment: {which} {found} failed, {first}{}",
+            age(report.failing_since_ms)
+        );
+        if failed > in_a_row {
+            let _ = write!(title, "; {failed} failed in all");
+        }
+        f.warn(
+            title,
+            &reasons_in_lines(report),
+            &format!(
+                "check the model settings of the server (`vlm` in its ov.conf) and the account \
+                 they use; once that works, `ov-agy retry` {RETRY_DOES}"
+            ),
+        );
+    }
+}
+
+/// The reasons, one in each line.
+fn reasons_in_lines(report: &ExtractionReport) -> String {
+    let mut lines = Vec::new();
+    if report.failed > MAX_ERRORS {
+        lines.push(format!("the newest {MAX_ERRORS}:"));
+    }
+    for ExtractionReason {
+        reason,
+        commits,
+        example,
+    } in &report.reasons
+    {
+        let example = example
+            .as_ref()
+            .map_or_else(String::new, |error| format!(": {error}"));
+        lines.push(format!("{commits} × {reason}{example}"));
+    }
+    let known: usize = report.reasons.iter().map(|reason| reason.commits).sum();
+    let unknown = report.failed.min(MAX_ERRORS) - known;
+    if unknown > 0 {
+        lines.push(format!("{unknown} × with an error that could not be read"));
+    }
+    lines.join("\n")
+}
+
 // ── Recent activity ────────────────────────────────────────────────────────
 
 /// What the hooks last did in one data directory, and what waits in this identity's queue there.
@@ -2293,6 +2511,38 @@ fn render(report: &DoctorReport) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// One commit reads differently from many, and a row of failures from those before it.
+    #[test]
+    fn the_newest_commits_say_whether_the_extraction_works() {
+        let ago = |hours: u64| Some(config::now_epoch_ms() - hours * 3_600_000 - 60_000);
+        let row = "the newest 2 of 8 commits failed, the first of them 5h ago; 5 failed in all";
+        for (extracted, failed, in_a_row, title) in [
+            (0, 0, 0, "no commit"),
+            (1, 0, 0, "the only commit was extracted, 2h ago"),
+            (0, 1, 1, "the only commit failed, 5h ago"),
+            (3, 1, 1, "the newest of 4 commits failed, 5h ago"),
+            (3, 5, 2, row),
+        ] {
+            let report = ExtractionReport {
+                days: DAYS,
+                conversations: 1,
+                conversations_checked: 1,
+                extracted,
+                failed,
+                running: 0,
+                reasons: Vec::new(),
+                last_extracted_ms: ago(2),
+                failing_since_ms: ago(5),
+            };
+            let mut f = Findings::default();
+            judge_extraction(&mut f, &report, in_a_row);
+            let said = f.sections[0].findings[0]
+                .title
+                .replace(" found in the last 7 days", "");
+            assert!(said.ends_with(title), "{said}");
+        }
+    }
 
     #[test]
     fn base_url_lint_catches_api_and_mcp_suffixes() {

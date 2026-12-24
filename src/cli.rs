@@ -1,5 +1,6 @@
 //! Command-line argument definitions for the `ov-agy` binary.
 
+use std::num::NonZeroUsize;
 use std::path::PathBuf;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
@@ -63,6 +64,10 @@ pub enum Command {
     /// nothing, or that its extraction failed or still runs. Changes nothing. Exits 1 when the
     /// server does not answer or has nothing of the conversation, and 2 for a wrong id.
     Learned(LearnedArgs),
+    /// Lists the commits whose extraction failed; with `--yes` the server tries them again, one
+    /// after the other. Exits 1 when one failed again or it had to stop, and 2 for wrong
+    /// arguments.
+    Retry(RetryArgs),
 }
 
 /// Lifecycle hook events invoked by `agy`.
@@ -293,4 +298,26 @@ pub struct LearnedArgs {
     /// Also shows the lines each commit added to a memory and removed from it.
     #[arg(long)]
     pub diff: bool,
+}
+
+/// Arguments for `ov-agy retry`. Without an id it takes the conversations of every agy product on
+/// this machine.
+#[derive(Args, Debug, Clone, Default)]
+pub struct RetryArgs {
+    /// Only this conversation and its subagents, as agy's id or as its session id `agy-<id>`.
+    #[arg(value_name = "CONVERSATION_ID")]
+    pub conversation_id: Option<String>,
+
+    /// How many days to look back without an id, 7 when not given.
+    #[arg(long, value_name = "N", conflicts_with = "conversation_id",
+          value_parser = clap::value_parser!(u64).range(1..=365))]
+    pub days: Option<u64>,
+
+    /// Retries at most N of them, the oldest first.
+    #[arg(long, value_name = "N")]
+    pub limit: Option<NonZeroUsize>,
+
+    /// Tries them again. Without it the command only lists them.
+    #[arg(long)]
+    pub yes: bool,
 }

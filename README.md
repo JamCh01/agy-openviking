@@ -133,6 +133,7 @@ printf '%s\n' "$OV_KEY" | ~/.gemini/config/plugins/openviking/scripts/ov-agy set
 | `ov-agy setup` | Writes a verified url and key to `ovcli.conf` (see above). |
 | `ov-agy recall [question]` | Searches as automatic recall does and explains the result (see [Checking Recall and Extraction](#checking-recall-and-extraction)). |
 | `ov-agy learned [id]` | Shows which memories each commit of a conversation added, changed or deleted (see [Checking Recall and Extraction](#checking-recall-and-extraction)). |
+| `ov-agy retry [id]` | Lists the commits whose memories could not be extracted and, with `--yes`, has the server extract them again. |
 | `ov-agy forget [id]` | Shows what OpenViking keeps of a conversation and, with `--yes`, deletes it (see [Deleting a Saved Conversation](#deleting-a-saved-conversation)). |
 | `ov-agy redact <file>` | Prints a text as credential redaction would send it. |
 | `ov-agy rule-search` | Prints the compiled team Rules that apply to a task, for the `/ov-rule-search` skill. |
@@ -148,11 +149,12 @@ From a terminal, use the launcher's full path:
 
 agy keeps separate plugin data for its CLI, desktop app and IDE. `doctor` and `status` read the data used last or, inside a conversation, the data that holds it. `--host cli`, `desktop`, `ide` or `all` chooses; for a product the plugin has not run in, the command exits 2.
 
-`doctor` reports ok/info/warn/fail findings in four sections:
+`doctor` reports ok/info/warn/fail findings in five sections:
 
 - **Plugin install**: manifest, hooks, launcher, MCP entry, enablement in agy, other OpenViking integrations.
 - **Configuration**: sources, url lint, masked key, root-key guard, peer, toggles, proxy variables, TLS roots.
 - **Server**: `/health` with the identity the key resolves to, `/ready`, `/api/v1/system/status`, a read of `viking://~/memories`, and MCP `tools/list`. For a server on this machine, also `ov.conf` settings that stop it from starting or leave idle commits off, and whether anything listens on its port.
+- **Memory extraction**: how many commits of the last 7 days OpenViking extracted memories from, how many failed and why, and how many still run.
 - **Recent activity**: last injection, recall and the path that answered it, capture, offline queues, and hook errors in the debug log.
 
 The text report exits 1 when a check fails. `--json` exits 0 and carries `ok`.
@@ -174,6 +176,8 @@ The text report exits 1 when a check fails. `--json` exits 0 and carries `ok`.
 `ov-agy recall "<question>"` searches as automatic recall would for a message with this text, with the settings of the current directory. It prints the query that was sent, each hit with its score and where it comes from (this project, another one, or shared), what was left out, and the time it took. For a message that automatic recall does not search for, it says why. `--show` adds the text agy would get. The command also works while recall is switched off. The search belongs to no conversation: it leaves no session on the server and writes no file, and memories that a conversation has already been given are not left out.
 
 After each commit, OpenViking extracts memories from the new messages in the background. `ov-agy learned <id>` shows which memories each commit of a conversation added, changed and deleted; `--diff` adds the changed lines. Without an id it takes the running conversation, or lists the recent ones.
+
+An extraction can fail, for example when the language model behind the server has reached a limit. The server does not repeat it, and a later commit covers only its own messages. `ov-agy doctor` counts the failures of the last 7 days, and `ov-agy retry` lists them with the reasons. With `--yes` the server extracts those commits again, the oldest failure first and one at a time (OpenViking 0.5.4+). Each one takes several model calls and some minutes. The command stops at a failure that the next commit would run into as well, such as a rate limit, a used-up quota or a refused key, and after two failures in a row.
 
 ### Skills and Subagent
 
@@ -344,7 +348,7 @@ flowchart LR
 | **`PreToolUse` Hook** | `sh ./scripts/ov-agy hook pre-tool` | Stops file tools from opening `viking://` paths. |
 | **`Stop` Hook & Worker** | `sh ./scripts/ov-agy hook stop` -> `ov-agy worker` | Saves finished turns in the background. |
 | **Idle Sweep** | `ov-agy sweep` (started by `SessionStart`) | Replays offline queues and retires old state. |
-| **Commands** | `scripts/ov-agy doctor` / `status` / `statusline` / `setup` / `recall` / `learned` / `forget` / `redact` / `rule-search` | See [Commands](#commands). |
+| **Commands** | `scripts/ov-agy doctor` / `status` / `statusline` / `setup` / `recall` / `learned` / `retry` / `forget` / `redact` / `rule-search` | See [Commands](#commands). |
 | **Subagent** | `agents/viking-navigator.md` | Explores `viking://` trees in the background. |
 | **Skills** | `skills/*/SKILL.md` | See [Skills and Subagent](#skills-and-subagent). |
 | **Always-On Rule** | `rules/openviking-context.md` | Tells the model how to work with `viking://` paths. |

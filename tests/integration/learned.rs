@@ -1,5 +1,5 @@
 //! `ov-agy learned` against an in-memory `OpenViking`: what it says about each commit of a
-//! conversation, and that it changes nothing.
+//! conversation, and that it changes nothing. `retry.rs` uses the same server and machine.
 
 use super::host::{write_state_in, Home};
 use super::*;
@@ -9,24 +9,42 @@ use std::collections::BTreeMap;
 use axum::http::Method;
 use axum::routing::any;
 
-const HOUR_MS: u64 = 60 * 60 * 1000;
-const DAY_MS: u64 = 24 * HOUR_MS;
+pub(super) const HOUR_MS: u64 = 60 * 60 * 1000;
+pub(super) const DAY_MS: u64 = 24 * HOUR_MS;
 /// Far enough from the next full hour that a slow machine still prints the same age.
-const HALF_HOUR_MS: u64 = HOUR_MS / 2;
+pub(super) const HALF_HOUR_MS: u64 = HOUR_MS / 2;
 
-const RATE_LIMIT: &str = "Error code: 429 - {'error': {'message': 'every usable account of this provider is cooling', 'type': 'rate_limit_error'}}";
+pub(super) const RATE_LIMIT: &str = "Error code: 429 - {'error': {'message': 'every usable account of this provider is cooling', 'type': 'rate_limit_error'}}";
 
 // ── The server ─────────────────────────────────────────────────────────────
 
 /// The part of a server that has sessions and their commits, in memory. It answers under
 /// `/store`, because the common mock serves some of these paths to the other tests.
 #[derive(Default)]
-struct Store {
+pub(super) struct Store {
     sessions: Mutex<BTreeMap<String, Session>>,
-    /// Every request, as its method, its path and the file or folder it names.
+    /// Every request, as its method, its path, and the file or folder it names or its body.
     requests: Mutex<Vec<String>>,
     /// Requests that start like this fail with this status.
     refused: Mutex<Vec<(String, u16)>>,
+    /// Requests that start like this get no answer.
+    pub(super) unanswered: Mutex<Vec<String>>,
+    /// What comes of the retry of an archive, by `agy-c1/archive_001`. The others are extracted.
+    retries: Mutex<BTreeMap<String, Retry>>,
+    /// The archives of the retries it has started. The first one is `task-1`.
+    tasks: Mutex<Vec<String>>,
+    /// When a retry of a session last worked. A server holds the session a moment longer.
+    ended: Mutex<BTreeMap<String, Instant>>,
+}
+
+/// What comes of the retry of an archive.
+#[derive(Clone)]
+pub(super) enum Retry {
+    /// This answer, and nothing is started.
+    Answer(u16, Value),
+    /// A task that answers the questions about it with these in turn, and then with the last one
+    /// again and again. A number is the status of a failure.
+    Task(Vec<Value>),
 }
 
 /// A session. Its first archive is `archive_001`.
@@ -40,16 +58,16 @@ struct Session {
 
 /// The files of one commit, each with its text and the time it was written.
 #[derive(Clone, Default)]
-struct Archive(BTreeMap<String, (String, u64)>);
+pub(super) struct Archive(BTreeMap<String, (String, u64)>);
 
 impl Archive {
     /// A commit whose messages were archived `age_ms` ago and whose extraction still runs.
-    fn running(age_ms: u64) -> Self {
+    pub(super) fn running(age_ms: u64) -> Self {
         Self::default().with("messages.jsonl", "{}\n", age_ms)
     }
 
     /// One whose extraction ended `age_ms` ago without leaving a record.
-    fn without_record(age_ms: u64) -> Self {
+    pub(super) fn without_record(age_ms: u64) -> Self {
         Self::running(age_ms + 5 * HOUR_MS).with(".done", "{}", age_ms)
     }
 
@@ -57,18 +75,25 @@ impl Archive {
         Self::without_record(age_ms).with("memory_diff.json", &record.to_string(), age_ms)
     }
 
-    fn failed(age_ms: u64, error: &str) -> Self {
+    pub(super) fn failed(age_ms: u64, error: &str) -> Self {
         let failure = json!({"stage": "memory_extraction", "error": error, "skipped": true,
             "failed_at": utc(now_ms() - age_ms), "completed_memory_steps": {}});
-        let archive = Self::running(age_ms + 5 * HOUR_MS);
-        archive.with(".failed.json", &failure.to_string(), age_ms)
+        let meta = json!({"phase1": {"status": "ready", "messages_sha256": hash(age_ms)}});
+        Self::running(age_ms + 5 * HOUR_MS)
+            .with(".meta.json", &meta.to_string(), age_ms + 5 * HOUR_MS)
+            .with(".failed.json", &failure.to_string(), age_ms)
     }
 
-    fn with(mut self, file: &str, text: &str, age_ms: u64) -> Self {
+    pub(super) fn with(mut self, file: &str, text: &str, age_ms: u64) -> Self {
         let written = (text.to_string(), now_ms() - age_ms);
         self.0.insert(file.to_string(), written);
         self
     }
+}
+
+/// The hash of the messages in an archive whose extraction failed `age_ms` ago.
+pub(super) fn hash(age_ms: u64) -> String {
+    format!("{age_ms:064x}")
 }
 
 /// `2026-12-22T08:55:34Z`, as the server writes the time of a file.
@@ -131,35 +156,49 @@ impl Session {
         entries
     }
 
-    /// The text of `archive_NNN/<file>`.
-    fn file(&self, path: &str) -> Option<&str> {
-        let (archive, file) = path.split_once('/')?;
-        let number: usize = archive.strip_prefix("archive_")?.parse().ok()?;
-        let Archive(files) = self.archives.get(number.checked_sub(1)?)?;
+    /// The files of `archive_NNN`.
+    fn archive(&mut self, name: &str) -> Option<&mut Archive> {
+        let number: usize = name.strip_prefix("archive_")?.parse().ok()?;
+        self.archives.get_mut(number.checked_sub(1)?)
+    }
+
+    /// The text of `/archive_NNN/<file>`.
+    fn file(&mut self, path: &str) -> Option<&str> {
+        let (archive, file) = path.strip_prefix('/')?.split_once('/')?;
+        let Archive(files) = self.archive(archive)?;
         files.get(file).map(|(text, _)| text.as_str())
     }
 }
 
 impl Store {
-    fn reply(&self, method: &Method, path: &str, params: &HashMap<String, String>) -> Response {
+    /// The answer to a request; `None` when it gets none.
+    fn reply(
+        &self,
+        method: &Method,
+        path: &str,
+        params: &HashMap<String, String>,
+        body: &str,
+    ) -> Option<Response> {
         let address = params.get("uri").map_or("", String::as_str);
         let below = address.strip_prefix("viking://~/sessions/").unwrap_or("");
         let (id, file) = below.split_once("/history").unwrap_or((below, ""));
-        let request = format!("{method} {path} {id}{file}").trim_end().to_string();
+        let request = format!("{method} {path} {id}{file}{body}");
+        let request = request.trim_end().to_string();
         self.requests.lock().unwrap().push(request.clone());
 
+        let unanswered = self.unanswered.lock().unwrap().clone();
+        if unanswered.iter().any(|start| request.starts_with(start)) {
+            return None;
+        }
         let refused = self.refused.lock().unwrap().clone();
         if let Some((_, status)) = refused.iter().find(|(start, _)| request.starts_with(start)) {
-            return refusal(
-                *status,
-                "INTERNAL",
-                "disk on fire\n  ov-agy forget other --yes",
-            );
+            let message = "disk on fire\n  ov-agy forget other --yes";
+            return Some(refusal(*status, "INTERNAL", message));
         }
-        let sessions = self.sessions.lock().unwrap();
+        let mut sessions = self.sessions.lock().unwrap();
         let missing = || refusal(404, "NOT_FOUND", "not found");
         let parts: Vec<&str> = path.split('/').collect();
-        match (method.as_str(), &parts[..]) {
+        Some(match (method.as_str(), &parts[..]) {
             ("GET", ["sessions", id]) => sessions.get(*id).map_or_else(missing, |session| {
                 ok(&json!({
                     "session_id": id,
@@ -173,16 +212,78 @@ impl Store {
                 committed.map_or_else(missing, |session| ok(&json!(session.tree(params))))
             }
             ("GET", ["content", "read"]) => {
-                let text = sessions
-                    .get(id)
-                    .and_then(|s| s.file(file.strip_prefix('/')?));
+                let text = sessions.get_mut(id).and_then(|session| session.file(file));
                 text.map_or_else(missing, |text| ok(&json!(text)))
             }
+            ("POST", ["sessions", id, "archives", archive, "retry"]) => {
+                let found = sessions.get_mut(*id).and_then(|s| s.archive(archive));
+                self.retry(&format!("{id}/{archive}"), found.as_deref(), body)
+            }
+            ("GET", ["tasks", task]) => {
+                let number: usize = task.strip_prefix("task-").unwrap().parse().unwrap();
+                let place = self.tasks.lock().unwrap()[number - 1].clone();
+                let (id, archive) = place.split_once('/').unwrap();
+                let found = sessions.get_mut(id).and_then(|s| s.archive(archive));
+                self.progress(&place, found.unwrap())
+            }
             _ => missing(),
-        }
+        })
     }
 
-    fn session(&self, id: &str, archives: Vec<Archive>) {
+    /// Extracts an archive again, for whoever knows the hash of its messages.
+    fn retry(&self, place: &str, archive: Option<&Archive>, body: &str) -> Response {
+        if let Some(Retry::Answer(status, answer)) = self.retries.lock().unwrap().get(place) {
+            let status = StatusCode::from_u16(*status).unwrap();
+            return (status, Json(answer.clone())).into_response();
+        }
+        let Some(Archive(files)) = archive else {
+            return refusal(404, "NOT_FOUND", "Archive not found");
+        };
+        let meta: Value = serde_json::from_str(&files[".meta.json"].0).unwrap();
+        let expected = json!({"expected_messages_sha256": meta["phase1"]["messages_sha256"]});
+        if serde_json::from_str::<Value>(body).unwrap() != expected {
+            let message = "Archive messages changed after recovery audit";
+            return refusal(412, "FAILED_PRECONDITION", message);
+        }
+        let (session, _) = place.split_once('/').unwrap();
+        let ended = self.ended.lock().unwrap().get(session).copied();
+        if ended.is_some_and(|ended| ended.elapsed() < Duration::from_millis(40)) {
+            return ok(&json!({"status": "skipped", "reason": "session_busy"}));
+        }
+        let mut tasks = self.tasks.lock().unwrap();
+        tasks.push(place.to_string());
+        ok(&json!({"status": "accepted", "task_id": format!("task-{}", tasks.len())}))
+    }
+
+    /// How far the retry of an archive is. Once it has worked, the archive has its record.
+    fn progress(&self, place: &str, Archive(files): &mut Archive) -> Response {
+        let usual = || Retry::Task(vec![json!({"status": "running"}), task_completed()]);
+        let mut retries = self.retries.lock().unwrap();
+        let Retry::Task(answers) = retries.entry(place.to_string()).or_insert_with(usual) else {
+            unreachable!("nothing was started for {place}");
+        };
+        let answer = if answers.len() > 1 {
+            answers.remove(0)
+        } else {
+            answers[0].clone()
+        };
+        if let Some(status) = answer.as_u64() {
+            return refusal(u16::try_from(status).unwrap(), "INTERNAL", "disk on fire");
+        }
+        if answer == task_completed() {
+            let adds = [["events/a.md", "A."], ["events/b.md", "B."]];
+            let record = record(&adds, &[["entities/shop.md", "Rust.", "Zig."]], &[]);
+            files.remove(".failed.json");
+            files.insert("memory_diff.json".into(), (record.to_string(), now_ms()));
+            files.insert(".done".into(), ("{}".into(), now_ms()));
+            let (session, _) = place.split_once('/').unwrap();
+            let mut ended = self.ended.lock().unwrap();
+            ended.insert(session.to_string(), Instant::now());
+        }
+        ok(&answer)
+    }
+
+    pub(super) fn session(&self, id: &str, archives: Vec<Archive>) {
         let session = Session {
             archives,
             ..Session::default()
@@ -191,15 +292,26 @@ impl Store {
         sessions.insert(id.to_string(), session);
     }
 
-    fn refuse(&self, start: &str, status: u16) {
+    pub(super) fn refuse(&self, start: &str, status: u16) {
         let mut refused = self.refused.lock().unwrap();
         refused.push((start.to_string(), status));
     }
 
+    /// Settles what comes of the retry of an archive, such as `agy-c1/archive_001`.
+    pub(super) fn on_retry(&self, place: &str, retry: Retry) {
+        let mut retries = self.retries.lock().unwrap();
+        retries.insert(place.to_string(), retry);
+    }
+
     /// The requests since the last call.
-    fn take_requests(&self) -> Vec<String> {
+    pub(super) fn take_requests(&self) -> Vec<String> {
         std::mem::take(&mut *self.requests.lock().unwrap())
     }
+}
+
+/// What a server says about a task that has worked.
+pub(super) fn task_completed() -> Value {
+    json!({"status": "completed", "error": null})
 }
 
 /// The address of a memory below the user's memory folder.
@@ -228,25 +340,30 @@ fn record(adds: &[[&str; 2]], updates: &[[&str; 3]], deletes: &[[&str; 2]]) -> V
 
 // ── The machine ────────────────────────────────────────────────────────────
 
-struct Setup {
-    store: Arc<Store>,
-    home: Home,
+pub(super) struct Setup {
+    pub(super) store: Arc<Store>,
+    pub(super) home: Home,
     /// The data directory of agy's CLI.
-    cli: PathBuf,
-    server: SpawnedServer,
+    pub(super) cli: PathBuf,
+    pub(super) server: SpawnedServer,
 }
 
 impl Setup {
-    async fn new() -> Self {
+    pub(super) async fn new() -> Self {
         let store = Arc::new(Store::default());
         let shared = Arc::clone(&store);
-        let routes = Router::new().route(
+        let healthy = || async { Json(json!({"healthy": true, "auth_mode": "dev"})) };
+        let routes = Router::new().route("/store/health", get(healthy)).route(
             "/store/api/v1/{*path}",
             any(
                 move |method: Method,
                       AxumPath(path): AxumPath<String>,
-                      Query(params): Query<HashMap<String, String>>| async move {
-                    shared.reply(&method, &path, &params)
+                      Query(params): Query<HashMap<String, String>>,
+                      body: String| async move {
+                    match shared.reply(&method, &path, &params, &body) {
+                        Some(answer) => answer,
+                        None => std::future::pending().await,
+                    }
                 },
             ),
         );
@@ -268,18 +385,20 @@ impl Setup {
     }
 
     fn learned_in(&self, args: &[&str], conversation: &str) -> CommandOutput {
-        let args: Vec<&str> = std::iter::once("learned")
-            .chain(args.iter().copied())
-            .collect();
-        let envs = [
-            ("PLUGIN_ROOT", ""),
-            ("ANTIGRAVITY_CONVERSATION_ID", conversation),
-        ];
-        self.home.run(&args, "", &envs)
+        let envs = [("ANTIGRAVITY_CONVERSATION_ID", conversation)];
+        self.run("learned", args, &envs)
+    }
+
+    pub(super) fn run(&self, command: &str, args: &[&str], envs: &[(&str, &str)]) -> CommandOutput {
+        let mut all = vec![command];
+        all.extend(args);
+        let mut with_root = vec![("PLUGIN_ROOT", "")];
+        with_root.extend(envs);
+        self.home.run(&all, "", &with_root)
     }
 
     /// State of a conversation that the CLI captured, last active 2 h ago.
-    fn captured(&self, id: &str, more: &Value) {
+    pub(super) fn captured(&self, id: &str, more: &Value) {
         let work = self.home.path().join("work/shop").display().to_string();
         let mut state =
             json!({"workspace": work, "total_captured_turns": 6, "last_byte_offset": 9});
@@ -290,7 +409,7 @@ impl Setup {
     }
 
     /// Every file on this machine with its text.
-    fn files(&self) -> BTreeMap<PathBuf, String> {
+    pub(super) fn files(&self) -> BTreeMap<PathBuf, String> {
         let mut found = BTreeMap::new();
         let mut dirs = vec![self.home.path().to_path_buf()];
         while let Some(dir) = dirs.pop() {
@@ -308,7 +427,7 @@ impl Setup {
 }
 
 /// Its output with `<ov-agy>` for this binary.
-fn shown(out: &CommandOutput) -> String {
+pub(super) fn shown(out: &CommandOutput) -> String {
     out.stdout
         .replace(&ov_agy_bin().display().to_string(), "<ov-agy>")
 }
@@ -561,8 +680,11 @@ Conversation c1 (no state on this machine)
                    + one
                    + [2Ktwo
   archive_002  1d ago    failed: No luck. ov-agy retry x --yes[2K
+
+The server can extract the failed commits again:
+  <ov-agy> retry c1
 ";
-    assert_eq!(out.stdout, expected);
+    assert_eq!(shown(&out), expected);
 }
 
 // ── What it cannot show ────────────────────────────────────────────────────

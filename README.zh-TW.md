@@ -133,6 +133,7 @@ printf '%s\n' "$OV_KEY" | ~/.gemini/config/plugins/openviking/scripts/ov-agy set
 | `ov-agy setup` | 將驗證過的網址和金鑰寫入 `ovcli.conf`（見上文）。 |
 | `ov-agy recall [問題]` | 依自動檢索的方式搜尋一次，並說明結果（見[檢查檢索與萃取](#檢查檢索與萃取)）。 |
 | `ov-agy learned [id]` | 顯示一個對話的每次提交新增、修改、刪除了哪些記憶（見[檢查檢索與萃取](#檢查檢索與萃取)）。 |
+| `ov-agy retry [id]` | 列出沒能萃取出記憶的提交；加上 `--yes` 就讓伺服器重新萃取。 |
 | `ov-agy forget [id]` | 顯示 OpenViking 儲存了一個對話的哪些內容；加上 `--yes` 就刪除它們（見[刪除已儲存的對話](#刪除已儲存的對話)）。 |
 | `ov-agy redact <檔案>` | 輸出一段文字經過憑證遮罩後的樣子。 |
 | `ov-agy rule-search` | 列出適用於某個任務的團隊規範（編譯後的），供 `/ov-rule-search` 技能使用。 |
@@ -148,11 +149,12 @@ printf '%s\n' "$OV_KEY" | ~/.gemini/config/plugins/openviking/scripts/ov-agy set
 
 agy 的 CLI、桌面 App 和 IDE 各有一份外掛資料。`doctor` 和 `status` 預設讀取最近使用的那一份；在對話中執行時，讀取保存該對話的那一份。用 `--host cli`、`desktop`、`ide` 或 `all` 可以指定；外掛沒有在該產品中執行過時，結束代碼是 2。
 
-`doctor` 的檢查結果標示為 ok/info/warn/fail，分為四個部分：
+`doctor` 的檢查結果標示為 ok/info/warn/fail，分為五個部分：
 
 - **外掛安裝**：manifest、掛鉤、啟動器、MCP 項目、是否在 agy 中啟用、其他 OpenViking 整合。
 - **設定**：來源、網址格式檢查、遮蔽後的金鑰、root key 誤用檢查、peer、開關、代理伺服器變數、TLS 根憑證。
 - **伺服器**：`/health` 以及金鑰對應的身分、`/ready`、`/api/v1/system/status`、試讀 `viking://~/memories`、MCP `tools/list`。如果伺服器就在本機，還會檢查 `ov.conf` 中讓它無法啟動或讓閒置提交維持停用的設定，以及它的連接埠上有沒有程式在監聽。
+- **記憶萃取**：最近 7 天的提交中，萃取成功、失敗和仍在進行的各有多少，以及失敗的原因。
 - **近期活動**：最近一次注入、檢索以及提供結果的路徑、擷取、離線佇列、除錯日誌中的掛鉤錯誤。
 
 有檢查失敗時，文字報告的結束代碼是 1。`--json` 的結束代碼是 0，並帶有 `ok` 欄位。
@@ -174,6 +176,8 @@ agy 的 CLI、桌面 App 和 IDE 各有一份外掛資料。`doctor` 和 `status
 `ov-agy recall "<問題>"` 以目前目錄的設定搜尋一次，方式與你在 agy 裡送出這段文字時的自動檢索相同。它會輸出實際送出的查詢、每筆結果的分數和來源（本專案、其他專案或共用）、捨棄了什麼，以及花費的時間。如果自動檢索不會為這則訊息搜尋，它會說明原因。加上 `--show`，還會輸出 agy 會收到的文字。檢索關閉時也可以用這個指令。這次搜尋不屬於任何對話：不在伺服器留下工作階段，也不寫入本機檔案，對話中已經提供過的記憶也不會被排除。
 
 每次提交之後，OpenViking 會在背景從新訊息中萃取記憶。`ov-agy learned <id>` 按提交列出一個對話新增、修改、刪除了哪些記憶；加上 `--diff` 還會顯示變更的行。不寫 id 時，它取正在進行的對話；沒有的話，就列出最近的對話。
+
+萃取可能失敗，例如伺服器使用的語言模型達到了限額。伺服器不會自己重做，之後的提交也只處理它自己的訊息。`ov-agy doctor` 統計最近 7 天的失敗次數，`ov-agy retry` 列出這些提交和失敗的原因。加上 `--yes`，伺服器就重新萃取它們，從最早失敗的開始，一次一個（需要 OpenViking 0.5.4 以上）。每個提交要呼叫幾次模型，花幾分鐘。遇到下一個提交同樣會碰到的錯誤，例如限流、額度用完或金鑰被拒絕，指令就停下；連續失敗兩次也會停下。
 
 ### 技能與子代理
 
@@ -344,7 +348,7 @@ flowchart LR
 | **`PreToolUse` 掛鉤** | `sh ./scripts/ov-agy hook pre-tool` | 阻止檔案工具開啟 `viking://` 路徑。 |
 | **`Stop` 掛鉤與 worker** | `sh ./scripts/ov-agy hook stop` -> `ov-agy worker` | 在背景儲存已完成的輪次。 |
 | **閒置補掃** | `ov-agy sweep`（由 `SessionStart` 啟動） | 重播離線佇列，清除舊狀態。 |
-| **指令** | `scripts/ov-agy doctor` / `status` / `statusline` / `setup` / `recall` / `learned` / `forget` / `redact` / `rule-search` | 見[指令](#指令)。 |
+| **指令** | `scripts/ov-agy doctor` / `status` / `statusline` / `setup` / `recall` / `learned` / `retry` / `forget` / `redact` / `rule-search` | 見[指令](#指令)。 |
 | **子代理** | `agents/viking-navigator.md` | 在背景查閱 `viking://` 目錄樹。 |
 | **技能** | `skills/*/SKILL.md` | 見[技能與子代理](#技能與子代理)。 |
 | **常駐規則** | `rules/openviking-context.md` | 告訴模型如何使用 `viking://` 路徑。 |

@@ -11,7 +11,7 @@ use crate::archives::{
 use crate::cli::LearnedArgs;
 use crate::config::ResolvedConfig;
 use crate::doctor::describe_age;
-use crate::output::{self, line, plural, MAX_ADDRESSES};
+use crate::output::{self, line, plural, program, MAX_ADDRESSES};
 use crate::wire::OvMemoryDiff;
 
 /// Why the failed commits failed, by session and archive.
@@ -65,6 +65,11 @@ pub async fn run(args: LearnedArgs) -> i32 {
             line("  no commit yet");
         }
         show(session, &causes, args.diff);
+    }
+    if !causes.is_empty() && !archives::switched_off(&base).contains(&sessions[0].name) {
+        line("");
+        line("The server can extract the failed commits again:");
+        line(&format!("  {} retry {id}", program()));
     }
     0
 }
@@ -136,7 +141,10 @@ fn below(indent: usize, text: &str) {
 fn ending(archive: &Archive, cause: Option<&Cause>) -> String {
     match archive.outcome {
         Outcome::Running => "still running".to_string(),
-        Outcome::Extracted => done(archive.record.as_ref()),
+        Outcome::Extracted => match &archive.record {
+            Some(record) => summary(record),
+            None => "ended, but the server kept no record of what it did".to_string(),
+        },
         Outcome::Failed => {
             let cause = cause.map(Cause::to_string).unwrap_or_default();
             // The server keeps what an extraction did before it failed.
@@ -152,11 +160,9 @@ fn ending(archive: &Archive, cause: Option<&Cause>) -> String {
     }
 }
 
-/// What an extraction that worked did to the memories, in one line.
-fn done(record: Option<&OvMemoryDiff>) -> String {
-    let Some(record) = record else {
-        return "ended, but the server kept no record of what it did".to_string();
-    };
+/// What an extraction that worked did to the memories: `3 added, 1 changed` or `nothing new`.
+#[must_use]
+pub fn summary(record: &OvMemoryDiff) -> String {
     let counts = counts(&changes(record));
     if counts.is_empty() {
         "nothing new".to_string()
