@@ -287,7 +287,7 @@ agy 的 CLI、桌面 App 和 IDE 各有一份插件数据。`doctor` 和 `status
 | `OPENVIKING_SKILL_CATALOG` | `true` | 在启动块中包含 `<available-skills>` 技能清单。 |
 | `OPENVIKING_SKILL_CATALOG_TOKEN_BUDGET` | `1200` | 技能清单的 token 预算；描述放不下时只保留名称。 |
 | `OPENVIKING_SESSION_START_TIMEOUT_MS` | `10000` | 构建启动块的时间预算（`1000`–`28000`），在钩子 30 秒的时限之内。服务端较慢时可调大此值，否则画像会被跳过。 |
-| `OPENVIKING_SESSION_START_MAX_BYTES` | `9500` | 启动块的 UTF-8 字节上限。画像、记忆索引和技能清单的 token 预算会按约 4 字节/token 缩小到上限以内，记忆很多时索引会截短并附“+N more”；估算仍超出时才先舍弃记忆索引，再舍弃技能清单。 |
+| `OPENVIKING_SESSION_START_MAX_BYTES` | `9500` | 启动块的 UTF-8 字节上限。画像、记忆索引和技能清单的 token 预算会按约 4 字节/token 缩小到上限以内，记忆很多时索引会截短并附“+N more”。只有画像占满了空间，才会省去记忆索引；还不够，再省去技能清单。 |
 | `OPENVIKING_RECALL_DEDUP_TURNS` | `5` | 服务端在多少轮之内不重复给出同一条记忆（`0`–`20`）。 |
 | `OPENVIKING_SCORE_THRESHOLD` | `0.35` | 召回条目的最低相关性分数（`0.0`–`1.0`）。 |
 | `OPENVIKING_MIN_QUERY_LENGTH` | `3` | 提示少于这么多字符时不触发召回（`1`–`64`）。 |

@@ -287,7 +287,7 @@ agy 的 CLI、桌面 App 和 IDE 各有一份外掛資料。`doctor` 和 `status
 | `OPENVIKING_SKILL_CATALOG` | `true` | 在啟動區塊中包含 `<available-skills>` 技能清單。 |
 | `OPENVIKING_SKILL_CATALOG_TOKEN_BUDGET` | `1200` | 技能清單的 token 預算；描述放不下時只列名稱。 |
 | `OPENVIKING_SESSION_START_TIMEOUT_MS` | `10000` | 建立啟動區塊的時間預算（`1000`–`28000`），須在掛鉤的 30 秒時限內。伺服器較慢時可調高此值，以免使用者與專案設定檔被略過。 |
-| `OPENVIKING_SESSION_START_MAX_BYTES` | `9500` | 啟動區塊的 UTF-8 位元組上限。設定檔、記憶索引與技能清單的 token 預算會依約 4 位元組/token 縮小到上限以內，記憶很多時索引會截短並附「+N more」；估算仍超出時才先捨棄記憶索引，再捨棄技能清單。 |
+| `OPENVIKING_SESSION_START_MAX_BYTES` | `9500` | 啟動區塊的 UTF-8 位元組上限。設定檔、記憶索引與技能清單的 token 預算會依約 4 位元組/token 縮小到上限以內，記憶很多時索引會截短並附「+N more」。只有設定檔占滿了空間，才會省去記憶索引；還不夠，再省去技能清單。 |
 | `OPENVIKING_RECALL_DEDUP_TURNS` | `5` | 伺服器在多少輪之內不重複提供同一則記憶（`0`–`20`）。 |
 | `OPENVIKING_SCORE_THRESHOLD` | `0.35` | 檢索項目的最低相關性分數（`0.0`–`1.0`）。 |
 | `OPENVIKING_MIN_QUERY_LENGTH` | `3` | 提示少於這麼多字元時不觸發檢索（`1`–`64`）。 |
