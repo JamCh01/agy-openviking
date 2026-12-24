@@ -12,6 +12,7 @@ name = "ov-agy"
 path = "src/main.rs"
 
 [dependencies]
+aho-corasick = "1"
 anyhow = "1"
 clap = { version = "4.5", features = ["derive"] }
 dirs = "5"

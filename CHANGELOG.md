@@ -57,6 +57,17 @@ that section as the GitHub release notes.
   reconnect no longer costs the OpenViking tools. After a workspace change it ended the MCP
   proxy, and after an expired session every later request failed. The next request now
   tries again.
+- With `redactSecrets` on, a credential goes whole when it starts with another one or overlaps
+  it. A recall query, a rule search or a replayed turn could still send the rest of it, as in
+  `[REDACTED:password]-prod-77`.
+- Turns that were queued before `redactSecrets` was switched on lose all their credentials on
+  replay. A password that one queued message states stayed in the others, and so did what was
+  typed at a password prompt.
+- A token that is the user name in a URL or in `curl -u` leaves `[REDACTED:github-token]`. It
+  left a broken marker, `[REDACTED:[REDACTED]]`, and "github-token" was then removed as a
+  password from the rest of the batch.
+- The time to redact a text grows with its size, and no longer with the square of the number
+  of different secrets in it.
 
 ## [0.4.1] - 2026-12-23
 

@@ -284,9 +284,7 @@ impl WalStore {
         let mut replayed = 0usize;
         let mut first_unsent_idx: Option<usize> = None;
         let now = config::now_epoch_ms();
-        // Entries an older build queued were never redacted; what stays unsent is written back
-        // redacted.
-        let redactor = Redactor::new(client.config());
+        redact_entries(client.config(), &mut parsed_entries);
 
         for (idx, entry) in parsed_entries.iter_mut().enumerate() {
             // A queue that outlives `OPENVIKING_PENDING_TTL_DAYS` no longer describes the
@@ -295,7 +293,6 @@ impl WalStore {
                 dropped += 1;
                 continue;
             }
-            redactor.redact_parts(&mut entry.parts);
             let send_res = match entry.op {
                 WalOp::AddMessage => {
                     let req = OvAddMessageRequest {
@@ -426,6 +423,31 @@ impl WalStore {
     }
 }
 
+/// Redacts queued entries. Those of an older build or of a time with redaction off still hold
+/// their credentials, and what one of them reveals also goes from the others of its conversation,
+/// as in a capture. All of them at once, since what is not sent now goes back to the queue without
+/// the entries that revealed something.
+fn redact_entries(cfg: &ResolvedConfig, entries: &mut [WalEntry]) {
+    // Of each conversation: whether its last output asks for a password. The model answers it in
+    // its next message; one of the user ends the wait.
+    let mut prompts: HashMap<String, bool> = HashMap::new();
+    let mut redactors: HashMap<String, Redactor> = HashMap::new();
+    for entry in entries.iter() {
+        let prompt_open = prompts.entry(entry.session_id.clone()).or_default();
+        *prompt_open &= entry.role.as_deref() != Some("user");
+        redactors
+            .entry(entry.session_id.clone())
+            .or_insert_with(|| Redactor::new(cfg))
+            .learn_parts(&entry.parts, prompt_open);
+    }
+    prompts.clear();
+    for entry in entries {
+        let prompt_open = prompts.entry(entry.session_id.clone()).or_default();
+        *prompt_open &= entry.role.as_deref() != Some("user");
+        redactors[&entry.session_id].redact_parts(&mut entry.parts, prompt_open);
+    }
+}
+
 fn enforce_byte_cap(lines: Vec<String>, max_bytes: usize) -> Vec<String> {
     let total: usize = lines.iter().map(|l| l.len() + 1).sum();
     if total <= max_bytes {
@@ -450,6 +472,8 @@ fn enforce_byte_cap(lines: Vec<String>, max_bytes: usize) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
+
+    use serde_json::{json, Value};
 
     use super::*;
 
@@ -494,5 +518,63 @@ mod tests {
         assert_eq!(WalStore::new(&same).stats().entry_count, 1);
         assert_eq!(WalStore::new(&other_key).stats().entry_count, 0);
         assert_eq!(WalStore::new(&other_server).stats().entry_count, 0);
+    }
+
+    /// The model reads a prompt before it types the answer, so the two are in two messages. A
+    /// message of the user ends the wait for it, one in another conversation does not.
+    #[test]
+    fn a_password_typed_at_a_prompt_leaves_the_queue() {
+        let data = tempfile::TempDir::new().unwrap();
+        let mut cfg = config("http://one.test:1933", "key-one-0123456789", data.path());
+        cfg.redact_secrets = true;
+        let message = |session: &str, role: &str, part: OvMessagePart| {
+            let request = OvAddMessageRequest {
+                role: role.to_string(),
+                parts: vec![part],
+                peer_id: None,
+                turn_id: None,
+                created_at: None,
+            };
+            WalEntry::add_message(session, &request)
+        };
+        let ran = |session: &str, name: &str, input: Value, output: &str| {
+            let part = OvMessagePart::Tool {
+                tool_id: None,
+                tool_name: name.to_string(),
+                tool_status: "completed".to_string(),
+                tool_input: Some(input),
+                tool_output: Some(output.to_string()),
+            };
+            message(session, "assistant", part)
+        };
+        let asked = |session: &str| {
+            let input = json!({"CommandLine": "ssh root@10.0.0.5"});
+            ran(session, "run_command", input, "root@10.0.0.5's password: ")
+        };
+        let typed = |session: &str, text: &str| {
+            let input = json!({"Action": "send_input", "Input": text});
+            ran(session, "manage_task", input, "ok")
+        };
+        let said = |session: &str, text: &str| {
+            message(session, "user", OvMessagePart::new_text(text.to_string()))
+        };
+        let mut queue = [
+            asked("a"),
+            asked("b"),
+            said("b", "Do not log in."),
+            typed("a", "Typed-Pa55word"),
+            typed("b", "status-42"),
+            typed("a", "uptime -p"),
+            said("a", "Forget Typed-Pa55word."),
+            typed("c", "uptime -p"),
+            asked("c"),
+        ];
+        let mut expected = queue.clone();
+        expected[3] = typed("a", "[REDACTED]");
+        expected[6] = said("a", "Forget [REDACTED:password].");
+        redact_entries(&cfg, &mut queue);
+        for (entry, expected) in queue.iter().zip(&expected) {
+            assert_eq!(entry.parts, expected.parts);
+        }
     }
 }
