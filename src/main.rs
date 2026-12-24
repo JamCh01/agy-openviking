@@ -9,6 +9,7 @@ mod git_peer;
 mod hooks;
 mod mcp_proxy;
 mod redact;
+mod redact_preview;
 mod rule_search;
 mod setup;
 mod startup;
@@ -83,6 +84,7 @@ fn main() {
         Command::Setup(args) => exit_with("setup", setup::run(args)),
         Command::RuleSearch(args) => exit_with("rule-search", rule_search::run(args)),
         Command::Statusline => statusline::run(),
+        Command::Redact(args) => std::process::exit(redact_preview::run(&args)),
     }
 }
 

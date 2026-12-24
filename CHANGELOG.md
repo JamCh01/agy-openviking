@@ -20,6 +20,10 @@ that section as the GitHub release notes.
 - `ov-agy statusline` prints one line for the status bar of agy's CLI, such as
   `OpenViking capturing · recall 4 memories, 0.8 s · queue 12`. It reads local files only.
   The README shows the entry to add to the CLI's `settings.json`.
+- `ov-agy redact FILE` (`-` for stdin) prints a text as `redactSecrets` leaves it in a
+  captured message, whether the setting is on or off, and counts the replaced values by kind
+  on stderr. It never shows a value it replaced, sends nothing and writes no file. It exits
+  2 for input that cannot be read, is not UTF-8 or is larger than 16 MiB.
 
 ### Changed
 

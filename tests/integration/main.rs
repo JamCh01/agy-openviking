@@ -29,6 +29,7 @@ use tokio::time::Instant;
 mod capture_off;
 mod host;
 mod mcp_workspace;
+mod redact_preview;
 mod statusline;
 
 fn ov_agy_bin() -> PathBuf {
