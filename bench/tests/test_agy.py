@@ -38,3 +38,20 @@ def test_memories_in_either_layout() -> None:
     listed = "- [preferences] viking://user/u/memories/p.md: likes tea\n- [entities] viking://user/u/e.md\n"
     assert agy.memories(listed) == {"viking://user/u/memories/p.md", "viking://user/u/e.md"}
     assert agy.memories("") == set()
+
+
+def test_memory_list_keeps_the_order_and_whole_names() -> None:
+    xml = '<memory uri="viking://user/u/memories/b &amp; c.md" type="x">t</memory>\n<memory uri="viking://user/u/a.md">'
+    assert agy.memory_list(xml) == ["viking://user/u/memories/b & c.md", "viking://user/u/a.md"]
+    listed = (
+        "- [preferences] viking://user/u/memories/plan before coding.md: see viking://user/u/other.md\n"
+        "- [entities] viking://user/u/memories/a.md\n"
+        "- [resources] viking://resources/docs: read a.md first\n"
+        "- [entities] viking://user/u/memories/a.md: again\n"
+    )
+    assert agy.memory_list(listed) == [
+        "viking://user/u/memories/plan before coding.md",
+        "viking://user/u/memories/a.md",
+        "viking://resources/docs",
+    ]
+    assert agy.memory_list("") == []

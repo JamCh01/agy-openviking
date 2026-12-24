@@ -16,10 +16,12 @@ Run as `python -m ov_bench.mock.server --port 0 --log FILE`; the first line on s
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 import threading
 import time
 import uuid
+from collections.abc import Iterator
 from dataclasses import dataclass, field
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -236,6 +238,7 @@ class State:
     memories: int = 0
     latency: tuple[float, float] = (0.0, 0.0)
     mcp_stateful: bool = False
+    active: int = 0  # requests being answered, also those whose client gave up
     sessions: dict[str, dict[str, Any]] = field(default_factory=dict)
     lock: threading.Lock = field(default_factory=threading.Lock)
     http: httpx.Client = field(default_factory=lambda: httpx.Client(timeout=60.0))
@@ -245,6 +248,16 @@ class State:
         with self.lock:
             self.log.write(json.dumps(entry, ensure_ascii=False) + "\n")
             self.log.flush()
+
+    @contextlib.contextmanager
+    def answering(self) -> Iterator[None]:
+        with self.lock:
+            self.active += 1
+        try:
+            yield
+        finally:
+            with self.lock:
+                self.active -= 1
 
 
 class BenchServer(ThreadingHTTPServer):
@@ -319,7 +332,6 @@ class Handler(BaseHTTPRequestHandler):
         return keep
 
     def _handle(self, method: str) -> None:
-        st = self.state
         started = time.time()
         url = urlsplit(self.path)
         path, query = url.path, parse_qs(url.query)
@@ -332,6 +344,13 @@ class Handler(BaseHTTPRequestHandler):
         if path.startswith("/__ctl/"):
             self._control(path, body if isinstance(body, dict) else {})
             return
+        with self.state.answering():
+            self._answer(method, path, query, raw, body, started)
+
+    def _answer(
+        self, method: str, path: str, query: dict[str, list[str]], raw: bytes, body: Json, started: float
+    ) -> None:
+        st = self.state
         # Reply only after the request is in the log, so a client holding its answer can count on
         # the entry. A client that gave up waiting is still logged; the reply then goes nowhere.
         self._hold()
@@ -410,6 +429,8 @@ class Handler(BaseHTTPRequestHandler):
             if "mcp_stateful" in body:
                 st.mcp_stateful = bool(body["mcp_stateful"])
             self._send(200, {"memories": st.memories, "search_latency": st.latency, "mcp_stateful": st.mcp_stateful})
+        elif name == "active":
+            self._send(200, {"active": st.active})
         elif name == "reset":
             with st.lock:
                 st.sessions.clear()

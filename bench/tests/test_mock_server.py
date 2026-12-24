@@ -62,6 +62,19 @@ def test_a_search_whose_client_gave_up_is_still_logged(recording: Running) -> No
     assert recording.http.get(f"{recording.url}/health").status_code == 200
 
 
+def test_a_request_being_answered_counts_as_active(recording: Running) -> None:
+    assert recording.ctl("active").json() == {"active": 0}
+    recording.ctl("mock", {"search_latency": "1500"})
+    with pytest.raises(httpx.TimeoutException):
+        httpx.post(f"{recording.url}/api/v1/search/search", json={"query": "slow"}, timeout=0.1)
+    assert recording.ctl("active").json() == {"active": 1}
+    deadline = time.monotonic() + 5
+    while recording.ctl("active").json()["active"] and time.monotonic() < deadline:
+        time.sleep(0.02)
+    assert recording.ctl("active").json() == {"active": 0}
+    assert [e["path"] for e in recording.entries()] == ["/api/v1/search/search"]
+
+
 def test_search_returns_canned_memories(recording: Running) -> None:
     assert recording.ctl("mock", {"memories": 3, "search_latency": "0+1000"}).status_code == 200
     resp = recording.http.post(f"{recording.url}/api/v1/search/search", json={"query": "q" * 40})

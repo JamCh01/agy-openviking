@@ -7,13 +7,13 @@ conversations and folders.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
 from ov_bench import agy
 from ov_bench import transcripts as tr
-from ov_bench.models import CaseFile, ConversationRef
+from ov_bench.models import CaseFile, ConversationRef, Question
 
 FOLLOW_UP = "Is the previous task finished? Summarize the progress so far and the next step."
 PERF_PROMPT = "Search memory: which server is this project deployed to?"
@@ -39,6 +39,7 @@ class Cases:
     perf_prompt: str
     secrets: tr.Transcript
     source: str
+    questions: list[Question] = field(default_factory=list)
 
 
 def _workspace(root: Path, name: str) -> str:

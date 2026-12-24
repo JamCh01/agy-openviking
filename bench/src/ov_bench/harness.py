@@ -58,6 +58,7 @@ class Options:
     upstream: str = ""
     key_file: str = ""
     settings: dict[str, Any] = field(default_factory=dict)
+    env: dict[str, dict[str, str]] = field(default_factory=dict)  # by plugin name
     redact: bool = False
     rounds: int = 0
     debug: bool = False
@@ -156,6 +157,7 @@ class Bench:
             env["OPENVIKING_DEBUG_LOG"] = str(self.run_dir / "logs" / f"debug-{p.name}.log")
         if self.options.redact and p.kind == "ov-agy":
             env["OPENVIKING_REDACT_SECRETS"] = "1"
+        env.update(self.options.env.get(p.name, {}))
         env.update(extra or {})
         return env
 
@@ -195,10 +197,13 @@ class Bench:
         """Processes still running this plugin's code, such as a detached capture worker."""
         pattern = p.worker_pattern
         found = []
-        for proc in psutil.process_iter(["pid", "cmdline"]):
-            cmdline = proc.info.get("cmdline") or []
+        for proc in psutil.process_iter():
+            try:
+                cmdline = proc.cmdline()
+            except (psutil.Error, SystemError):  # it ended just now, or it is another user's
+                continue
             if any(pattern in part for part in cmdline):
-                found.append(int(proc.info["pid"]))
+                found.append(int(proc.pid))
         return found
 
     def wait_idle(self, p: Plugin, quiet_s: float = 1.0, max_s: float = 60) -> float | None:

@@ -4,14 +4,14 @@ import pytest
 
 from ov_bench import suites
 from ov_bench.harness import HookResult, rotate
-from ov_bench.live import plan as live_plan  # registers the live suite, which `run` never runs
+from ov_bench.live import plan as live_plan  # registers the live suite
 from ov_bench.suites import capture, guard, perf, recall, redaction
 
 
 def test_registry_matches_the_run_order() -> None:
-    assert "live" in suites.REGISTRY
-    assert "live" not in suites.ORDER
-    assert sorted(suites.ORDER) == sorted(set(suites.REGISTRY) - {live_plan.SUITE})
+    assert (live_plan.SUITE, suites.QUALITY) == ("live", "quality")
+    assert {"live", "quality"} <= set(suites.REGISTRY)
+    assert sorted(suites.ORDER) == sorted(set(suites.REGISTRY) - {"live", "quality"})  # these have their own commands
     assert suites.ORDER[0] == "guard"
     for name in suites.ORDER:
         suite = suites.get(name)

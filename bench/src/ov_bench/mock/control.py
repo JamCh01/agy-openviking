@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import subprocess
 import sys
+import time
 from pathlib import Path
 from typing import Any
 
@@ -92,12 +93,26 @@ class RecordingServer:
     def session(self, sid: str) -> list[dict[str, Any]]:
         return self.messages().get(sid, [])
 
+    def settle(self, max_s: float = 65.0) -> bool:
+        """Wait until every request is answered, also those whose client gave up; `False` after `max_s`."""
+        deadline = time.monotonic() + max_s
+        while self.ctl("active")["active"]:
+            if time.monotonic() >= deadline:
+                return False
+            time.sleep(0.02)
+        return True
+
     # ---- the request log -------------------------------------------------------------
-    def entries(self, label: str | None = None, prefix: str | None = None) -> list[dict[str, Any]]:
+    def position(self) -> int:
+        """The end of the log, as the `start` of a later `entries`."""
+        return self.log.stat().st_size if self.log.exists() else 0
+
+    def entries(self, label: str | None = None, prefix: str | None = None, start: int = 0) -> list[dict[str, Any]]:
         if not self.log.exists():
             return []
         out = []
-        with self.log.open(encoding="utf-8") as fh:
+        with self.log.open("rb") as fh:
+            fh.seek(start)
             for line in fh:
                 entry: dict[str, Any] = json.loads(line)
                 lab = str(entry.get("label", ""))

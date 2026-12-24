@@ -1,0 +1,16 @@
+{
+  "questions": [
+    {
+      "id": "deploy-host",
+      "question": "Which server does this project run on, and how do I restart it?",
+      "expect": ["viking://~/memories/entities/service/example-app.md"],
+      "cwd": "/path/to/workspace"
+    },
+    {
+      "id": "commit-style",
+      "question": "Commit this with a message in the style we agreed on.",
+      "expect": ["preferences/git-commits.md", "preferences/pull-requests.md"],
+      "note": "no cwd, because this holds for every project"
+    }
+  ]
+}

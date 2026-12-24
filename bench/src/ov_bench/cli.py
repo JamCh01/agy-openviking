@@ -17,17 +17,18 @@ from pydantic import ValidationError
 from rich.console import Console
 from rich.markup import escape
 
-from ov_bench import __version__, report, suites
+from ov_bench import __version__, candidates, report, suites
 from ov_bench import cases as case_mod
 from ov_bench import plugins as plug
 from ov_bench import transcripts as tr
 from ov_bench.harness import Bench, Options
 from ov_bench.live.host import ACTIVE, Host, HostError, HostPaths, account_errors, changes, snapshot
 from ov_bench.live.plan import LiveOptions, LiveRun, LiveSuite
-from ov_bench.models import CaseFile, PluginInfo, RunMeta, SuiteRecord
-from ov_bench.paths import Paths, default_work
+from ov_bench.models import CaseFile, PluginInfo, QuestionFile, RunMeta, SuiteRecord
+from ov_bench.paths import Paths, default_work, is_ov_agy_checkout
 from ov_bench.plugins import Plugin
 from ov_bench.suites.base import table
+from ov_bench.suites.quality import one_or_more
 
 app = typer.Typer(no_args_is_help=True, add_completion=False, rich_markup_mode="markdown")
 out = Console()
@@ -37,6 +38,14 @@ DEFAULT_PLUGINS = ["head=worktree"]
 DEFAULT_BRAIN = Path("~/.gemini/antigravity-cli/brain")
 TAG = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*")
 WORK_PARTS = {"runs", "builds", "cargo-target", "official", "workspace"}
+# What `quality --env` may set. Other variables could lead a hook past the read-only proxy or out of the run folder.
+RECALL_SETTING_NAMES = (
+    "OPENVIKING_RECALL_*, OPENVIKING_SCORE_THRESHOLD, OPENVIKING_MIN_QUERY_LENGTH, OPENVIKING_PEER_ID, "
+    "OPENVIKING_PEER_SOURCE, OPENVIKING_WORKSPACE_PEER and OPENVIKING_REDACT_SECRETS"
+)
+RECALL_SETTING = re.compile(
+    r"OPENVIKING_(RECALL_[A-Z_]+|SCORE_THRESHOLD|MIN_QUERY_LENGTH|PEER_ID|PEER_SOURCE|WORKSPACE_PEER|REDACT_SECRETS)"
+)
 
 Work = Annotated[
     Path | None,
@@ -64,6 +73,19 @@ PluginSpecs = Annotated[
         "`git:<ref>`, `bin:<path>`, `official` or `official:<dir>`. Default: head=worktree.",
     ),
 ]
+
+
+SettingsFrom = Annotated[
+    Path | None,
+    typer.Option(
+        exists=True,
+        dir_okay=False,
+        show_default=False,
+        help="Copy the `plugin` settings (not the URL or the key) from this ovcli.conf.",
+    ),
+]
+Tag = Annotated[str | None, typer.Option(show_default=False, help="Name of the run. Default: the start time.")]
+Debug = Annotated[bool, typer.Option("--debug", help="Write ov-agy debug logs into the run folder.")]
 
 
 def die(message: str, code: int = 2) -> NoReturn:
@@ -174,23 +196,13 @@ def run(
             "Only the proxy reads it; the key is never printed or saved.",
         ),
     ] = None,
-    settings_from: Annotated[
-        Path | None,
-        typer.Option(
-            exists=True,
-            dir_okay=False,
-            show_default=False,
-            help="Copy the `plugin` settings (not the URL or the key) from this ovcli.conf.",
-        ),
-    ] = None,
+    settings_from: SettingsFrom = None,
     rounds: Annotated[
         int, typer.Option(min=0, help="Samples per measurement in perf and mcp; 0 keeps their defaults (20 and 5).")
     ] = 0,
     redact: Annotated[bool, typer.Option("--redact", help="Run ov-agy with redactSecrets on in every suite.")] = False,
-    tag: Annotated[
-        str | None, typer.Option(show_default=False, help="Name of the run. Default: the start time.")
-    ] = None,
-    debug: Annotated[bool, typer.Option("--debug", help="Write ov-agy debug logs into the run folder.")] = False,
+    tag: Tag = None,
+    debug: Debug = False,
     work: Work = None,
     repo: Repo = None,
 ) -> None:
@@ -207,11 +219,7 @@ def run(
     if upstream and not re.match(r"https?://", upstream):
         die("--upstream must be an http:// or https:// URL")
     now = datetime.now(UTC)
-    tag = tag or now.astimezone().strftime("%Y%m%d-%H%M%S")
-    if not TAG.fullmatch(tag) or tag == report.LATEST:
-        die(f"run name {tag!r} may hold letters, digits, '.', '_' and '-', and cannot be {report.LATEST!r}")
-    if (paths.runs / tag).exists():
-        die(f"a run named {tag} exists; pick another --tag")
+    tag = _new_tag(paths, tag, now)
     settings = _settings(settings_from)
     try:
         cases = case_mod.load(cases_file, paths.workspace) if cases_file else case_mod.synthetic(paths.workspace)
@@ -244,15 +252,31 @@ def run(
         rounds=rounds,
         debug=debug,
     )
-    bench = Bench(paths, built, options, tag, err)
+    records = _run_suites(Bench(paths, built, options, tag, err), meta, cases)
+    failed = [r.suite for r in records if r.error]
+    if failed:
+        die(f"{len(failed)} suite(s) failed: {', '.join(failed)}", code=1)
+
+
+def _new_tag(paths: Paths, tag: str | None, now: datetime) -> str:
+    tag = tag or now.astimezone().strftime("%Y%m%d-%H%M%S")
+    if not TAG.fullmatch(tag) or tag == report.LATEST:
+        die(f"run name {tag!r} may hold letters, digits, '.', '_' and '-', and cannot be {report.LATEST!r}")
+    if (paths.runs / tag).exists():
+        die(f"a run named {tag} exists; pick another --tag")
+    return tag
+
+
+def _run_suites(bench: Bench, meta: RunMeta, cases: case_mod.Cases) -> list[SuiteRecord]:
+    """Run the suites `meta` names, one after the other; print and save the result of each."""
     report.save_meta(bench.run_dir, meta)
-    report.link_latest(paths.runs, tag)
+    report.link_latest(bench.paths.runs, meta.tag)
     report.render_meta(meta, out)
-    failed: list[str] = []
+    records: list[SuiteRecord] = []
     completed = False
     try:
         bench.start()
-        for name in names:
+        for name in meta.suites:
             suite = suites.get(name)
             for p in bench.plugins:
                 bench.reset_plugin(p)
@@ -264,26 +288,142 @@ def run(
                 data = suite.run(bench, cases)
             except Exception as exc:  # one failed suite should not stop the others
                 error = "".join(traceback.format_exception(exc))[-6000:]
-                failed.append(name)
             record = SuiteRecord(
                 suite=name,
                 started=started,
                 finished=datetime.now(UTC),
-                plugins=[p.name for p in built],
+                plugins=[p.name for p in bench.plugins],
                 data=data,
                 error=error,
             )
             report.save_record(bench.run_dir, record)
             report.render_record(record, out)
+            records.append(record)
         completed = True
     finally:
         bench.close()
         meta.load_after = _load()
         meta.finished = datetime.now(UTC) if completed else None
         report.save_meta(bench.run_dir, meta)
-    err.print(f"saved to {bench.run_dir}; `ov-bench report {tag}` prints it again", highlight=False)
-    if failed:
-        die(f"{len(failed)} suite(s) failed: {', '.join(failed)}", code=1)
+    err.print(f"saved to {bench.run_dir}; `ov-bench report {meta.tag}` prints it again", highlight=False)
+    return records
+
+
+def _plugin_env(specs: list[str], plugins: list[str]) -> dict[str, dict[str, str]]:
+    """The settings of each `--env`, by plugin name."""
+    env: dict[str, dict[str, str]] = {}
+    for spec in specs:
+        target, equals, value = spec.partition("=")
+        name, _, key = target.partition(":")
+        # The messages leave the value out: it could be a key.
+        if not (equals and name and key):
+            die(f"--env {target} is not NAME:KEY=VALUE")
+        if name not in plugins:
+            die(f"--env {target}: no plugin is named {name}; there are {', '.join(plugins)}")
+        if not RECALL_SETTING.fullmatch(key):
+            die(f"--env {target}: {key} is not a recall setting; those are {RECALL_SETTING_NAMES}")
+        env.setdefault(name, {})[key] = value
+    return env
+
+
+def _question_file(path: Path) -> QuestionFile:
+    try:
+        file = QuestionFile.model_validate_json(path.read_text(encoding="utf-8"))
+    except ValidationError as exc:
+        # The values pydantic would quote are private.
+        problems = [
+            f"{'.'.join(map(str, e['loc']))}: {e['msg']}" for e in exc.errors(include_input=False, include_url=False)
+        ]
+        die(f"cannot use {path}: " + "; ".join(problems[:10]))
+    except (OSError, UnicodeDecodeError) as exc:
+        die(f"cannot read {path}: {exc}")
+    # Recall takes the project from the folder, so a folder that is gone would change the results.
+    for q in file.questions:
+        q.cwd = str(Path(q.cwd).expanduser()) if q.cwd else ""
+    gone = [
+        f"{q.id}: no folder {q.cwd}"
+        for q in file.questions
+        if q.cwd and not (Path(q.cwd).is_absolute() and Path(q.cwd).is_dir())
+    ]
+    if gone:
+        die(f"cannot use {path}: " + "; ".join(gone[:10]))
+    return file
+
+
+@app.command("quality")
+def quality(
+    questions_file: Annotated[
+        Path,
+        typer.Argument(
+            metavar="QUESTIONS",
+            exists=True,
+            dir_okay=False,
+            help="Questions and the memories recall should inject for them (see questions.example.json).",
+        ),
+    ],
+    upstream: Annotated[
+        str, typer.Option(help="The OpenViking server to search, through a proxy that forwards read-only calls only.")
+    ],
+    key_file: Annotated[
+        Path,
+        typer.Option(
+            exists=True,
+            dir_okay=False,
+            help="A JSON file with an `api_key` field, such as ovcli.conf. Only the proxy reads it.",
+        ),
+    ],
+    plugin: PluginSpecs = None,
+    env: Annotated[
+        list[str] | None,
+        typer.Option(
+            "--env",
+            metavar="NAME:KEY=VALUE",
+            show_default=False,
+            help="A recall setting for one of the plugins, as its environment variable; repeat for more. "
+            "Name the same SOURCE twice to compare two sets of settings.",
+        ),
+    ] = None,
+    settings_from: SettingsFrom = None,
+    tag: Tag = None,
+    debug: Debug = False,
+    work: Work = None,
+    repo: Repo = None,
+) -> None:
+    """Ask each plugin the same questions and compare which expected memories recall injects."""
+    paths = _paths(work, repo)
+    if not re.match(r"https?://", upstream):
+        die("--upstream must be an http:// or https:// URL")
+    now = datetime.now(UTC)
+    tag = _new_tag(paths, tag, now)
+    settings = _settings(settings_from)
+    specs = plugin or DEFAULT_PLUGINS
+    plugin_env = _plugin_env(env or [], [spec.partition("=")[0] for spec in specs])
+    asked = _question_file(questions_file)
+    built = _build_all(specs, paths)
+    cases = case_mod.synthetic(paths.workspace)
+    cases.questions, cases.source = asked.questions, str(questions_file)
+    meta = RunMeta(
+        tag=tag,
+        created=now,
+        tool_version=__version__,
+        repo_commit=_commit(paths),
+        plugins=[PluginInfo(root=str(p.root), env=plugin_env.get(p.name, {}), **p.describe()) for p in built],
+        suites=[suites.QUALITY],
+        cases=cases.source,
+        upstream=upstream,
+        settings_from=str(settings_from) if settings_from else None,
+        python=platform.python_version(),
+        platform=platform.platform(),
+        load_before=_load(),
+    )
+    options = Options(
+        upstream=upstream, key_file=str(key_file.resolve()), settings=settings, env=plugin_env, debug=debug
+    )
+    [record] = _run_suites(Bench(paths, built, options, tag, err), meta, cases)
+    if record.error:
+        die("the run failed", code=1)
+    if record.data["stopped"]:
+        die(record.data["stopped"], code=1)
 
 
 @app.command("live")
@@ -514,6 +654,69 @@ def fetch_official(
         err.print(f"Test it with -p official=official:{path}", highlight=False)
 
 
+def _exclude_list(cases_file: Path | None) -> list[str]:
+    if cases_file is None:
+        return []
+    try:
+        return CaseFile.model_validate_json(cases_file.read_text(encoding="utf-8")).exclude
+    except (OSError, ValidationError) as exc:
+        die(f"cannot read {cases_file}: {exc}")
+
+
+@app.command()
+def questions(
+    output: Annotated[Path, typer.Argument(show_default=False, help="The question file to write; it must not exist.")],
+    brain: Annotated[Path, typer.Option(help="agy's conversation folder.")] = DEFAULT_BRAIN,
+    limit: Annotated[int, typer.Option(min=1, help="How many questions to write, newest first.")] = 100,
+    cases_file: Annotated[
+        Path | None,
+        typer.Option(
+            "--cases",
+            exists=True,
+            dir_okay=False,
+            show_default=False,
+            help="Leave out the conversations this case file excludes.",
+        ),
+    ] = None,
+    private_marker: Annotated[
+        str, typer.Option(help="Leave out messages with this marker, the one your `privateMarker` setting names.")
+    ] = candidates.PRIVATE_MARKER,
+) -> None:
+    """Collect candidate questions for `quality` from local agy conversations; prints counts, never their text.
+
+    A message qualifies when the model itself opened memories to answer it: those are the expected ones.
+    """
+    folder = brain.expanduser()
+    if not folder.is_dir():
+        die(f"no agy conversations in {folder}")
+    target = output.expanduser().absolute()
+    if target.exists():
+        die(f"{target} exists")
+    if any(is_ov_agy_checkout(p) for p in target.parents):
+        die("keep question files outside the repository: they hold your own messages")
+    found = candidates.collect(folder, _exclude_list(cases_file), private_marker, limit)
+    left_out = ", ".join(f"{count} {why}" for why, count in found.left_out.most_common())
+    if not found.questions:
+        die("no turn to ask again" + (f"; left out: {left_out}" if left_out else ""), code=1)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    with os.fdopen(os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w", encoding="utf-8") as fh:
+        fh.write(QuestionFile(questions=found.questions).model_dump_json(indent=2) + "\n")
+    conversations = len({q.id.rsplit("-", 1)[0] for q in found.questions})
+    out.print(
+        f"{one_or_more(len(found.questions), 'question', 'questions')} from "
+        f"{one_or_more(conversations, 'conversation', 'conversations')} written to {target}",
+        highlight=False,
+        soft_wrap=True,
+    )
+    if left_out:
+        out.print(f"left out: {left_out}", highlight=False, soft_wrap=True)
+    out.print(
+        "Read the file before you use it: `ov-bench quality` sends every question to the server as a search. "
+        'Delete what should not go there, and questions that name nothing to look for, such as "go on".',
+        soft_wrap=True,
+    )
+
+
 @app.command()
 def transcripts(
     brain: Annotated[Path, typer.Option(help="agy's conversation folder.")] = DEFAULT_BRAIN,
@@ -533,12 +736,7 @@ def transcripts(
     folder = brain.expanduser()
     if not folder.is_dir():
         die(f"no agy conversations in {folder}")
-    exclude: list[str] = []
-    if cases_file is not None:
-        try:
-            exclude = CaseFile.model_validate_json(cases_file.read_text(encoding="utf-8")).exclude
-        except (OSError, ValidationError) as exc:
-            die(f"cannot read {cases_file}: {exc}")
+    exclude = _exclude_list(cases_file)
     found = [p for p in folder.iterdir() if (p / ".system_generated" / "logs" / "transcript_full.jsonl").is_file()]
     found.sort(key=lambda p: (p / ".system_generated" / "logs" / "transcript_full.jsonl").stat().st_mtime, reverse=True)
     t = table(
