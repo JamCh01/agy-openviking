@@ -560,6 +560,21 @@ pub struct OvAutoCommitPolicy {
 #[derive(Debug, Clone, Serialize)]
 pub struct OvSessionConfigRequest {
     pub auto_commit_policy: OvAutoCommitPolicy,
+    /// Left out for a session that has no event tags and had none before.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub memory_extraction_config: Option<OvMemoryExtractionConfig>,
+}
+
+/// How the server extracts memories from a session.
+#[derive(Debug, Clone, Serialize)]
+pub struct OvMemoryExtractionConfig {
+    pub events: OvEventExtractionConfig,
+}
+
+/// Tags for the event memories of a session; an empty list clears the ones it has.
+#[derive(Debug, Clone, Serialize)]
+pub struct OvEventExtractionConfig {
+    pub tags: Vec<String>,
 }
 
 /// Request body for `POST /api/v1/sessions`.
@@ -641,6 +656,24 @@ pub struct ConversationState {
     /// halfway through sending its turns and no search is about to name its session.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub capture_off: Option<String>,
+    /// The user marked the latest message as private (`privateMarker`): nothing is recalled in
+    /// its turn, and a subagent that works in it is not captured.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub private_turn: bool,
+    /// Where the messages stand that the `PreInvocation` hook saw as private, in step order: the
+    /// step of the message, or the last step before the model call when the transcript did not
+    /// have the message yet. The hook reads the whole message, while the transcript may have
+    /// lost the marker with the end of a long one. The sweep keeps such a state as long as the
+    /// transcript exists.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub private_step: Vec<u64>,
+    /// `last_byte_offset` stands inside a private turn, so what follows up to the next user
+    /// message is not captured either.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub cursor_in_private_turn: bool,
+    /// The event tags the server accepted for this session.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub event_tags: Vec<String>,
 }
 
 impl ConversationState {
@@ -823,6 +856,12 @@ pub struct DoctorReport {
     /// Whether captured text loses credentials before it is queued or sent.
     #[serde(default)]
     pub redact_secrets: bool,
+    /// What keeps a user message and its turn out of `OpenViking`; `None` when switched off.
+    #[serde(default)]
+    pub private_marker: Option<String>,
+    /// The tags captured sessions get, with `{branch}` resolved for this directory.
+    #[serde(default)]
+    pub event_tags: Vec<String>,
     pub commit_token_threshold: u64,
     pub capture_tool_calls: bool,
     pub idle_sweep: bool,

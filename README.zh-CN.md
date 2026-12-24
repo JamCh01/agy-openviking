@@ -175,6 +175,14 @@ agy 的 CLI、桌面 App 和 IDE 各有一份插件数据。`doctor` 和 `status
 - **`/ov-rule-search`**：在修改不熟悉的模块、公共接口或安全边界之前用。它运行 `ov-agy rule-search`，用插件自己的凭证把任务发给 `POST /api/v1/rules/search`，列出适用的团队约束（`applies_when` / `exception` 条件）。如果返回不完整，技能会先读取被遗漏的规则，再开始行动。OpenViking 0.5.10 移除了技能以前使用的 MCP `rule_search` 工具；这个接口比 0.5.10 更早，输入与该工具相同。
 - **`viking-navigator` 子 Agent**：需要大范围查阅 `viking://resources` 或 `viking://~/memories` 时，可以让 `agy` 委派给它。它先看 L0 `.abstract.md` 和 L1 `.overview.md` 摘要来筛选，再有选择地读 L2 原文。
 
+### 不想存入记忆的内容
+
+默认情况下，每个完成的轮次都会被采集。有内容不想存入记忆时：
+
+- **一条消息和它的回答**：在消息中的任意位置写上 `#nomem`。这一轮不会召回，也不会保存任何内容，包括这条消息、回答、工具调用，以及这一轮中启动的子 Agent。回答之后会显示一行确认。下一条消息照常采集，即使发送时 agy 还在处理那条私密消息。agy 自己的上下文里仍留着这一轮，所以之后的回答有可能重复其中的内容。
+- **整个项目**：在 `<repo>/.openviking/config.local.json` 中写入 `{"capture": {"enabled": false}}`。只想对某一次启动的 agy 生效时，设置 `OPENVIKING_BYPASS_SESSION=1`。
+- **只去掉密码和密钥**：开启[凭证脱敏](#凭证脱敏)。
+
 ### 凭证脱敏
 
 默认关闭。用 `OPENVIKING_REDACT_SECRETS=true` 或个人配置中的 `redactSecrets` 开启；仓库内的配置文件不能设置它。开启后，采集的消息、工具调用及其结果、离线队列（包括更早入队的条目）、召回查询和规则检索，都会在写入或发送之前去掉这些凭证：
@@ -203,7 +211,7 @@ agy 的 CLI、桌面 App 和 IDE 各有一份插件数据。`doctor` 和 `status
 5. **OpenViking 服务端配置**：`~/.openviking/ov.conf`（或 `OPENVIKING_CONFIG_FILE`），包括 `server.*` 和 `antigravity.*`
 6. **内置默认值**：`http://127.0.0.1:1933`。如果两个配置文件都不存在，也没有设置 `OPENVIKING_MEMORY_ENABLED`，插件就保持静默关闭，没有额外开销。
 
-仓库里的 `.openviking/config.json` 和 `.openviking/config.local.json` 任何人都能提交，所以这两个文件只能设置 `peer.{id,source}`、`recall.{enabled,peer_scope,dedup_turns,max_items,score_threshold}`、`capture.{enabled,commit_token_threshold}`、`bypass.session_patterns` 和 `usage.{view,output}`。`~/.openviking/workspaces/` 中的个人登记条目可以设置相同的键；对它所指的仓库，它的优先级高于这两个文件。
+仓库里的 `.openviking/config.json` 和 `.openviking/config.local.json` 任何人都能提交，所以这两个文件只能设置 `peer.{id,source}`、`recall.{enabled,peer_scope,dedup_turns,max_items,score_threshold}`、`capture.{enabled,commit_token_threshold,event_tags}`、`bypass.session_patterns` 和 `usage.{view,output}`。`~/.openviking/workspaces/` 中的个人登记条目可以设置相同的键；对它所指的仓库，它的优先级高于这两个文件。
 
 过滤规则、调试日志、超时等其他行为只从个人配置或环境变量读取，服务地址、API 密钥、账号和用户也是如此。`ov-agy doctor` 会列出每个被忽略的键。离线队列按这些连接信息和 peer 分开存放。旧版的 `wal/pending.jsonl` 保留下来，供手工恢复。
 
@@ -257,9 +265,11 @@ agy 的 CLI、桌面 App 和 IDE 各有一份插件数据。`doctor` 和 `status
 | `OPENVIKING_CAPTURE_TOOL_MAX_CHARS` | `1000000` | 工具载荷异常大时的上限（`200`–`1000000`）；大输出由服务端自行外置。超过上限的内容保留首尾，中间用省略标记代替。 |
 | `OPENVIKING_CAPTURE_MODE` | `semantic` | `semantic` 采集每个已完成的轮次。`keyword` 只在一批消息中用户的话要求记住某事，或表明偏好、决定、个人情况时，才采集这一批（沿用上游的触发词列表，含英文和中文）。 |
 | `OPENVIKING_CAPTURE_ASSISTANT_TURNS` | `true` | 设为 `false` 时只采集用户的消息，不采集回答和工具调用。 |
+| `OPENVIKING_PRIVATE_MARKER` | `#nomem` | 消息中含有这个标记时，这一轮就是私密的：不召回，也不采集（个人配置中的 `privateMarker`；仓库内的配置文件不能设置它）。标记必须单独出现，不区分大小写，用全角的 `＃` 也可以。设为 `off` 可停用。自定义标记至少要有 3 个字符，且不能含空格。 |
 | `OPENVIKING_COMMIT_TOKEN_THRESHOLD` | `100000` | 会话待提交 token 达到该值时由服务端提交（`1000`–`1000000`）；作为会话的 `auto_commit_policy.pending_token_threshold` 发送，与 OpenViking 0.5.8 以来的上游插件一致。仓库可设置 `capture.commit_token_threshold`。 |
 | `OPENVIKING_COMMIT_IDLE_SECONDS` | `1800` | 会话闲置达到该时长时由服务端提交（`0` 表示关闭；低于 `300` 的值按 `300` 计）。需要在服务端的 `ov.conf` 中启用 `memory.session_auto_commit.enabled`。仍会读取 `OPENVIKING_AGY_IDLE_TTL_MS` 作为回退。 |
 | `OPENVIKING_COMMIT_EVERY_TURNS` | *（未设置）* | 可选的附加触发条件，作为该策略的 `message_count_threshold` 发送（`1`–`1000`）。 |
+| `OPENVIKING_EVENT_TAGS` | *（空）* | 给从会话中提取的事件记忆加上的标签，最多 16 个，格式为 `key=value`，用逗号分隔，例如 `team=infra,branch={branch}`（个人配置中的 `eventTags`，或仓库配置中的 `capture.event_tags`）。`{branch}` 是采集该轮时检出的分支。MCP 的 `search` 工具可以按标签筛选事件（`tags`）。提交时使用当时的标签，所以在切换分支之前采集、之后才提交的轮次，会带上新分支的名字。 |
 | `OPENVIKING_IDLE_SWEEP` | `true` | 设为 `false` 可禁止 `SessionStart` 启动空闲补扫（重放离线队列、兜底的空闲提交、清理旧状态）。 |
 | `OPENVIKING_SKIP_SUBAGENT_SESSIONS` | `false` | 不采集 agy 子 Agent 的对话。默认每个子 Agent 都作为独立会话（`agy-<subagent id>`）采集，与 Claude Code 插件的做法相同；官方 Antigravity 集成不采集子 Agent 对话。 |
 | `OPENVIKING_AUTO_COMMIT_ON_COMPACT` | `true` | agy 压缩对话时提交会话。 |

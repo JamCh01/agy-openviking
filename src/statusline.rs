@@ -116,18 +116,24 @@ impl StatusLine {
             None => (None, 0),
         };
 
+        let private = state.as_ref().is_some_and(|state| state.private_turn);
         let mut capture = vec![plain("OpenViking")];
         if let Some(reason) = state.as_ref().and_then(|state| state.capture_off.as_ref()) {
             let reason = reason.replace(char::is_control, " ");
             capture.push(plain(" "));
             capture.push(yellow(format!("not captured ({reason})")));
+        } else if private {
+            capture.push(plain(" private turn"));
         } else if !cfg.auto_capture {
             capture.push(plain(" capture off"));
         } else if conversation.is_some() {
             capture.push(plain(" capturing"));
         }
 
-        let recall = if cfg.auto_recall {
+        let recall = if private {
+            // Nothing is recalled in such a turn, and the last recall is an earlier one's.
+            None
+        } else if cfg.auto_recall {
             state.and_then(|state| describe_recall(&state.last_recall?, state.recalled_uris.len()))
         } else {
             Some(plain("recall off"))

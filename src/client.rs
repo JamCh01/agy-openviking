@@ -15,11 +15,10 @@ use url::Url;
 
 use crate::config::ResolvedConfig;
 use crate::wire::{
-    OvAddMessageRequest, OvApiError, OvAutoCommitPolicy, OvBatchAddMessagesRequest,
-    OvCommitRequest, OvContextSearchRequest, OvCreateSessionRequest, OvEnvelope, OvFindRequest,
-    OvFsEntry, OvHealthResponse, OvLegacyRecallRequest, OvMatchedItem, OvRuleSearchRequest,
-    OvSearchResult, OvSessionConfigRequest, OvSessionMeta, OvSkillItem, OvSkillList,
-    OvSystemStatusResult,
+    OvAddMessageRequest, OvApiError, OvBatchAddMessagesRequest, OvCommitRequest,
+    OvContextSearchRequest, OvCreateSessionRequest, OvEnvelope, OvFindRequest, OvFsEntry,
+    OvHealthResponse, OvLegacyRecallRequest, OvMatchedItem, OvRuleSearchRequest, OvSearchResult,
+    OvSessionConfigRequest, OvSessionMeta, OvSkillItem, OvSkillList, OvSystemStatusResult,
 };
 
 /// Errors returned by `OpenViking` HTTP operations.
@@ -648,13 +647,14 @@ impl OvClient {
         write_outcome(status.as_u16(), &text)
     }
 
-    /// Sets the session's auto-commit policy with `PATCH /api/v1/sessions/{session_id}/config`.
-    /// `Ok(false)` means the server has no such endpoint (before 0.4.14); the session exists
-    /// by then, because the policy is sent only after a message write.
-    pub async fn set_commit_policy(
+    /// Sets the session's auto-commit policy and event tags with
+    /// `PATCH /api/v1/sessions/{session_id}/config`. `Ok(false)` means the server has no such
+    /// endpoint (before 0.4.14); the session exists by then, because the configuration is sent
+    /// only after a message write.
+    pub async fn set_session_config(
         &self,
         session_id: &str,
-        policy: &OvAutoCommitPolicy,
+        config: &OvSessionConfigRequest,
     ) -> Result<bool, ClientError> {
         let encoded_id = urlencoding_segment(session_id);
         let url = format!("{}/api/v1/sessions/{encoded_id}/config", self.cfg.base_url);
@@ -662,9 +662,7 @@ impl OvClient {
             .http
             .patch(&url)
             .headers(self.default_headers())
-            .json(&OvSessionConfigRequest {
-                auto_commit_policy: policy.clone(),
-            })
+            .json(config)
             .send_on(self)
             .await?;
         let status = resp.status().as_u16();

@@ -175,6 +175,14 @@ agy 的 CLI、桌面 App 和 IDE 各有一份外掛資料。`doctor` 和 `status
 - **`/ov-rule-search`**：在修改不熟悉的模組、公開介面或安全邊界之前使用。它執行 `ov-agy rule-search`，以外掛自己的憑證將任務送到 `POST /api/v1/rules/search`，列出適用的團隊約束（`applies_when` / `exception` 條件）。如果傳回結果不完整，技能會先讀取遺漏的規範，再開始行動。OpenViking 0.5.10 移除了技能先前使用的 MCP `rule_search` 工具；這個端點比 0.5.10 更早，輸入與該工具相同。
 - **`viking-navigator` 子代理**：需要大範圍查閱 `viking://resources` 或 `viking://~/memories` 時，可以請 `agy` 委派給它。它先看 L0 `.abstract.md` 和 L1 `.overview.md` 摘要來篩選，再有選擇地讀取 L2 原文。
 
+### 不想存入記憶的內容
+
+預設情況下，每個完成的輪次都會被擷取。有內容不想存入記憶時：
+
+- **一則訊息和它的回答**：在訊息中的任意位置寫上 `#nomem`。這一輪不會檢索，也不會儲存任何內容，包括這則訊息、回答、工具呼叫，以及這一輪中啟動的子代理。回答之後會顯示一行確認。下一則訊息照常擷取，即使送出時 agy 仍在處理那則私密訊息。agy 自己的脈絡裡仍留著這一輪，因此之後的回答有可能重複其中的內容。
+- **整個專案**：在 `<repo>/.openviking/config.local.json` 中寫入 `{"capture": {"enabled": false}}`。只想對某一次啟動的 agy 生效時，設定 `OPENVIKING_BYPASS_SESSION=1`。
+- **只去除密碼和金鑰**：啟用[憑證遮罩](#憑證遮罩)。
+
 ### 憑證遮罩
 
 預設關閉。以 `OPENVIKING_REDACT_SECRETS=true` 或個人設定中的 `redactSecrets` 啟用；儲存庫內的設定檔不能設定它。啟用後，擷取的訊息、工具呼叫及其結果、離線佇列（包括先前已排入的項目）、檢索查詢和規範檢索，都會在寫入或送出之前去除這些憑證：
@@ -203,7 +211,7 @@ agy 的 CLI、桌面 App 和 IDE 各有一份外掛資料。`doctor` 和 `status
 5. **OpenViking 伺服器設定**：`~/.openviking/ov.conf`（或 `OPENVIKING_CONFIG_FILE`），包括 `server.*` 和 `antigravity.*`
 6. **內建預設值**：`http://127.0.0.1:1933`。如果兩個設定檔都不存在，也沒有設定 `OPENVIKING_MEMORY_ENABLED`，外掛就維持靜默停用，沒有額外負擔。
 
-儲存庫裡的 `.openviking/config.json` 和 `.openviking/config.local.json` 任何人都能提交，因此這兩個檔案只能設定 `peer.{id,source}`、`recall.{enabled,peer_scope,dedup_turns,max_items,score_threshold}`、`capture.{enabled,commit_token_threshold}`、`bypass.session_patterns` 和 `usage.{view,output}`。`~/.openviking/workspaces/` 中的個人登錄項目可以設定相同的鍵；對它所指的儲存庫，它的優先順序高於這兩個檔案。
+儲存庫裡的 `.openviking/config.json` 和 `.openviking/config.local.json` 任何人都能提交，因此這兩個檔案只能設定 `peer.{id,source}`、`recall.{enabled,peer_scope,dedup_turns,max_items,score_threshold}`、`capture.{enabled,commit_token_threshold,event_tags}`、`bypass.session_patterns` 和 `usage.{view,output}`。`~/.openviking/workspaces/` 中的個人登錄項目可以設定相同的鍵；對它所指的儲存庫，它的優先順序高於這兩個檔案。
 
 過濾規則、除錯日誌、逾時等其他行為只從個人設定或環境變數讀取，伺服器網址、API 金鑰、帳號和使用者也是如此。`ov-agy doctor` 會列出每個被忽略的鍵。離線佇列依這些連線資訊和 peer 分開存放。舊版的 `wal/pending.jsonl` 會保留，供手動復原。
 
@@ -257,9 +265,11 @@ agy 的 CLI、桌面 App 和 IDE 各有一份外掛資料。`doctor` 和 `status
 | `OPENVIKING_CAPTURE_TOOL_MAX_CHARS` | `1000000` | 工具載荷異常大時的上限（`200`–`1000000`）；大量輸出由伺服器自行外置。超過上限的內容保留首尾，中間以省略標記取代。 |
 | `OPENVIKING_CAPTURE_MODE` | `semantic` | `semantic` 會擷取每個已完成的輪次。`keyword` 只在使用者於該批次中的發言要求記住某件事，或陳述偏好、決定或個人事實時，才擷取該批次（沿用上游的觸發詞清單，涵蓋英文與中文）。 |
 | `OPENVIKING_CAPTURE_ASSISTANT_TURNS` | `true` | 設為 `false` 時只擷取使用者的訊息，不含回答或工具呼叫。 |
+| `OPENVIKING_PRIVATE_MARKER` | `#nomem` | 訊息中含有這個標記時，這一輪就是私密的：不檢索，也不擷取（個人設定中的 `privateMarker`；儲存庫內的設定檔不能設定它）。標記必須單獨出現，不分大小寫，用全形的 `＃` 也可以。設為 `off` 可停用。自訂標記至少要有 3 個字元，且不能含空格。 |
 | `OPENVIKING_COMMIT_TOKEN_THRESHOLD` | `100000` | 工作階段的待提交 token 達到此值時由伺服器提交（`1000`–`1000000`）；此值會作為工作階段的 `auto_commit_policy.pending_token_threshold` 送出，與 OpenViking 0.5.8 起的上游外掛一致。儲存庫可設定 `capture.commit_token_threshold`。 |
 | `OPENVIKING_COMMIT_IDLE_SECONDS` | `1800` | 工作階段閒置達此時長時由伺服器提交（`0` 表示停用；小於 `300` 的值以 `300` 計）。需在伺服器的 `ov.conf` 中設定 `memory.session_auto_commit.enabled`。仍會讀取 `OPENVIKING_AGY_IDLE_TTL_MS` 作為回退值。 |
 | `OPENVIKING_COMMIT_EVERY_TURNS` | *（未設定）* | 選用的附加觸發條件，以提交政策的 `message_count_threshold` 送出（`1`–`1000`）。 |
+| `OPENVIKING_EVENT_TAGS` | *（空）* | 為從工作階段中擷取出的事件記憶加上的標籤，最多 16 個，格式為 `key=value`，以逗號分隔，例如 `team=infra,branch={branch}`（個人設定中的 `eventTags`，或儲存庫設定中的 `capture.event_tags`）。`{branch}` 是擷取該輪時簽出的分支。MCP 的 `search` 工具可以依標籤篩選事件（`tags`）。提交時使用當時的標籤，因此在切換分支之前擷取、之後才提交的輪次，會帶上新分支的名稱。 |
 | `OPENVIKING_IDLE_SWEEP` | `true` | 設為 `false` 可停止 `SessionStart` 啟動閒置補掃（重播離線佇列、保底的閒置提交、清除舊狀態）。 |
 | `OPENVIKING_SKIP_SUBAGENT_SESSIONS` | `false` | 不擷取 agy 子代理的對話。預設會將每個子代理擷取為獨立的工作階段（`agy-<subagent id>`），與 Claude Code 外掛一致；官方 Antigravity 整合則不會擷取子代理的對話。 |
 | `OPENVIKING_AUTO_COMMIT_ON_COMPACT` | `true` | agy 壓縮對話時提交工作階段。 |

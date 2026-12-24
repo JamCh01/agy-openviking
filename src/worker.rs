@@ -10,11 +10,12 @@ use serde_json::json;
 use crate::cli::WorkerArgs;
 use crate::client::OvClient;
 use crate::config::{self, ResolvedConfig};
-use crate::hooks::transcript;
+use crate::hooks::transcript::{self, TranscriptDelta};
 use crate::redact::{self, Redactor};
 use crate::wal::{WalEntry, WalOp, WalStore};
 use crate::wire::{
-    ConversationState, LastCaptureSnapshot, OvAddMessageRequest, OvAutoCommitPolicy, OvMessagePart,
+    ConversationState, LastCaptureSnapshot, OvAddMessageRequest, OvAutoCommitPolicy,
+    OvEventExtractionConfig, OvMemoryExtractionConfig, OvMessagePart, OvSessionConfigRequest,
 };
 
 /// A worker runs detached from the hook, so it can wait for an earlier worker of the same
@@ -106,23 +107,25 @@ pub async fn run(args: WorkerArgs) -> Result<()> {
         .transcript_path
         .clone()
         .or_else(|| initial_state.transcript_path.as_ref().map(PathBuf::from));
-    let mut cursor = Cursor {
-        offset: initial_state.last_byte_offset,
-        full: initial_state.transcript_full,
-    };
+    let mut cursor = Cursor::of(&initial_state);
     let mut turns = Vec::new();
     if let Some(path) = transcript_path.as_deref() {
         let flush_after_ms = args.finalize.then_some(cfg.idle_commit_ms);
-        if let Some((delta, full)) = read_delta(path, &initial_state, flush_after_ms)? {
+        if let Some((mut delta, full)) = read_delta(path, &initial_state, flush_after_ms)? {
+            // Read again, because the hook may have seen a message while the queue was replayed.
+            let steps = config::load_conversation_state(&cfg, &args.conversation_id).private_step;
+            let marker = cfg.private_marker.as_deref();
             cursor = Cursor {
                 offset: delta.new_byte_offset,
                 full: Some(full),
+                in_private_turn: mark_private(&mut delta, cursor.in_private_turn, marker, &steps),
             };
             turns = delta.turns;
         }
     }
 
-    // 3. Anti-poisoning sanitization, `captureFilters`, tool parts and the capture mode.
+    // 3. Private turns, anti-poisoning sanitization, `captureFilters`, tool parts and the
+    //    capture mode.
     let peer_opt = (!cfg.peer_id.trim().is_empty()).then(|| cfg.peer_id.clone());
     let payloads = build_payloads(&cfg, &turns, peer_opt.as_ref());
 
@@ -131,19 +134,13 @@ pub async fn run(args: WorkerArgs) -> Result<()> {
     let mut uncommitted_bytes = initial_state.uncommitted_bytes;
 
     if payloads.is_empty() && !(args.finalize && uncommitted > 0) {
-        if cursor.offset != initial_state.last_byte_offset
-            || cursor.full != initial_state.transcript_full
-            || !args.finalize
-        {
+        if cursor != Cursor::of(&initial_state) || !args.finalize {
             save_state(
                 &cfg,
                 &args,
                 transcript_path.as_deref(),
                 peer_opt.as_ref(),
-                |state| {
-                    state.last_byte_offset = cursor.offset;
-                    state.transcript_full = cursor.full;
-                },
+                |state| cursor.store(state),
             )?;
         }
         return Ok(());
@@ -169,20 +166,30 @@ pub async fn run(args: WorkerArgs) -> Result<()> {
     uncommitted_bytes += sent.delivered_bytes;
 
     // 5. Between boundaries the server commits by the session's auto-commit policy, set once
-    //    the session exists. A compaction or the sweep (`finalize`) commits here.
+    //    the session exists. A compaction or the sweep (`finalize`) commits here. The event
+    //    tags go out with the policy.
     let policy = commit_policy(&cfg);
     let policy_key = serde_json::to_string(&policy).unwrap_or_default();
     let mut policy_outcome = None;
     let mut policy_unsupported = initial_state.commit_policy_unsupported;
     let mut policy_stored = initial_state.commit_policy.clone();
+    let mut tags_stored = initial_state.event_tags.clone();
     let session_exists = sent.delivered > 0 || initial_state.total_captured_turns > 0;
     if !offline && session_exists && !policy_unsupported {
-        if policy_stored.as_deref() == Some(policy_key.as_str()) {
+        if policy_stored.as_deref() == Some(policy_key.as_str()) && tags_stored == cfg.event_tags {
             policy_outcome = Some("kept");
         } else {
-            match client.set_commit_policy(&ov_session_id, &policy).await {
+            let session_config = OvSessionConfigRequest {
+                auto_commit_policy: policy,
+                memory_extraction_config: event_tag_config(&tags_stored, &cfg.event_tags),
+            };
+            match client
+                .set_session_config(&ov_session_id, &session_config)
+                .await
+            {
                 Ok(true) => {
                     policy_stored = Some(policy_key.clone());
+                    tags_stored.clone_from(&cfg.event_tags);
                     policy_outcome = Some("set");
                 }
                 Ok(false) => {
@@ -262,13 +269,13 @@ pub async fn run(args: WorkerArgs) -> Result<()> {
         transcript_path.as_deref(),
         peer_opt.as_ref(),
         |state| {
-            state.last_byte_offset = cursor.offset;
-            state.transcript_full = cursor.full;
+            cursor.store(state);
             state.uncommitted_turns = uncommitted;
             state.uncommitted_bytes = uncommitted_bytes;
             state.total_captured_turns += sent.delivered + queued_msgs;
             state.commit_policy.clone_from(&policy_stored);
             state.commit_policy_unsupported = policy_unsupported;
+            state.event_tags.clone_from(&tags_stored);
             if let Some(ref root) = args.root_conversation_id {
                 state.root_conversation_id = Some(root.clone());
             }
@@ -314,9 +321,9 @@ pub async fn run(args: WorkerArgs) -> Result<()> {
 }
 
 /// The messages a batch of turns becomes: sanitized, filtered, redacted and shaped, with the
-/// step index as `turn_id` and the step's time as `created_at`. Keyword mode keeps a batch
-/// only when the user said something worth remembering; a batch it drops is settled, so the
-/// cursor still moves past it.
+/// step index as `turn_id` and the step's time as `created_at`. Private turns only teach the
+/// redactor. Keyword mode keeps a batch only when the user said something worth remembering in
+/// the others. What is dropped is settled, so the cursor still moves past it.
 fn build_payloads(
     cfg: &ResolvedConfig,
     turns: &[transcript::RawTranscriptTurn],
@@ -326,6 +333,7 @@ fn build_payloads(
     let (redactor, turns) = redact_batch(cfg, turns);
     let payloads: Vec<OvAddMessageRequest> = turns
         .iter()
+        .filter(|turn| !turn.private)
         .filter(|turn| cfg.capture_assistant_turns || turn.role == "user")
         .filter_map(|turn| {
             transcript::shape_turn_parts(
@@ -414,9 +422,68 @@ pub fn commit_policy(cfg: &ResolvedConfig) -> OvAutoCommitPolicy {
     }
 }
 
+/// The event tags to send for a session that has `stored`. An empty list clears those; a
+/// session that never had any gets no such field.
+fn event_tag_config(stored: &[String], tags: &[String]) -> Option<OvMemoryExtractionConfig> {
+    (!stored.is_empty() || !tags.is_empty()).then(|| OvMemoryExtractionConfig {
+        events: OvEventExtractionConfig {
+            tags: tags.to_vec(),
+        },
+    })
+}
+
+/// Where the next run goes on reading.
+#[derive(PartialEq)]
 struct Cursor {
     offset: u64,
     full: Option<bool>,
+    in_private_turn: bool,
+}
+
+impl Cursor {
+    fn of(state: &ConversationState) -> Self {
+        Self {
+            offset: state.last_byte_offset,
+            full: state.transcript_full,
+            in_private_turn: state.cursor_in_private_turn,
+        }
+    }
+
+    fn store(&self, state: &mut ConversationState) {
+        state.last_byte_offset = self.offset;
+        state.transcript_full = self.full;
+        state.cursor_in_private_turn = self.in_private_turn;
+    }
+}
+
+/// Marks the turns that belong to a private message: one that contains the marker, or one that
+/// the hook saw as private at one of `steps` (`ConversationState::private_step`), with all that
+/// follows up to the next user message. `inside` says whether the cursor stood in a private
+/// turn; the result says whether it does after these turns.
+fn mark_private(
+    delta: &mut TranscriptDelta,
+    inside: bool,
+    marker: Option<&str>,
+    steps: &[u64],
+) -> bool {
+    // What the hook saw between this message and the `next` turn was about this message.
+    let is_private =
+        |text: &str, step: Option<u64>, next: Option<&transcript::RawTranscriptTurn>| {
+            let next = next.and_then(|turn| turn.step_index).unwrap_or(u64::MAX);
+            marker.is_some_and(|marker| transcript::has_private_marker(text, marker))
+                || step.is_some_and(|step| steps.iter().any(|seen| (step..next).contains(seen)))
+        };
+    let turns = &mut delta.turns;
+    let before = delta.message_before.as_ref();
+    let mut private =
+        inside || before.is_some_and(|user| is_private(&user.text, user.step_index, turns.first()));
+    for i in 0..turns.len() {
+        if turns[i].role == "user" {
+            private = is_private(&turns[i].text, turns[i].step_index, turns.get(i + 1));
+        }
+        turns[i].private = private;
+    }
+    private
 }
 
 /// Reads the turns past the saved cursor, translating it when agy switched from
@@ -433,7 +500,7 @@ fn read_delta(
     transcript_path: &Path,
     state: &ConversationState,
     flush_after_ms: Option<u64>,
-) -> Result<Option<(transcript::TranscriptDelta, bool)>> {
+) -> Result<Option<(TranscriptDelta, bool)>> {
     let selected = transcript::preferred_transcript(transcript_path);
     let full = selected
         .file_name()
@@ -653,7 +720,7 @@ mod tests {
     use std::collections::HashMap;
 
     use super::*;
-    use crate::hooks::transcript::{RawToolUse, RawTranscriptTurn};
+    use crate::hooks::transcript::{LatestUserTurn, RawToolUse, RawTranscriptTurn};
 
     fn cfg(extra: &[(&str, &str)]) -> ResolvedConfig {
         let home = tempfile::TempDir::new().unwrap();
@@ -687,8 +754,103 @@ mod tests {
                 }],
                 step_index: Some(1),
                 created_at: Some("2026-12-09T10:00:05Z".into()),
+                ..RawTranscriptTurn::default()
             },
         ]
+    }
+
+    /// A step the hook saw belongs to the user message before it, whatever agy wrote between
+    /// that message and the model's first step.
+    #[test]
+    fn a_private_turn_ends_at_the_next_user_message() {
+        let batch = |turns: &[(&str, u64, &str)]| -> Vec<RawTranscriptTurn> {
+            turns
+                .iter()
+                .map(|(role, step, text)| RawTranscriptTurn {
+                    role: (*role).into(),
+                    text: (*text).into(),
+                    step_index: Some(*step),
+                    ..RawTranscriptTurn::default()
+                })
+                .collect()
+        };
+        let delta = |turns: &[(&str, u64, &str)], before: Option<&str>| TranscriptDelta {
+            message_before: before.map(|text| LatestUserTurn {
+                byte_offset: 0,
+                step_index: Some(0),
+                answered: false,
+                truncated: false,
+                last_step: Some(0),
+                text: text.to_string(),
+            }),
+            turns: batch(turns),
+            new_byte_offset: 0,
+        };
+        let marked = |delta: &TranscriptDelta| -> Vec<bool> {
+            delta.turns.iter().map(|turn| turn.private).collect()
+        };
+        let private = |turns: &[(&str, u64, &str)], inside: bool, marker: &str, steps: &[u64]| {
+            let mut delta = delta(turns, Some("zero"));
+            let ends = mark_private(&mut delta, inside, Some(marker), steps);
+            (marked(&delta), ends)
+        };
+        let turns = [
+            ("assistant", 1, "of the turn before"),
+            ("user", 4, "one #nomem"),
+            ("assistant", 7, "answer"),
+            ("user", 8, "two"),
+            ("assistant", 11, "I skipped #nomem"),
+        ];
+        let (yes, no) = (true, false);
+        for (inside, marker, steps, expected, ends) in [
+            (no, "#nomem", &[][..], [no, yes, yes, no, no], no),
+            (yes, "#nomem", &[], [yes, yes, yes, no, no], no),
+            (no, "#geheim", &[], [no, no, no, no, no], no),
+            (yes, "#geheim", &[], [yes, no, no, no, no], no),
+            (no, "#geheim", &[4], [no, yes, yes, no, no], no),
+            (no, "#geheim", &[6], [no, yes, yes, no, no], no),
+            (no, "#geheim", &[2, 7], [no, no, no, no, no], no),
+            (no, "#geheim", &[8], [no, no, no, yes, yes], yes),
+            (no, "#geheim", &[4, 10], [no, yes, yes, yes, yes], yes),
+            (no, "#geheim", &[30], [no, no, no, no, no], no),
+            (no, "#geheim", &[0], [yes, no, no, no, no], no),
+        ] {
+            assert_eq!(
+                private(&turns, inside, marker, steps),
+                (expected.to_vec(), ends),
+                "inside={inside} marker={marker} steps={steps:?}"
+            );
+        }
+        let last = [("user", 4, "one")];
+        assert_eq!(private(&last, no, "#nomem", &[6]), (vec![yes], yes));
+        assert_eq!(private(&[], yes, "#nomem", &[]), (vec![], yes));
+
+        // A message sent again with the marker: agy wrote it before the cursor.
+        let mut again = delta(&turns, Some("zero #nomem"));
+        assert!(!mark_private(&mut again, no, Some("#nomem"), &[]));
+        assert_eq!(marked(&again), [yes, yes, yes, no, no]);
+        let mut off = delta(&turns, Some("zero #nomem"));
+        assert!(!mark_private(&mut off, no, None, &[]));
+        assert_eq!(marked(&off), [no; 5]);
+    }
+
+    #[test]
+    fn a_private_turn_teaches_the_redactor_and_is_not_sent() {
+        let mut turns = turns();
+        turns[0].text = "Remember, the root password is Zx81-Qwerty".into();
+        turns[0].private = true;
+        turns[1].text = "Zx81-Qwerty works".into();
+        let sent = |mode: &str| {
+            let env = [
+                ("OPENVIKING_REDACT_SECRETS", "1"),
+                ("OPENVIKING_CAPTURE_MODE", mode),
+            ];
+            serde_json::to_string(&build_payloads(&cfg(&env), &turns, None)).unwrap()
+        };
+        let all = sent("semantic");
+        assert!(all.contains("[REDACTED:password] works"), "{all}");
+        assert!(!all.contains("Remember"), "{all}");
+        assert_eq!(sent("keyword"), "[]", "nothing public is worth keeping");
     }
 
     #[test]

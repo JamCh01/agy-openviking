@@ -29,6 +29,7 @@ OpenViking stores three kinds of durable context: memories (facts, preferences, 
 - `search` in its default list mode: deeper than `find` (intent analysis, optionally session-aware). Use it when `find` comes back thin or off-target.
 - `grep` / `glob`: exact text or file-name matching over `viking://` content, for a literal string, identifier or file name that semantic search would blur.
 - `read` / `list` / `tree`: expand URIs (`read` takes several at once), list a directory, print a subtree.
+- `tags` on `search`: when `ov-agy status` lists event tags, pass them to narrow the search to events of this team, project or branch. Every tag you pass must match, and memories other than events carry none of them.
 
 Expand promising hits with `read` before relying on them: an abstract can be staler or thinner than its source.
 

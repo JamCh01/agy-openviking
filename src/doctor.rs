@@ -224,6 +224,8 @@ async fn build_report(args: &DoctorArgs) -> Result<DoctorReport, String> {
         recall_deadline: cfg.recall_deadline_summary(),
         recall_query_expansion: cfg.effective_query_expansion().map(str::to_string),
         redact_secrets: cfg.redact_secrets,
+        private_marker: cfg.private_marker.clone(),
+        event_tags: cfg.event_tags.clone(),
         commit_token_threshold: cfg.commit_token_threshold,
         capture_tool_calls: cfg.capture_tool_calls,
         idle_sweep: cfg.idle_sweep,
@@ -614,6 +616,9 @@ fn check_config(f: &mut Findings, cfg: &ResolvedConfig, args: &DoctorArgs) {
     };
     f.info(format!("peer {peer} (source={})", cfg.peer_origin), "");
     f.info(toggles(cfg), "");
+    if !cfg.event_tags.is_empty() {
+        f.info(format!("event tags: {}", cfg.event_tags.join(", ")), "");
+    }
     if cfg.auto_capture && cfg.commit_idle_seconds > 0 {
         let fallback = if cfg.idle_sweep {
             format!(
@@ -670,7 +675,7 @@ fn on_off(flag: bool) -> &'static str {
 
 fn toggles(cfg: &ResolvedConfig) -> String {
     format!(
-        "recall {} (limit {}, {}, query_expansion={}, peer scope {}, event decay protection {}) · capture {} (tool calls {}, subagents {}, secret redaction {}) · {} · usage {}/{} · compaction re-inject, commit {} · idle sweep {}",
+        "recall {} (limit {}, {}, query_expansion={}, peer scope {}, event decay protection {}) · capture {} (tool calls {}, subagents {}, secret redaction {}) · {} · usage {}/{} · compaction re-inject, commit {} · idle sweep {} · private marker {}",
         on_off(cfg.auto_recall),
         cfg.recall_limit,
         cfg.recall_deadline_summary(),
@@ -686,6 +691,7 @@ fn toggles(cfg: &ResolvedConfig) -> String {
         cfg.usage_output,
         on_off(cfg.auto_commit_on_compact),
         on_off(cfg.idle_sweep),
+        cfg.private_marker.as_deref().unwrap_or("off"),
     )
 }
 

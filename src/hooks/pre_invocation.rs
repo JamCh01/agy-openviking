@@ -1,4 +1,5 @@
-//! `PreInvocation` hook performing turn-deduplicated `OpenViking` context recall.
+//! `PreInvocation` hook performing turn-deduplicated `OpenViking` context recall, and none in a
+//! turn that the user marked as private.
 
 use std::borrow::Cow;
 use std::path::Path;
@@ -11,10 +12,10 @@ use sha2::Sha256;
 
 use crate::client::OvClient;
 use crate::config::{self, ResolvedConfig};
-use crate::hooks::transcript;
+use crate::hooks::transcript::{self, LatestUserTurn};
 use crate::redact::Redactor;
 use crate::startup;
-use crate::wire::{InjectOutput, LastRecallSnapshot, PreInvocationInput};
+use crate::wire::{CommonHookInput, InjectOutput, LastRecallSnapshot, PreInvocationInput};
 
 /// Hard cap below the 30 s hook timeout in `hooks.json`; the recall request itself is bounded
 /// by a deadline that follows the prompt (`ResolvedConfig::recall_deadline`, 3.8 s for a
@@ -25,6 +26,11 @@ const REPLY_MARGIN: Duration = Duration::from_secs(1);
 /// Recall does not start with less than this left of the budget.
 const MIN_RECALL_WINDOW: Duration = Duration::from_millis(500);
 const STATE_LOCK_BUDGET: Duration = Duration::from_millis(150);
+/// How long a subagent's hook waits for each lock of its conversation to turn capture off.
+const SUBAGENT_LOCK_WAIT: Duration = Duration::from_secs(1);
+
+/// Tells the model, once, that the user keeps this turn out of `OpenViking`.
+const PRIVATE_TURN_NOTE: &str = "<openviking-context source=\"private-turn\">\nThe user marked this message as private: OpenViking recalls nothing for this turn and saves nothing of it. Do not store anything from it with OpenViking tools, and look something up there only if this message asks for it.\n</openviking-context>";
 
 /// Executes `PreInvocation` with turn-level SHA-256 deduplication to preserve prompt cache hits.
 pub async fn run(raw_stdin: &str) -> InjectOutput {
@@ -69,22 +75,204 @@ async fn run_inner(raw_stdin: &str, budget_end: Instant) -> InjectOutput {
         return InjectOutput::empty();
     }
 
+    // Whether the turn is private is stored before anything else happens in it: the worker that
+    // a compaction starts reads it, and so does the hook of every subagent.
+    let subagent = parsed.common.is_subagent();
+    let first_call = parsed.invocation_num.unwrap_or(0) == 0;
+    // A message sent while agy works can join the running turn, so a later call can be the first
+    // one to see the marker.
+    let may_turn_private = || {
+        cfg.private_marker.is_some()
+            && !config::load_conversation_state(&cfg, conversation_id).private_turn
+    };
+    let mut message = None;
+    let mut private = false;
+    if subagent {
+        if keep_private_subagent(&cfg, &parsed.common, conversation_id) {
+            if config::load_conversation_state(&cfg, conversation_id)
+                .capture_off
+                .is_none()
+            {
+                // A worker of an earlier task holds the lock. It looks for private steps after
+                // it has read the transcript, which may hold the new task by then.
+                let step = UserMessage::read(&parsed).step();
+                store_private_turn(&cfg, conversation_id, step, true);
+            }
+            // Nothing is ever injected here, and what agy compacted must not be sent.
+            return InjectOutput::empty();
+        }
+    } else if first_call || may_turn_private() {
+        let latest = UserMessage::read(&parsed);
+        private = cfg
+            .private_marker
+            .as_deref()
+            .is_some_and(|marker| latest.is_private(marker));
+        if first_call || private {
+            store_private_turn(&cfg, conversation_id, latest.step(), private);
+            message = Some(latest);
+        }
+    }
+
     // agy compacts without a hook; the startup context is gone from the summary that replaced
     // the history, so it is injected again on the next model call.
-    let subagent = parsed.common.is_subagent();
     let compaction = Box::pin(after_compaction(&cfg, &parsed, conversation_id, subagent)).await;
-    // A subagent works from the task its parent wrote, and the parent's turn already recalled.
-    let recall = if cfg.auto_recall && !subagent && parsed.invocation_num.unwrap_or(0) == 0 {
-        recall(&cfg, &parsed, conversation_id, budget_end).await
-    } else {
-        None
+    let turn_start = match message {
+        Some(message) if private => message.unanswered().map(|_| PRIVATE_TURN_NOTE.to_string()),
+        // A subagent works from the task its parent wrote, and the parent's turn already recalled.
+        Some(message) if cfg.auto_recall => {
+            recall(&cfg, &parsed, &message, conversation_id, budget_end).await
+        }
+        _ => None,
     };
-    let blocks: Vec<String> = [compaction, recall].into_iter().flatten().collect();
+    let blocks: Vec<String> = [compaction, turn_start].into_iter().flatten().collect();
     if blocks.is_empty() {
         InjectOutput::empty()
     } else {
         InjectOutput::new_system(blocks.join("\n\n"))
     }
+}
+
+/// The user's latest message at the first model call of a turn: as the host passes it, and as
+/// the transcript has it.
+struct UserMessage {
+    typed: Option<String>,
+    recorded: Option<LatestUserTurn>,
+    /// `initialNumSteps`: how many steps the transcript has, or will have once it catches up.
+    steps: Option<u64>,
+}
+
+impl UserMessage {
+    fn read(parsed: &PreInvocationInput) -> Self {
+        let recorded = parsed.common.transcript_path.as_deref().and_then(|path| {
+            transcript::extract_latest_user_turn_tail(
+                &transcript::preferred_transcript(Path::new(path)),
+                parsed.initial_num_steps,
+            )
+        });
+        let typed = parsed
+            .common
+            .last_user_input
+            .as_deref()
+            .map(transcript::strip_injected_blocks)
+            .filter(|s| !s.is_empty());
+        Self {
+            typed,
+            recorded,
+            steps: parsed.initial_num_steps,
+        }
+    }
+
+    /// The recorded message, unless the transcript is behind and still ends with an earlier one.
+    fn recorded(&self) -> Option<&LatestUserTurn> {
+        let behind = |last: Option<u64>| {
+            last.zip(self.steps)
+                .is_some_and(|(last, steps)| last.saturating_add(1) < steps)
+        };
+        self.recorded
+            .as_ref()
+            .filter(|message| self.typed.is_none() || !behind(message.last_step))
+    }
+
+    /// Either copy is enough: the transcript may have lost the marker with the end of a long
+    /// message, and it may be behind.
+    fn is_private(&self, marker: &str) -> bool {
+        let recorded = self.recorded().map(|message| message.text.as_str());
+        [self.typed.as_deref(), recorded]
+            .into_iter()
+            .flatten()
+            .any(|text| transcript::has_private_marker(text, marker))
+    }
+
+    /// The step of the message, or the last one before this model call.
+    fn step(&self) -> Option<u64> {
+        self.recorded()
+            .and_then(|message| message.step_index)
+            .or_else(|| self.steps.map(|steps| steps.saturating_sub(1)))
+    }
+
+    /// The message and a number for its turn; `None` when the model has already begun to answer
+    /// it, as when a finished background task wakes it.
+    fn unanswered(&self) -> Option<(&str, u64)> {
+        let turn_id = |message: &LatestUserTurn| {
+            message
+                .step_index
+                .map_or(message.byte_offset, |i| i.saturating_add(1))
+        };
+        match (self.typed.as_deref(), &self.recorded) {
+            (Some(typed), Some(message))
+                if message.truncated
+                    || typed.split_whitespace().eq(message.text.split_whitespace()) =>
+            {
+                (!message.answered).then(|| (typed, turn_id(message)))
+            }
+            (Some(typed), _) => Some((typed, self.steps.unwrap_or(0))),
+            (None, Some(message)) if !message.answered => Some((&message.text, turn_id(message))),
+            _ => None,
+        }
+    }
+}
+
+/// Stores whether the turn that starts at `step` is private, when that changes anything. Steps
+/// from here on are forgotten: the user took their messages back.
+fn store_private_turn(
+    cfg: &ResolvedConfig,
+    conversation_id: &str,
+    step: Option<u64>,
+    private: bool,
+) {
+    let steps = |stored: &[u64]| -> Vec<u64> {
+        stored
+            .iter()
+            .copied()
+            .filter(|earlier| step.is_none_or(|step| *earlier < step))
+            .chain(step.filter(|_| private))
+            .collect()
+    };
+    let state = config::load_conversation_state(cfg, conversation_id);
+    if state.private_turn == private && steps(&state.private_step) == state.private_step {
+        return;
+    }
+    let stored = config::update_conversation_state(cfg, conversation_id, |state| {
+        state.private_turn = private;
+        state.private_step = steps(&state.private_step);
+    });
+    cfg.log_debug(
+        "hook.pre_invocation",
+        "private_turn",
+        json!({ "private": private, "step": step, "stored": stored.is_ok() }),
+    );
+}
+
+/// Turns capture off for a subagent that works in a private turn: its own transcript says
+/// nothing about the marker. Returns whether the turn is private, also when a lock was held for
+/// too long; the subagent's next hook then tries again.
+pub(super) fn keep_private_subagent(
+    cfg: &ResolvedConfig,
+    hook: &CommonHookInput,
+    conversation_id: &str,
+) -> bool {
+    let root = hook.root_conversation_id.as_deref().unwrap_or_default();
+    if !config::load_conversation_state(cfg, root).private_turn {
+        return false;
+    }
+    let state = config::load_conversation_state(cfg, conversation_id);
+    if state.capture_off.is_none() {
+        let marked = config::mark_capture_off(cfg, conversation_id, "private", SUBAGENT_LOCK_WAIT);
+        if marked.is_ok() {
+            // The sweep retires the mark once agy has deleted this transcript.
+            let _ = config::update_conversation_state(cfg, conversation_id, |state| {
+                if state.transcript_path.is_none() {
+                    state.transcript_path.clone_from(&hook.transcript_path);
+                }
+            });
+        }
+        cfg.log_debug(
+            "hook",
+            "private_subagent",
+            json!({ "conversation_id": conversation_id, "marked": marked.is_ok() }),
+        );
+    }
+    true
 }
 
 /// Re-injects the startup context and, with `autoCommitOnCompact`, commits what is pending
@@ -280,6 +468,7 @@ fn spawn_finalize(
 async fn recall(
     cfg: &ResolvedConfig,
     parsed: &PreInvocationInput,
+    message: &UserMessage,
     conversation_id: &str,
     budget_end: Instant,
 ) -> Option<String> {
@@ -287,41 +476,9 @@ async fn recall(
     let Ok(Some(_guard)) = config::try_acquire_exclusive_lock(&lock_path) else {
         return None;
     };
-    let recorded = parsed.common.transcript_path.as_deref().and_then(|path| {
-        transcript::extract_latest_user_turn_tail(
-            &transcript::preferred_transcript(Path::new(path)),
-            parsed.initial_num_steps,
-        )
-    });
-    let user_step = recorded.as_ref().and_then(|step| step.step_index);
-    let host_query = parsed
-        .common
-        .last_user_input
-        .as_deref()
-        .map(transcript::strip_injected_blocks)
-        .filter(|s| !s.is_empty());
-    let (query, turn_id) = match (host_query, recorded) {
-        (Some(query), Some(ref step))
-            if step.truncated || query.split_whitespace().eq(step.text.split_whitespace()) =>
-        {
-            if step.answered {
-                return None;
-            }
-            (
-                query,
-                step.step_index
-                    .map_or(step.byte_offset, |i| i.saturating_add(1)),
-            )
-        }
-        (Some(query), _) => (query, parsed.initial_num_steps.unwrap_or(0)),
-        (None, Some(step)) if !step.answered => (
-            step.text,
-            step.step_index
-                .map_or(step.byte_offset, |i| i.saturating_add(1)),
-        ),
-        _ => return None,
-    };
-    let turn_hash = compute_turn_dedup_hash(conversation_id, turn_id, &query);
+    let user_step = message.recorded.as_ref().and_then(|step| step.step_index);
+    let (query, turn_id) = message.unanswered()?;
+    let turn_hash = compute_turn_dedup_hash(conversation_id, turn_id, query);
     let existing_state = config::load_conversation_state(cfg, conversation_id);
     if existing_state.last_recall_hash.as_deref() == Some(turn_hash.as_str()) {
         cfg.log_debug(
@@ -337,7 +494,7 @@ async fn recall(
     }
 
     let compiled_filters = config::compile_input_filters(&cfg.recall_query_filters);
-    let filtered = config::apply_input_filters(&query, &compiled_filters, "user");
+    let filtered = config::apply_input_filters(query, &compiled_filters, "user");
     // `/compact` and other bare commands are not questions; recalled context would only be
     // folded into the compaction summary.
     let command_only = is_bare_slash_command(&filtered.text);

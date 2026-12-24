@@ -13,6 +13,8 @@ const MAX_PEER_ID_LENGTH: usize = 100;
 pub struct PeerResolution {
     pub peer_id: String,
     pub repo_root: PathBuf,
+    /// The checkout's own Git directory; a linked worktree has one inside `common_git_dir`.
+    pub git_dir: PathBuf,
     pub common_git_dir: PathBuf,
     pub remote_normalized: Option<String>,
     pub is_worktree: bool,
@@ -21,6 +23,7 @@ pub struct PeerResolution {
 
 #[derive(Debug, Clone)]
 struct GitDirInfo {
+    git_dir: PathBuf,
     common_dir: PathBuf,
     is_worktree: bool,
 }
@@ -254,6 +257,7 @@ fn inspect_dot_git(dir: &Path) -> Option<GitDirInfo> {
     if meta.is_dir() {
         let canonical = fs::canonicalize(&dot_git).unwrap_or(dot_git);
         return Some(GitDirInfo {
+            git_dir: canonical.clone(),
             common_dir: canonical,
             is_worktree: false,
         });
@@ -281,6 +285,7 @@ fn inspect_dot_git(dir: &Path) -> Option<GitDirInfo> {
             let is_submodule =
                 common_str.contains("/.git/modules/") || common_str.contains("\\.git\\modules\\");
             return Some(GitDirInfo {
+                git_dir,
                 common_dir,
                 is_worktree: !is_submodule,
             });
@@ -288,9 +293,24 @@ fn inspect_dot_git(dir: &Path) -> Option<GitDirInfo> {
     }
 
     Some(GitDirInfo {
+        git_dir: git_dir.clone(),
         common_dir: git_dir,
         is_worktree: false,
     })
+}
+
+/// The branch checked out in the work tree whose own Git directory is `git_dir`; `None` for a
+/// detached HEAD.
+#[must_use]
+pub fn current_branch(git_dir: &Path) -> Option<String> {
+    let head = fs::read_to_string(git_dir.join("HEAD")).ok()?;
+    let branch = head
+        .trim()
+        .strip_prefix("ref:")?
+        .trim_start()
+        .strip_prefix("refs/heads/")?;
+    // A repository with reftable storage keeps its real HEAD elsewhere, and this name here.
+    (!branch.is_empty() && branch != ".invalid").then(|| branch.to_string())
 }
 
 /// Walks upward from `start_dir` to locate `.git` (directory or linked worktree pointer file),
@@ -319,6 +339,7 @@ pub fn resolve_git_peer(start_dir: &Path, home_dir: Option<&Path>) -> Option<Pee
                         return Some(PeerResolution {
                             peer_id,
                             repo_root: current.to_path_buf(),
+                            git_dir: git_info.git_dir,
                             common_git_dir: git_info.common_dir,
                             remote_normalized: Some(norm_remote),
                             is_worktree: git_info.is_worktree,
@@ -335,6 +356,7 @@ pub fn resolve_git_peer(start_dir: &Path, home_dir: Option<&Path>) -> Option<Pee
                 return Some(PeerResolution {
                     peer_id,
                     repo_root: current.to_path_buf(),
+                    git_dir: git_info.git_dir,
                     common_git_dir: git_info.common_dir,
                     remote_normalized: None,
                     is_worktree: git_info.is_worktree,
@@ -517,6 +539,38 @@ mod tests {
             "each checkout without origin is its own peer"
         );
         assert_ne!(main_peer.peer_id, wt_peer.peer_id);
+    }
+
+    /// A linked worktree has its own HEAD. The one in the common directory belongs to the main
+    /// checkout.
+    #[test]
+    fn the_branch_is_read_from_the_checkouts_own_head() {
+        let temp = TempDir::new().unwrap();
+        let repo = temp.path().join("demo");
+        let admin = repo.join(".git/worktrees/tree");
+        let tree = temp.path().join("tree");
+        fs::create_dir_all(&admin).unwrap();
+        fs::create_dir_all(&tree).unwrap();
+        fs::write(tree.join(".git"), format!("gitdir: {}\n", admin.display())).unwrap();
+        fs::write(admin.join("commondir"), "../..\n").unwrap();
+        fs::write(repo.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+        fs::write(admin.join("HEAD"), "ref: refs/heads/feature/标签\n").unwrap();
+        let branch = |dir: &Path| current_branch(&resolve_git_peer(dir, None).unwrap().git_dir);
+
+        assert_eq!(branch(&repo).as_deref(), Some("main"));
+        assert_eq!(branch(&tree).as_deref(), Some("feature/标签"));
+        for head in [
+            "0123456789abcdef0123456789abcdef01234567\n",
+            "ref: refs/remotes/origin/main\n",
+            // What a repository with reftable storage keeps in this file.
+            "ref: refs/heads/.invalid\n",
+            "",
+        ] {
+            fs::write(admin.join("HEAD"), head).unwrap();
+            assert_eq!(branch(&tree), None, "{head:?}");
+        }
+        fs::remove_file(admin.join("HEAD")).unwrap();
+        assert_eq!(branch(&tree), None);
     }
 
     #[test]

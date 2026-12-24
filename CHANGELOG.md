@@ -24,6 +24,14 @@ that section as the GitHub release notes.
   captured message, whether the setting is on or off, and counts the replaced values by kind
   on stderr. It never shows a value it replaced, sends nothing and writes no file. It exits
   2 for input that cannot be read, is not UTF-8 or is larger than 16 MiB.
+- `#nomem` in a message makes its turn private: until your next message nothing is recalled,
+  sent or queued, and subagents started in it are not captured. A line after the answer
+  confirms it, and the status line shows `private turn`. `privateMarker` or
+  `OPENVIKING_PRIVATE_MARKER` sets another marker or switches it off; repository files cannot.
+- Event tags: `eventTags`, `capture.event_tags` in a repository file or
+  `OPENVIKING_EVENT_TAGS` put `key=value` tags on the event memories of a session, and the MCP
+  `search` tool can filter by them. `{branch}` is the checked-out branch.
+- `ov-agy status` and `ov-agy doctor` show the private marker and the event tags.
 
 ### Changed
 
@@ -68,6 +76,8 @@ that section as the GitHub release notes.
   password from the rest of the batch.
 - The time to redact a text grows with its size, and no longer with the square of the number
   of different secrets in it.
+- After a message was taken back and sent again, the capture worker could start reading in the
+  middle of the new message and lose it. It reads the whole record.
 
 ## [0.4.1] - 2026-12-23
 

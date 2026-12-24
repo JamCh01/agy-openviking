@@ -33,11 +33,18 @@ fn the_capture_state_comes_first_and_the_first_match_wins() {
     let home = Home::new("http://127.0.0.1:9");
     let cli = home.data_dir("antigravity-cli", "openviking");
     write_state_in(&cli, "loud", 0, json!({}));
-    write_state_in(&cli, "quiet", 0, json!({"capture_off": "forgotten"}));
+    let private_turn = json!({"private_turn": true, "last_recall": ended("injected")});
+    write_state_in(&cli, "private", 0, private_turn);
+    write_state_in(
+        &cli,
+        "quiet",
+        0,
+        json!({"capture_off": "forgotten", "private_turn": true}),
+    );
     write_queue(&cli, "0123abcd", 2);
-    let private = home.path().join("private");
-    let quiet = json!({"conversation_id": "quiet", "cwd": private}).to_string();
-    let loud = json!({"conversation_id": "loud", "cwd": private}).to_string();
+    let workspace = home.path().join("private");
+    let of = |id: &str| json!({"conversation_id": id, "cwd": workspace}).to_string();
+    let (quiet, private, loud) = (of("quiet"), of("private"), of("loud"));
 
     let off = ("OPENVIKING_MEMORY_ENABLED", "0");
     let bypass = ("OPENVIKING_BYPASS_SESSION", "1");
@@ -58,6 +65,13 @@ fn the_capture_state_comes_first_and_the_first_match_wins() {
             yellow("not captured (forgotten)")
         )
     );
+    // Nothing is recalled in a private turn, so the recall of the turn before says nothing.
+    for no_recall in [&[][..], &[("OPENVIKING_AUTO_RECALL", "0"), no_capture]] {
+        assert_eq!(
+            line(&home, &private, no_recall),
+            format!("OpenViking private turn · {queue}")
+        );
+    }
     assert_eq!(
         line(&home, &loud, &[no_capture]),
         format!("OpenViking capture off · {queue}")

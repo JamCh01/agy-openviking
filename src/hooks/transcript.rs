@@ -27,6 +27,8 @@ pub struct LatestUserTurn {
     pub step_index: Option<u64>,
     pub answered: bool,
     pub truncated: bool,
+    /// Index of the last step the transcript has, which is the user's own when nothing follows.
+    pub last_step: Option<u64>,
     pub text: String,
 }
 
@@ -41,6 +43,28 @@ pub struct RawTranscriptTurn {
     /// When agy wrote that step (RFC 3339), sent as the message's `created_at`, so a turn
     /// captured late keeps its own time.
     pub created_at: Option<String>,
+    /// Part of a private turn: the redactor learns from it, and nothing of it is captured.
+    pub private: bool,
+}
+
+/// Whether a user message contains the private `marker` on its own, in any ASCII case and with a
+/// full-width `＃` as good as `#`: not inside a longer word, tag or URL fragment. Only ASCII
+/// characters extend it, because Chinese is written without spaces, so `#nomem帮我看看` counts.
+#[must_use]
+pub fn has_private_marker(message: &str, marker: &str) -> bool {
+    let fold = |text: &str| text.to_ascii_lowercase().replace('＃', "#");
+    let text = fold(&strip_injected_blocks(message));
+    let marker = fold(marker);
+    let extends = |c: char| c.is_ascii_alphanumeric() || matches!(c, '_' | '-');
+    text.char_indices().any(|(at, _)| {
+        let before = text[..at].chars().next_back();
+        text[at..]
+            .strip_prefix(marker.as_str())
+            .is_some_and(|rest| {
+                !rest.starts_with(extends)
+                    && !before.is_some_and(|c| extends(c) || matches!(c, '/' | '#'))
+            })
+    })
 }
 
 /// What a user says when something is worth remembering: asking to keep it, preferences and
@@ -98,6 +122,9 @@ pub const MAX_CAPTURE_CHARS: usize = 1_000_000;
 /// Incremental batch of turns and updated file byte cursor read from `transcript.jsonl`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct TranscriptDelta {
+    /// The last user message before the cursor, to which the first turns belong unless they
+    /// start with a new one. After a rewind it can be one that no run has read.
+    pub message_before: Option<LatestUserTurn>,
     pub turns: Vec<RawTranscriptTurn>,
     pub new_byte_offset: u64,
 }
@@ -354,19 +381,26 @@ pub fn extract_latest_user_turn_tail(
     path: &Path,
     before_step: Option<u64>,
 ) -> Option<LatestUserTurn> {
+    latest_user_turn_within(path, u64::MAX, before_step)
+}
+
+/// The latest user message in the first `end` bytes of the transcript.
+fn latest_user_turn_within(
+    path: &Path,
+    end: u64,
+    before_step: Option<u64>,
+) -> Option<LatestUserTurn> {
     let mut file = File::open(path).ok()?;
-    let file_len = file.metadata().ok()?.len();
-    if file_len == 0 {
+    let end = file.metadata().ok()?.len().min(end);
+    if end == 0 {
         return None;
     }
 
     for window in [TAIL_SEEK_WINDOW_BYTES, MAX_TAIL_SCAN_BYTES] {
-        if let Some(found) =
-            scan_latest_user_turn_in_window(&mut file, file_len, window, before_step)
-        {
+        if let Some(found) = scan_latest_user_turn_in_window(&mut file, end, window, before_step) {
             return Some(found);
         }
-        if file_len <= window {
+        if end <= window {
             break;
         }
     }
@@ -376,15 +410,15 @@ pub fn extract_latest_user_turn_tail(
 
 fn scan_latest_user_turn_in_window(
     file: &mut File,
-    file_len: u64,
+    end: u64,
     window_bytes: u64,
     before_step: Option<u64>,
 ) -> Option<LatestUserTurn> {
-    let seek_start = file_len.saturating_sub(window_bytes);
+    let seek_start = end.saturating_sub(window_bytes);
     file.seek(SeekFrom::Start(seek_start)).ok()?;
 
-    let mut buf = Vec::with_capacity((file_len - seek_start) as usize);
-    file.read_to_end(&mut buf).ok()?;
+    let mut buf = Vec::with_capacity((end - seek_start) as usize);
+    file.take(end - seek_start).read_to_end(&mut buf).ok()?;
 
     // Align cleanly on a complete JSONL record boundary when seeking mid-file.
     let slice_offset = if seek_start > 0 {
@@ -427,10 +461,9 @@ fn scan_latest_user_turn_in_window(
         {
             break;
         }
-        if record["source"] == "MODEL" {
-            if let Some(ref mut user) = latest {
-                user.answered = true;
-            }
+        if let Some(ref mut user) = latest {
+            user.answered |= record["source"] == "MODEL";
+            user.last_step = step_index.or(user.last_step);
         }
         if let Some(turn) = parse_transcript_record(&record) {
             if turn.role == "user" {
@@ -441,9 +474,8 @@ fn scan_latest_user_turn_in_window(
                         text: cleaned,
                         step_index,
                         answered: false,
-                        truncated: record["truncated_fields"]
-                            .as_array()
-                            .is_some_and(|fields| fields.iter().any(|f| f == "content")),
+                        truncated: is_shortened(&record),
+                        last_step: step_index,
                     });
                 }
             }
@@ -451,6 +483,13 @@ fn scan_latest_user_turn_in_window(
     }
 
     latest
+}
+
+/// Whether agy cut the end of this record's text off.
+fn is_shortened(record: &Value) -> bool {
+    record["truncated_fields"]
+        .as_array()
+        .is_some_and(|fields| fields.iter().any(|field| field == "content"))
 }
 
 /// Both host transcripts enumerate the same steps. Byte offsets differ if a field was shortened.
@@ -492,6 +531,10 @@ pub fn translate_cursor(old: &Path, new: &Path, offset: u64) -> Result<u64> {
 /// With `flush_pending`, which a finalizing worker sets once the file has stopped changing,
 /// a step still waiting for tool results at the end of the file is emitted with the results
 /// it has: agy will not write the missing ones after a cancelled turn.
+///
+/// A shortened user message may have lost its private marker. The `PreInvocation` hook, which
+/// sees the whole message, stores what it finds before the model starts, so such a message is
+/// left for the next run until a step of the model follows it.
 pub fn read_new_turns_from_offset(
     path: &Path,
     start_offset: u64,
@@ -501,15 +544,14 @@ pub fn read_new_turns_from_offset(
     let file_len = file.metadata()?.len();
     // A cursor past the end means agy dropped records already read: a rolled-back append that
     // a release before 0.3.1 had consumed, or a rewind. What is left was read, so resume after
-    // its last complete record instead of sending the conversation again from the top.
-    let effective_start = if file_len < start_offset {
-        last_record_end(&mut file, file_len)?
-    } else {
-        start_offset
-    };
+    // its last complete record instead of sending the conversation again from the top. After a
+    // rewind the cursor can also stand inside a record that agy wrote later; that one is new.
+    let effective_start = last_record_end(&mut file, start_offset.min(file_len))?;
+    let message_before = latest_user_turn_within(path, effective_start, None);
 
     if effective_start == file_len {
         return Ok(TranscriptDelta {
+            message_before,
             turns: Vec::new(),
             new_byte_offset: effective_start,
         });
@@ -524,6 +566,8 @@ pub fn read_new_turns_from_offset(
     let mut consumed = 0u64;
     let mut committed = 0u64;
     let mut pending: Option<PendingStep> = None;
+    // `committed` before a shortened user message that no step of the model follows yet.
+    let mut unconfirmed: Option<u64> = None;
 
     loop {
         line_buf.clear();
@@ -578,6 +622,9 @@ pub fn read_new_turns_from_offset(
         if capture_step && is_in_progress(&record) {
             break;
         }
+        if step_type == "PLANNER_RESPONSE" {
+            unconfirmed = None;
+        }
         if step_type == "PLANNER_RESPONSE" && is_done(&record) {
             if let Some(step) = PendingStep::from_record(&record, effective_start + consumed) {
                 pending = Some(step);
@@ -586,6 +633,7 @@ pub fn read_new_turns_from_offset(
             }
         }
         if let Some(turn) = parse_transcript_record(&record) {
+            unconfirmed = (turn.role == "user" && is_shortened(&record)).then_some(committed);
             turns.push(turn);
         }
         consumed += bytes_read as u64;
@@ -597,9 +645,13 @@ pub fn read_new_turns_from_offset(
             turns.extend(step.into_turn());
             committed = consumed;
         }
+    } else if let Some(before) = unconfirmed {
+        turns.pop();
+        committed = before;
     }
 
     Ok(TranscriptDelta {
+        message_before,
         turns,
         new_byte_offset: effective_start + committed,
     })
@@ -757,6 +809,7 @@ impl PendingStep {
             tools,
             step_index: self.step_index,
             created_at: self.created_at,
+            private: false,
         })
     }
 }
@@ -862,6 +915,7 @@ fn parse_transcript_record(obj: &Value) -> Option<RawTranscriptTurn> {
                         .get("created_at")
                         .and_then(Value::as_str)
                         .map(str::to_string),
+                    private: false,
                 });
             }
             "PLANNER_RESPONSE" => {
@@ -875,6 +929,7 @@ fn parse_transcript_record(obj: &Value) -> Option<RawTranscriptTurn> {
                         .get("created_at")
                         .and_then(Value::as_str)
                         .map(str::to_string),
+                    private: false,
                 });
             }
             "EPHEMERAL_MESSAGE" | "SYSTEM_MESSAGE" | "TOOL_RESULT" => return None,
@@ -915,6 +970,7 @@ fn parse_transcript_record(obj: &Value) -> Option<RawTranscriptTurn> {
             .get("created_at")
             .and_then(Value::as_str)
             .map(str::to_string),
+        private: false,
     })
 }
 
@@ -1072,7 +1128,8 @@ mod tests {
         let after_large_tool = extract_latest_user_turn_tail(tmp.path(), None)
             .expect("expanded tail scan must still locate prior user turn");
         assert_eq!(
-            after_large_tool, initial_turn,
+            (after_large_tool.byte_offset, after_large_tool.text),
+            (initial_turn.byte_offset, initial_turn.text),
             "byte_offset and text must remain identical across >64 KiB intermediate tool outputs"
         );
     }
@@ -1168,6 +1225,50 @@ mod tests {
                 ),
             ]
         );
+    }
+
+    #[test]
+    fn the_private_marker_counts_only_on_its_own() {
+        for text in [
+            "#nomem",
+            "#nomem帮我看看",
+            "看看#nomem",
+            "看看#nomem这个",
+            "(#nomem)",
+            "#NoMem.",
+            "where is the key? #nomem",
+            "line one\n#nomem\nline three",
+            "，#nomem。",
+            "`#nomem`/x",
+            // What a Chinese input method types for `#` in its full-width mode.
+            "＃nomem 帮我看看",
+            "#nomemory is a word, #nomem is the marker",
+            "<USER_REQUEST>\n#nomem hi\n</USER_REQUEST>\n<ADDITIONAL_METADATA>x</ADDITIONAL_METADATA>",
+        ] {
+            assert!(has_private_marker(text, "#nomem"), "{text}");
+        }
+        for text in [
+            "",
+            "nomem",
+            "# nomem",
+            "#nomemory",
+            "#nomem2",
+            "#nomem_",
+            "#nomem-list",
+            "x#nomem",
+            "7#nomem",
+            "_#nomem",
+            "-#nomem",
+            "##nomem",
+            "＃＃nomem",
+            "https://example.com/#nomem",
+            "<openviking-context>\nnotes on #nomem\n</openviking-context>\nhi",
+        ] {
+            assert!(!has_private_marker(text, "#nomem"), "{text}");
+        }
+        assert!(has_private_marker("这条不记录，谢谢", "不记录"));
+        assert!(has_private_marker("#geheim", "＃geheim"));
+        assert!(has_private_marker("BITTE [Geheim]", "[geheim]"));
     }
 
     #[test]
@@ -1285,6 +1386,57 @@ mod tests {
         writeln!(file).expect("finish the record");
         let delta = read_new_turns_from_offset(file.path(), len, false).expect("read transcript");
         assert_eq!(delta.turns.len(), 1);
+    }
+
+    /// The marker can be gone from a shortened message. The hook that saw the whole one stores
+    /// what it found before the model starts, so the message waits for a step of the model.
+    #[test]
+    fn a_shortened_message_waits_for_the_model() {
+        use serde_json::json;
+        let mut user = json!({"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","content":"a long mess"});
+        let whole = write_lines(std::slice::from_ref(&user));
+        let delta = read_new_turns_from_offset(whole.path(), 0, false).unwrap();
+        assert_eq!(delta.turns.len(), 1, "a whole message shows its marker");
+
+        user["truncated_fields"] = json!(["content"]);
+        let note = json!({"step_index":1,"source":"SYSTEM","type":"SYSTEM_MESSAGE","status":"DONE","content":"note"});
+        let file = write_lines(&[user.clone(), note.clone()]);
+        let len = std::fs::metadata(file.path()).unwrap().len();
+        let delta = read_new_turns_from_offset(file.path(), 0, false).unwrap();
+        assert_eq!((delta.turns.len(), delta.new_byte_offset), (0, 0));
+        let quiet = read_new_turns_from_offset(file.path(), 0, true).unwrap();
+        assert_eq!((quiet.turns.len(), quiet.new_byte_offset), (1, len));
+
+        // A call without its result still says that the model has started.
+        let call = json!({"step_index":2,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","tool_calls":[
+            {"name":"run_command","args":{"CommandLine":"cargo test"}}
+        ]});
+        let file = write_lines(&[user, note, call]);
+        let delta = read_new_turns_from_offset(file.path(), 0, false).unwrap();
+        assert_eq!((delta.turns.len(), delta.new_byte_offset), (1, len));
+    }
+
+    /// After the user takes a message back, agy writes other records where the cursor stood.
+    #[test]
+    fn a_cursor_inside_a_record_reads_all_of_it() {
+        use serde_json::json;
+        let record = |step: u64, text: &str| json!({"step_index":step,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","content":text});
+        let first = record(0, "first");
+        let first_len = format!("{first}\n").len() as u64;
+        let file = write_lines(&[first, record(1, "second")]);
+        let len = std::fs::metadata(file.path()).unwrap().len();
+        for (offset, texts) in [
+            (first_len - 1, &["first", "second"][..]),
+            (first_len, &["second"]),
+            (first_len + 1, &["second"]),
+            (len - 1, &["second"]),
+            (len, &[]),
+        ] {
+            let delta = read_new_turns_from_offset(file.path(), offset, false).unwrap();
+            let read: Vec<&str> = delta.turns.iter().map(|turn| &*turn.text).collect();
+            assert_eq!(read, texts, "cursor at {offset}");
+            assert_eq!(delta.new_byte_offset, len);
+        }
     }
 
     #[test]

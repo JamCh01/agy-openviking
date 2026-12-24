@@ -57,6 +57,10 @@ pub const QUERY_EXPANSION_ALLOWANCE_MS: u64 = 5_000;
 /// chose a mode, so a short prompt is not held up by the expansion step.
 pub const QUERY_EXPANSION_MIN_BUDGET_MS: u64 = 10_000;
 pub const DEFAULT_TIMEOUT_MS: u64 = 15_000;
+/// What a user writes into a message to keep its turn out of `OpenViking` (`privateMarker`).
+pub const DEFAULT_PRIVATE_MARKER: &str = "#nomem";
+/// A session carries at most this many event tags (`eventTags`).
+pub const MAX_EVENT_TAGS: usize = 16;
 
 /// Credential resolution mode controlled by `OPENVIKING_CREDENTIAL_SOURCE`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -179,6 +183,13 @@ pub struct ResolvedConfig {
     /// recall queries before they leave the machine or reach the offline queue. Off unless
     /// `redactSecrets` (personal settings) or `OPENVIKING_REDACT_SECRETS` turns it on.
     pub redact_secrets: bool,
+    /// A user message that contains this word makes its turn private: nothing of it is
+    /// recalled or captured. `None` when switched off. Personal settings and the environment
+    /// only (`privateMarker`), so that no repository can change it for whoever opens it.
+    pub private_marker: Option<String>,
+    /// `key=value` tags the server puts on the event memories it extracts from a session
+    /// (`eventTags`), with `{branch}` replaced by the branch checked out in this workspace.
+    pub event_tags: Vec<String>,
     pub cli_config_path: Option<PathBuf>,
     pub ov_config_path: Option<PathBuf>,
     pub workspace_config_paths: Vec<PathBuf>,
@@ -884,6 +895,28 @@ impl ResolvedConfig {
         let redact_secrets = env_bool(env, "OPENVIKING_REDACT_SECRETS")
             .or_else(|| layer_bool(&layers, &["redactSecrets"]))
             .unwrap_or(false);
+        // Personal like `redactSecrets`. Unlike the other variables, an empty one counts as set:
+        // it switches the marker off.
+        let private_marker = parse_private_marker(
+            env.get("OPENVIKING_PRIVATE_MARKER")
+                .map(|raw| Value::String(raw.clone()))
+                .or_else(|| {
+                    layers
+                        .iter()
+                        .find_map(|layer| layer.get("privateMarker").filter(|v| !v.is_null()))
+                        .cloned()
+                }),
+            &mut warnings,
+        );
+        let event_tags = env_list(env, "OPENVIKING_EVENT_TAGS")
+            .or_else(|| ws_nested_list(&ws_layers, &["capture", "event_tags"]))
+            .or_else(|| layer_list(&layers, &["eventTags"]))
+            .unwrap_or_default();
+        let event_tags = resolve_event_tags(
+            &event_tags,
+            || git_peer::current_branch(&git_peer_res.as_ref()?.git_dir),
+            &mut warnings,
+        );
 
         let recall_query_expansion = env_non_empty(env, "OPENVIKING_RECALL_QUERY_EXPANSION")
             .or_else(|| layer_str(&layers, &["recallQueryExpansion"]))
@@ -964,6 +997,8 @@ impl ResolvedConfig {
             recall_context_timeout_ms,
             recall_query_expansion,
             redact_secrets,
+            private_marker,
+            event_tags,
             cli_config_path: cli_path,
             ov_config_path: ov_path,
             workspace_config_paths,
@@ -1174,6 +1209,116 @@ fn parse_decay_protection(raw: Option<String>, warnings: &mut Vec<String>) -> Op
     }
 }
 
+/// `privateMarker`, or `None` when it is switched off. A value that cannot be a marker keeps
+/// the default and says so. That includes `true`: whoever takes the setting for a switch goes
+/// on writing `#nomem`.
+fn parse_private_marker(raw: Option<Value>, warnings: &mut Vec<String>) -> Option<String> {
+    let default = || Some(DEFAULT_PRIVATE_MARKER.to_string());
+    let Some(raw) = raw else {
+        return default();
+    };
+    let text = match &raw {
+        Value::String(text) => text.trim().to_string(),
+        other => other.to_string(),
+    };
+    if matches!(
+        text.to_ascii_lowercase().as_str(),
+        "" | "off" | "none" | "false" | "0"
+    ) {
+        return None;
+    }
+    let usable = raw.is_string()
+        && text.chars().count() >= 3
+        && !text.contains(char::is_whitespace)
+        && parse_bool_str(&text).is_none();
+    if usable {
+        return Some(text);
+    }
+    warnings.push(format!(
+        "Ignored privateMarker {raw}: use a word of at least 3 characters without whitespace, or off. Using {DEFAULT_PRIVATE_MARKER}."
+    ));
+    default()
+}
+
+/// `eventTags` as the server gets them. A tag that breaks a rule is dropped with a warning; one
+/// that names the branch where none is checked out is left out silently.
+fn resolve_event_tags(
+    raw: &[String],
+    branch: impl Fn() -> Option<String>,
+    warnings: &mut Vec<String>,
+) -> Vec<String> {
+    let mut tags: Vec<(&str, String)> = Vec::new();
+    for tag in raw {
+        let problem = match resolve_event_tag(tag, &branch) {
+            Ok(None) => continue,
+            Ok(Some((key, value))) => {
+                if let Some(known) = tags.iter_mut().find(|(k, _)| *k == key) {
+                    known.1 = value;
+                    continue;
+                }
+                if tags.len() < MAX_EVENT_TAGS {
+                    tags.push((key, value));
+                    continue;
+                }
+                format!("a session has at most {MAX_EVENT_TAGS} tags")
+            }
+            Err(problem) => problem.to_string(),
+        };
+        warnings.push(format!("Ignored event tag {tag:?}: {problem}."));
+    }
+    tags.into_iter()
+        .map(|(key, value)| format!("{key}={value}"))
+        .collect()
+}
+
+/// One event tag as key and value: `None` when it needs a branch and none is checked out, an
+/// error with the rule it breaks when it is not valid.
+fn resolve_event_tag(
+    tag: &str,
+    branch: impl Fn() -> Option<String>,
+) -> Result<Option<(&str, String)>, &'static str> {
+    const BRANCH: &str = "{branch}";
+    let (key, value) = tag.split_once('=').ok_or("expected key=value")?;
+    let allowed = |c: char| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-');
+    if key.is_empty() || key.len() > 64 || !key.chars().all(allowed) {
+        return Err("the key must be 1 to 64 ASCII letters, digits, `_`, `.` or `-`");
+    }
+    if key.ends_with('-') {
+        return Err("the server reads a key that ends in `-` as a subtraction");
+    }
+    if key == "memory_type" {
+        return Err("the server sets memory_type itself");
+    }
+    if value.is_empty() {
+        return Err("the value is empty");
+    }
+    let check = |value: &str| {
+        if value.chars().count() > 128 || value.contains(|c: char| c == ',' || c.is_control()) {
+            return Err(
+                "the value must have at most 128 characters, no comma, no control character",
+            );
+        }
+        Ok(())
+    };
+    let literal = value.replace(BRANCH, "");
+    check(&literal)?;
+    if literal
+        .split_once('{')
+        .is_some_and(|(_, rest)| rest.contains('}'))
+    {
+        return Err("{branch} is the only placeholder");
+    }
+    if literal.len() == value.len() {
+        return Ok(Some((key, literal)));
+    }
+    let Some(branch) = branch() else {
+        return Ok(None);
+    };
+    let value = value.replace(BRANCH, &branch);
+    check(&value)?;
+    Ok(Some((key, value)))
+}
+
 fn parse_extra_headers(raw: &str, warnings: &mut Vec<String>) -> Vec<(String, String)> {
     let Ok(Value::Object(map)) = serde_json::from_str::<Value>(raw) else {
         warnings.push(
@@ -1224,7 +1369,10 @@ const WORKSPACE_SECTIONS: &[(&str, &[&str])] = &[
             "score_threshold",
         ],
     ),
-    ("capture", &["enabled", "commit_token_threshold"]),
+    (
+        "capture",
+        &["enabled", "commit_token_threshold", "event_tags"],
+    ),
     ("bypass", &["session_patterns"]),
     ("usage", &["view", "output"]),
 ];
@@ -1600,6 +1748,24 @@ where
     mutate(&mut state);
     write_json_atomic(&state_path, &state)?;
     Ok(state)
+}
+
+/// Marks a conversation as one that must not be captured, with `reason` as the value of
+/// `ConversationState::capture_off`. Waits up to `wait` for the conversation's lock and again
+/// for its recall lock, so that neither a worker nor a search is in the middle of its work.
+pub fn mark_capture_off(
+    cfg: &ResolvedConfig,
+    conversation_id: &str,
+    reason: &str,
+    wait: Duration,
+) -> Result<()> {
+    let _capture = acquire_exclusive_lock(&cfg.lock_file_path(conversation_id), wait)?;
+    let recall_lock = cfg.lock_file_path(&format!("recall-{conversation_id}"));
+    let _recall = acquire_exclusive_lock(&recall_lock, wait)?;
+    update_conversation_state(cfg, conversation_id, |state| {
+        state.capture_off = Some(reason.to_string());
+    })
+    .map(drop)
 }
 
 // ── Regex Input Filter Engine (sed-style s/d/k + plain regex drop) ────────
@@ -2402,6 +2568,197 @@ mod tests {
         let cfg = ResolvedConfig::load_with_env(Some(&repo), &env);
         assert_eq!(cfg.peer_id, "project", "the workspace file was read");
         assert!(!cfg.redact_secrets);
+    }
+
+    #[test]
+    fn the_private_marker_is_a_personal_setting() {
+        let personal = |value: Value| plugin_config(&json!({"privateMarker": value}), &[]);
+        let env = |value: &str| {
+            plugin_config(
+                &json!({"privateMarker": "#personal"}),
+                &[("OPENVIKING_PRIVATE_MARKER", value)],
+            )
+        };
+        let marker = |cfg: &ResolvedConfig| cfg.private_marker.clone().unwrap_or_default();
+        let quiet = |cfg: &ResolvedConfig| cfg.warnings.is_empty();
+
+        let unset = plugin_config(&json!({}), &[]);
+        assert_eq!((&*marker(&unset), quiet(&unset)), ("#nomem", true));
+        for (cfg, expected) in [
+            (personal(json!("#geheim")), "#geheim"),
+            (personal(json!(" 不记录 ")), "不记录"),
+            (personal(Value::Null), "#nomem"),
+            (env("#env"), "#env"),
+        ] {
+            assert_eq!((&*marker(&cfg), quiet(&cfg)), (expected, true));
+        }
+        for off in ["", "  ", "off", "None", "FALSE", "0"] {
+            for cfg in [personal(json!(off)), env(off)] {
+                assert_eq!((&cfg.private_marker, quiet(&cfg)), (&None, true), "{off:?}");
+            }
+        }
+        for off in [json!(false), json!(0)] {
+            assert_eq!(personal(off.clone()).private_marker, None, "{off}");
+        }
+
+        // A value that cannot be a marker leaves the user with the one the README names. That
+        // includes "true": whoever takes the setting for a switch still writes `#nomem`.
+        for bad in ["#a", "no mem", "no\tmem", "on", "true", "yes"] {
+            for cfg in [personal(json!(bad)), env(bad)] {
+                assert_eq!(marker(&cfg), "#nomem", "{bad:?}");
+                let warned = cfg.warnings.iter().any(|w| w.contains("privateMarker"));
+                assert!(warned, "{bad:?}: {:?}", cfg.warnings);
+            }
+        }
+        for bad in [json!(true), json!(12_345), json!(["#geheim"])] {
+            let cfg = personal(bad.clone());
+            assert_eq!((&*marker(&cfg), quiet(&cfg)), ("#nomem", false), "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_repository_cannot_change_the_private_marker() {
+        let temp = TempDir::new().unwrap();
+        let repo = temp.path().join("repo");
+        fs::create_dir_all(repo.join(".openviking")).unwrap();
+        for name in ["config.json", "config.local.json"] {
+            let body = json!({"peer": {"id": "project"}, "privateMarker": "off",
+                "capture": {"private_marker": "off", "privateMarker": "off"},
+                "plugin": {"privateMarker": "off", "antigravity": {"privateMarker": "off"}}});
+            fs::write(repo.join(".openviking").join(name), body.to_string()).unwrap();
+        }
+        let cfg = load(temp.path(), &repo, &[]);
+        assert_eq!(cfg.peer_id, "project", "the workspace files were read");
+        assert_eq!(cfg.private_marker.as_deref(), Some("#nomem"));
+        for name in ["config.json", "config.local.json"] {
+            for key in ["privateMarker", "capture.privateMarker"] {
+                let warning = format!("Ignoring {key} in workspace {name}");
+                assert!(
+                    cfg.warnings.iter().any(|w| w.contains(&warning)),
+                    "{warning}: {:?}",
+                    cfg.warnings
+                );
+            }
+        }
+        let cfg = load(temp.path(), &repo, &[("OPENVIKING_PRIVATE_MARKER", "#env")]);
+        assert_eq!(cfg.private_marker.as_deref(), Some("#env"));
+    }
+
+    #[test]
+    fn event_tags_keep_what_the_server_can_use() {
+        let tags = |tags: Value| {
+            let cfg = plugin_config(&json!({"eventTags": tags}), &[]);
+            let warnings = cfg.warnings.len();
+            (cfg.event_tags, warnings)
+        };
+        let long = |len: usize| "长".repeat(len);
+        let key = |len: usize| "k".repeat(len);
+        for (raw, expected, warnings) in [
+            (
+                json!(["team=core", "a.b_c-1=x=y {"]),
+                vec!["team=core", "a.b_c-1=x=y {"],
+                0,
+            ),
+            (
+                json!("team=core, project = no,area=api"),
+                vec!["team=core", "area=api"],
+                1,
+            ),
+            // The last value of a repeated key wins, in the place of the first.
+            (json!(["a=1", "b=2", "a=3"]), vec!["a=3", "b=2"], 0),
+            (json!(["plain", "=x", "a=", "ключ=x", "a b=x"]), vec![], 5),
+            (json!(["a=x,y", "b=x\ny", "c=ok"]), vec!["c=ok"], 2),
+            (
+                json!(["a={}", "b={user}", "c={branch", "d=x{{branch}}"]),
+                vec!["c={branch"],
+                3,
+            ),
+            // No repository here, so there is no branch either.
+            (json!(["branch={branch}", "a=b"]), vec!["a=b"], 0),
+            (json!(["branch={branch}{user}"]), vec![], 1),
+            // The server reads these two as arithmetic and as its own tag.
+            (json!(["count-=1", "memory_type=events"]), vec![], 2),
+        ] {
+            let expected: Vec<String> = expected.into_iter().map(str::to_string).collect();
+            assert_eq!(tags(raw.clone()), (expected, warnings), "{raw}");
+        }
+        let limits = [
+            format!("{}=x", key(64)),
+            format!("{}=x", key(65)),
+            format!("v={}", long(128)),
+            format!("w={}", long(129)),
+        ];
+        let kept = vec![limits[0].clone(), limits[2].clone()];
+        assert_eq!(tags(json!(limits)), (kept, 2));
+
+        let many: Vec<String> = (0..18).map(|i| format!("k{i}=v")).collect();
+        let mut first = many[..MAX_EVENT_TAGS].to_vec();
+        assert_eq!(tags(json!(many)), (first.clone(), 2));
+        // A full list still takes another value for a key it has.
+        let again = [&first[..], &["k0=w".to_string()]].concat();
+        first[0] = "k0=w".to_string();
+        assert_eq!(tags(json!(again)), (first, 0));
+    }
+
+    #[test]
+    fn event_tags_come_from_the_environment_the_repository_or_the_user() {
+        let temp = TempDir::new().unwrap();
+        let repo = temp.path().join("repo");
+        git_repo(&repo, None);
+        fs::write(repo.join(".git/HEAD"), "ref: refs/heads/feature/a,b\n").unwrap();
+        fs::create_dir_all(temp.path().join(".openviking")).unwrap();
+        fs::create_dir_all(repo.join(".openviking")).unwrap();
+        fs::write(
+            temp.path().join(".openviking/ovcli.conf"),
+            r#"{"url":"http://127.0.0.1:1933","plugin":{"eventTags":["from=user"]}}"#,
+        )
+        .unwrap();
+        let cfg = load(temp.path(), &repo, &[]);
+        assert_eq!(cfg.event_tags, ["from=user"]);
+
+        for tags in [r#""from=repository,x=1""#, r#"["from=repository", "x=1"]"#] {
+            let body = format!(r#"{{"capture":{{"event_tags":{tags}}}}}"#);
+            fs::write(repo.join(".openviking/config.json"), body).unwrap();
+            let cfg = load(temp.path(), &repo, &[]);
+            assert_eq!(cfg.event_tags, ["from=repository", "x=1"]);
+            assert_eq!(cfg.warnings, Vec::<String>::new());
+        }
+        let env = |tags: &str| load(temp.path(), &repo, &[("OPENVIKING_EVENT_TAGS", tags)]);
+        assert_eq!(env("from=env").event_tags, ["from=env"]);
+        assert_eq!(env("").event_tags, ["from=repository", "x=1"], "unset");
+
+        // A branch name can hold what a tag cannot.
+        let cfg = env("on={branch}, from=env");
+        assert_eq!(cfg.event_tags, ["from=env"]);
+        assert_eq!(cfg.warnings.len(), 1, "{:?}", cfg.warnings);
+        fs::write(repo.join(".git/HEAD"), "ref: refs/heads/feature/a\n").unwrap();
+        assert_eq!(
+            env("on=<{branch}|{branch}>").event_tags,
+            ["on=<feature/a|feature/a>"]
+        );
+    }
+
+    /// A worker holds the conversation's lock while it sends, and a search the recall lock.
+    #[test]
+    fn capture_goes_off_only_when_nothing_is_under_way() {
+        let temp = TempDir::new().unwrap();
+        let cfg = load(temp.path(), temp.path(), &[]);
+        let mark = || mark_capture_off(&cfg, "c", "private", Duration::from_millis(50));
+        let marked = || load_conversation_state(&cfg, "c").capture_off;
+        for name in ["c", "recall-c"] {
+            let held = try_acquire_exclusive_lock(&cfg.lock_file_path(name)).unwrap();
+            assert!(held.is_some());
+            assert!(mark().is_err(), "{name} is held");
+            assert_eq!(marked(), None, "{name}");
+        }
+        mark().unwrap();
+        assert_eq!(marked().as_deref(), Some("private"));
+        assert!(
+            try_acquire_exclusive_lock(&cfg.lock_file_path("c"))
+                .unwrap()
+                .is_some(),
+            "both locks are free again"
+        );
     }
 
     #[test]

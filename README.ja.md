@@ -175,6 +175,14 @@ agy は CLI、デスクトップアプリ、IDE ごとに別々のプラグイ�
 - **`/ov-rule-search`**：不慣れなモジュール、公開インターフェース、セキュリティ境界を変更する前に使います。`ov-agy rule-search` を実行し、プラグイン自身の認証情報でタスクを `POST /api/v1/rules/search` に送り、適用されるチームの制約（`applies_when` / `exception` 条件）を表示します。返された内容が不完全なら、スキルは省かれたルールを読んでから作業に入ります。スキルが以前使っていた MCP の `rule_search` ツールは OpenViking 0.5.10 で削除されました。このエンドポイントは 0.5.10 より前からあり、入力はそのツールと同じです。
 - **`viking-navigator` サブエージェント**：`viking://resources` や `viking://~/memories` を広く調べたいときは、`agy` に委譲を頼めます。まず L0 `.abstract.md` と L1 `.overview.md` の要約で候補を絞り、選んだ L2 の本文だけを読みます。
 
+### メモリに残したくない内容
+
+既定では、完了したすべてのターンをキャプチャします。残したくない内容があるときは次の方法を使います。
+
+- **1 つのメッセージとその回答**：メッセージのどこかに `#nomem` と書きます。そのターンではリコールを行わず、メッセージ、回答、ツール呼び出し、そのターンで起動したサブエージェントのいずれも保存しません。回答の後に確認の 1 行を表示します。次のメッセージは、非公開のメッセージを agy がまだ処理している間に送った場合でも、通常どおりキャプチャします。agy 自身のコンテキストにはそのターンが残るため、後の回答がその内容を繰り返すことがあります。
+- **プロジェクト全体**：`<repo>/.openviking/config.local.json` に `{"capture": {"enabled": false}}` と書きます。1 回の agy の起動だけに適用するには、`OPENVIKING_BYPASS_SESSION=1` を設定します。
+- **パスワードとキーだけ**：[認証情報のマスク](#認証情報のマスク)を有効にします。
+
 ### 認証情報のマスク
 
 既定では無効です。`OPENVIKING_REDACT_SECRETS=true` か、個人の設定の `redactSecrets` で有効にします。リポジトリ内の設定ファイルからは指定できません。有効にすると、キャプチャするメッセージ、ツール呼び出しとその結果、オフラインキュー（以前に入ったエントリも含む）、リコールのクエリ、ルール検索から、書き込みや送信の前に次の認証情報を取り除きます。
@@ -203,7 +211,7 @@ agy は CLI、デスクトップアプリ、IDE ごとに別々のプラグイ�
 5. **OpenViking サーバーの設定**：`~/.openviking/ov.conf`（または `OPENVIKING_CONFIG_FILE`）。`server.*` と `antigravity.*` を含みます
 6. **組み込みの既定値**：`http://127.0.0.1:1933`。どちらの設定ファイルもなく、`OPENVIKING_MEMORY_ENABLED` も設定されていなければ、プラグインは何も出力せず無効のままで、オーバーヘッドもありません。
 
-リポジトリの `.openviking/config.json` と `.openviking/config.local.json` は誰でもコミットできます。そのため、この 2 つのファイルで設定できるのは `peer.{id,source}`、`recall.{enabled,peer_scope,dedup_turns,max_items,score_threshold}`、`capture.{enabled,commit_token_threshold}`、`bypass.session_patterns`、`usage.{view,output}` だけです。`~/.openviking/workspaces/` にある個人用の登録エントリでは同じキーを設定でき、そのエントリが指すリポジトリでは 2 つのファイルより優先されます。
+リポジトリの `.openviking/config.json` と `.openviking/config.local.json` は誰でもコミットできます。そのため、この 2 つのファイルで設定できるのは `peer.{id,source}`、`recall.{enabled,peer_scope,dedup_turns,max_items,score_threshold}`、`capture.{enabled,commit_token_threshold,event_tags}`、`bypass.session_patterns`、`usage.{view,output}` だけです。`~/.openviking/workspaces/` にある個人用の登録エントリでは同じキーを設定でき、そのエントリが指すリポジトリでは 2 つのファイルより優先されます。
 
 フィルター、デバッグログ、タイムアウトなど、そのほかの動作は個人の設定か環境変数だけで決まります。サーバーの URL、API キー、アカウント、ユーザーも同じです。無視されたキーは `ov-agy doctor` がすべて表示します。オフラインキューは、これらの接続情報と peer ごとに分かれています。旧形式の `wal/pending.jsonl` は、手動で復旧できるように残します。
 
@@ -257,9 +265,11 @@ agy は CLI、デスクトップアプリ、IDE ごとに別々のプラグイ�
 | `OPENVIKING_CAPTURE_TOOL_MAX_CHARS` | `1000000` | 異常に大きいツールデータに対する上限（`200`–`1000000`）。大きな出力はサーバー側で外部化されます。上限を超えた値は先頭と末尾を残し、その間を省略マーカーに置き換えます。 |
 | `OPENVIKING_CAPTURE_MODE` | `semantic` | `semantic` は完了したすべてのターンをキャプチャします。`keyword` は、バッチ内のユーザーの発言が何かを覚えておくよう求めているか、好み・決定・個人的な事実を述べている場合にのみ、そのバッチをキャプチャします（判定には上流のトリガー一覧を使い、英語と中国語に対応します）。 |
 | `OPENVIKING_CAPTURE_ASSISTANT_TURNS` | `true` | `false` にすると、回答やツール呼び出しを含めず、ユーザーのメッセージだけをキャプチャします。 |
+| `OPENVIKING_PRIVATE_MARKER` | `#nomem` | このマーカーを含むメッセージのターンは非公開になり、リコールもキャプチャも行いません（個人の設定の `privateMarker`。リポジトリ内の設定ファイルからは指定できません）。マーカーは単独で書く必要があります。大文字と小文字は区別せず、全角の `＃` でもかまいません。`off` で無効になります。別のマーカーには 3 文字以上が必要で、空白は使えません。 |
 | `OPENVIKING_COMMIT_TOKEN_THRESHOLD` | `100000` | 未コミット token がこの値に達したセッションをサーバーがコミットします（`1000`–`1000000`）。OpenViking 0.5.8 以降の上流プラグインと同様に、セッションの `auto_commit_policy.pending_token_threshold` として送信します。リポジトリでは `capture.commit_token_threshold` を設定できます。 |
 | `OPENVIKING_COMMIT_IDLE_SECONDS` | `1800` | この時間アイドル状態が続いたセッションをサーバーがコミットします（`0` で無効。`300` 未満の値は `300` として扱います）。サーバーの `ov.conf` で `memory.session_auto_commit.enabled` を有効にする必要があります。`OPENVIKING_AGY_IDLE_TTL_MS` も引き続きフォールバックとして読み込みます。 |
 | `OPENVIKING_COMMIT_EVERY_TURNS` | *(未設定)* | 任意の追加条件で、ポリシーの `message_count_threshold` として送信します（`1`–`1000`）。 |
+| `OPENVIKING_EVENT_TAGS` | *(空)* | セッションから抽出されるイベントメモリに付けるタグです（最大 16 個）。`key=value` をカンマで区切ります（例：`team=infra,branch={branch}`）。個人の設定では `eventTags`、リポジトリでは `capture.event_tags` です。`{branch}` は、そのターンをキャプチャした時点でチェックアウトされているブランチです。MCP の `search` ツールはこのタグでイベントを絞り込めます（`tags`）。コミットにはその時点のタグが使われるため、ブランチを切り替える前にキャプチャし、切り替えた後にコミットされたターンには新しいブランチ名が付きます。 |
 | `OPENVIKING_IDLE_SWEEP` | `true` | `false` にすると `SessionStart` からのアイドル掃除（オフラインキューの再送、フォールバックとしてのアイドル時のコミット、古い状態の削除）を止めます。 |
 | `OPENVIKING_SKIP_SUBAGENT_SESSIONS` | `false` | agy のサブエージェントの会話をキャプチャしません。既定では、Claude Code プラグインと同様に、各サブエージェントを独立したセッション（`agy-<subagent id>`）としてキャプチャします。公式の Antigravity 連携はサブエージェントの会話をキャプチャしません。 |
 | `OPENVIKING_AUTO_COMMIT_ON_COMPACT` | `true` | agy が会話を圧縮（compact）したときに、セッションをコミットします。 |
