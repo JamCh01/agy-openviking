@@ -175,6 +175,14 @@ The text report exits 1 when a check fails. `--json` exits 0 and carries `ok`.
 - **`/ov-rule-search`** looks up the team's rules before unfamiliar modules, public contracts or security boundaries are modified. It runs `ov-agy rule-search`, which sends the task to `POST /api/v1/rules/search` with the plugin's credentials and prints the compiled team constraints that apply (`applies_when` / `exception` predicates). If the delivery is incomplete, the skill reads the Rules that were left out before acting. OpenViking 0.5.10 removed the MCP `rule_search` tool that the skill used before; this endpoint is older and takes the same input.
 - **The `viking-navigator` subagent** takes over broad surveys of `viking://resources` or `viking://~/memories` when you ask `agy` to delegate them. It sorts candidates by their L0 `.abstract.md` and L1 `.overview.md` summaries, then reads only selected L2 source documents.
 
+### Keeping Something Out of Memory
+
+Every finished turn is captured by default. To keep something out:
+
+- **One message and its answer**: write `#nomem` anywhere in the message. Nothing is recalled for that turn and nothing of it is saved: not the message, the answers, the tool calls, nor subagents started in it. A line after the answer confirms it. Your next message is captured again, even when you send it while agy still works on the private one. agy keeps the private turn in its own context, so a later answer can repeat it.
+- **A whole project**: put `{"capture": {"enabled": false}}` in `<repo>/.openviking/config.local.json`. For a single start of agy, set `OPENVIKING_BYPASS_SESSION=1`.
+- **Only passwords and keys**: turn on [Credential Redaction](#credential-redaction).
+
 ### Credential Redaction
 
 This is off by default. Turn it on with `OPENVIKING_REDACT_SECRETS=true` or with `redactSecrets` in your personal settings; repository files cannot set it. These credentials are then removed from captured messages, tool calls and results, the offline queue (also entries queued earlier), recall queries and rule searches, before anything is written or sent:
@@ -203,7 +211,7 @@ With `OPENVIKING_CREDENTIAL_SOURCE=auto` (the default), `ov-agy` resolves settin
 5. **OpenViking server config**: `~/.openviking/ov.conf` (or `OPENVIKING_CONFIG_FILE`), including `server.*` and `antigravity.*`
 6. **Built-in defaults**: `http://127.0.0.1:1933`. If neither config file nor `OPENVIKING_MEMORY_ENABLED` exists, the plugin stays silently disabled with no overhead.
 
-Anyone can commit a repository's `.openviking/config.json` and `.openviking/config.local.json`. These two files may therefore set only `peer.{id,source}`, `recall.{enabled,peer_scope,dedup_turns,max_items,score_threshold}`, `capture.{enabled,commit_token_threshold}`, `bypass.session_patterns` and `usage.{view,output}`. A personal registry entry in `~/.openviking/workspaces/` with the same keys outranks both for the repository it names.
+Anyone can commit a repository's `.openviking/config.json` and `.openviking/config.local.json`. These two files may therefore set only `peer.{id,source}`, `recall.{enabled,peer_scope,dedup_turns,max_items,score_threshold}`, `capture.{enabled,commit_token_threshold,event_tags}`, `bypass.session_patterns` and `usage.{view,output}`. A personal registry entry in `~/.openviking/workspaces/` with the same keys outranks both for the repository it names.
 
 Filters, debug logging, timeouts and other behavior come from your personal configuration or environment, and so do the server URL, API key, account and user. `ov-agy doctor` lists every ignored key. Offline queues are scoped to those connection details and the peer. The legacy `wal/pending.jsonl` is retained for manual recovery.
 
@@ -257,9 +265,11 @@ Filters, debug logging, timeouts and other behavior come from your personal conf
 | `OPENVIKING_CAPTURE_TOOL_MAX_CHARS` | `1000000` | Upper limit for abnormally large tool payloads (`200`–`1000000`); the server externalizes large output itself. Longer values keep their head and tail around an omission marker. |
 | `OPENVIKING_CAPTURE_MODE` | `semantic` | `semantic` captures every finished turn. `keyword` captures a batch only when the user's words in it ask to remember something or state a preference, decision or personal fact (the upstream trigger list, in English and Chinese). |
 | `OPENVIKING_CAPTURE_ASSISTANT_TURNS` | `true` | Set `false` to capture only the user's messages, without answers or tool calls. |
+| `OPENVIKING_PRIVATE_MARKER` | `#nomem` | A message that contains this marker makes its turn private: nothing is recalled for it and nothing of it is captured (`privateMarker` in your personal settings; repository files cannot set it). The marker must stand on its own; upper and lower case are the same, and a full-width `＃` works too. `off` disables it. Another marker needs at least 3 characters and no spaces. |
 | `OPENVIKING_COMMIT_TOKEN_THRESHOLD` | `100000` | The server commits a session holding this many pending tokens (`1000`–`1000000`); sent as the session's `auto_commit_policy.pending_token_threshold`, as in the upstream plugins since OpenViking 0.5.8. A repository may set `capture.commit_token_threshold`. |
 | `OPENVIKING_COMMIT_IDLE_SECONDS` | `1800` | The server commits a session idle this long (`0` for none; values under `300` count as `300`). Needs `memory.session_auto_commit.enabled` in the server's `ov.conf`. `OPENVIKING_AGY_IDLE_TTL_MS` is still read as a fallback. |
 | `OPENVIKING_COMMIT_EVERY_TURNS` | *(unset)* | Optional extra trigger, sent as the policy's `message_count_threshold` (`1`–`1000`). |
+| `OPENVIKING_EVENT_TAGS` | *(empty)* | Up to 16 comma-separated `key=value` tags for the event memories extracted from your sessions, for example `team=infra,branch={branch}` (`eventTags` in your personal settings, `capture.event_tags` in a repository). `{branch}` is the branch checked out when the turn is captured. The MCP `search` tool can filter events by them (`tags`). A commit uses the tags of that moment, so turns captured before a branch switch and committed after it get the new branch. |
 | `OPENVIKING_IDLE_SWEEP` | `true` | Set `false` to stop `SessionStart` from starting the idle sweep (offline-queue replay, the fallback idle commit, retiring old state). |
 | `OPENVIKING_SKIP_SUBAGENT_SESSIONS` | `false` | Do not capture agy subagent conversations. By default each subagent is captured as a session of its own (`agy-<subagent id>`), as the Claude Code plugin does; the official Antigravity integration does not capture them. |
 | `OPENVIKING_AUTO_COMMIT_ON_COMPACT` | `true` | Commit the session when agy compacts the conversation. |

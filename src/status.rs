@@ -62,6 +62,9 @@ struct StatusReport {
     auto_capture: bool,
     capture_tool_calls: bool,
     redact_secrets: bool,
+    private_marker: Option<String>,
+    /// With `{branch}` resolved for this directory.
+    event_tags: Vec<String>,
     commit_token_threshold: u64,
     /// The commit rule in words, e.g. `server commits at 100000 tokens / 1800 s idle`.
     commit_rule: String,
@@ -145,6 +148,8 @@ fn build_report(
         auto_capture: cfg.auto_capture,
         capture_tool_calls: cfg.capture_tool_calls,
         redact_secrets: cfg.redact_secrets,
+        private_marker: cfg.private_marker.clone(),
+        event_tags: cfg.event_tags.clone(),
         commit_token_threshold: cfg.commit_token_threshold,
         commit_rule: crate::doctor::commit_rule(cfg),
         usage_view: cfg.usage_view.clone(),
@@ -313,6 +318,9 @@ fn render(r: &StatusReport) -> String {
         on_off(r.redact_secrets),
         r.commit_rule
     ));
+    if !r.event_tags.is_empty() {
+        lines.push(format!("  tags      {}", r.event_tags.join(", ")));
+    }
     let inject = r.last_inject.as_ref().map_or_else(
         || "never".to_string(),
         |last| {
@@ -333,11 +341,12 @@ fn render(r: &StatusReport) -> String {
         r.host.map_or_else(String::new, |host| format!(" ({host})"))
     ));
     lines.push(format!(
-        "  toggles   usage {}/{} · commit on compaction {} · idle sweep {}",
+        "  toggles   usage {}/{} · commit on compaction {} · idle sweep {} · private marker {}",
         r.usage_view,
         r.usage_output,
         on_off(r.auto_commit_on_compact),
-        on_off(r.idle_sweep)
+        on_off(r.idle_sweep),
+        r.private_marker.as_deref().unwrap_or("off")
     ));
     lines.join("\n")
 }
@@ -370,6 +379,8 @@ mod tests {
             auto_capture: true,
             capture_tool_calls: true,
             redact_secrets: false,
+            private_marker: Some("#nomem".into()),
+            event_tags: Vec::new(),
             commit_token_threshold: 20_000,
             commit_rule: "server commits at 20000 tokens / 1800 s idle".into(),
             usage_view: "summary".into(),

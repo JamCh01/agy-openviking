@@ -27,8 +27,10 @@ use tokio::task::{self, JoinHandle};
 use tokio::time::Instant;
 
 mod capture_off;
+mod event_tags;
 mod host;
 mod mcp_workspace;
+mod private_turns;
 mod redact_preview;
 mod statusline;
 

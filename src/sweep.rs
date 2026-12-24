@@ -140,10 +140,10 @@ fn list_states(state_dir: &Path) -> Vec<(PathBuf, ConversationState)> {
         .collect()
 }
 
-/// Whether this state still keeps an uncaptured conversation from being captured: agy can
-/// resume it as long as the transcript exists.
+/// Whether this state still keeps something from being captured, a whole conversation or a
+/// private turn: agy can resume it as long as the transcript exists.
 fn guards_a_transcript(state: &ConversationState) -> bool {
-    state.capture_off.is_some()
+    (state.capture_off.is_some() || !state.private_step.is_empty())
         && state
             .transcript_path
             .as_deref()

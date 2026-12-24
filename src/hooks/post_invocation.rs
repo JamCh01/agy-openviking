@@ -15,6 +15,10 @@ use crate::wire::{InjectOutput, PreInvocationInput};
 /// The final answer and the turn's own `OpenViking` calls sit at the end of the transcript.
 const TAIL_BYTES: u64 = 512 * 1024;
 
+/// Takes the place of the source summary after a private turn: the user's only sign that the
+/// marker was recognized.
+const PRIVATE_TURN_LINE: &str = "OpenViking: private turn, not recalled and not saved";
+
 /// Evaluates `PostInvocation` without network access; it only reads local state.
 #[must_use]
 pub fn run_sync(raw_stdin: &str) -> InjectOutput {
@@ -57,7 +61,17 @@ pub fn run_sync(raw_stdin: &str) -> InjectOutput {
     let _ = config::update_conversation_state(&cfg, conversation_id, |s| {
         s.usage_reported_turn = Some(turn.user_step);
     });
-    let Some(report) = format_report(&recalled, &turn, cfg.usage_view == "expanded") else {
+    // The step list and not `private_turn`, which can be about a message that came later.
+    let private = state
+        .private_step
+        .last()
+        .is_some_and(|step| *step >= turn.user_step);
+    let report = if private {
+        Some(PRIVATE_TURN_LINE.to_string())
+    } else {
+        format_report(&recalled, &turn, cfg.usage_view == "expanded")
+    };
+    let Some(report) = report else {
         return InjectOutput::empty();
     };
     cfg.log_debug(

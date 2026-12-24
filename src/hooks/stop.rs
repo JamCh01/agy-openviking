@@ -76,6 +76,13 @@ pub fn run_sync(raw_stdin: &str) -> &'static str {
         cfg.log_debug("hook.stop", "skip_subagent", json!({}));
         return "{}";
     }
+    // Usually marked before its first model call, unless that hook did not get through.
+    if subagent
+        && super::pre_invocation::keep_private_subagent(&cfg, &parsed.common, conversation_id)
+    {
+        cfg.log_debug("hook.stop", "skip_private", json!({}));
+        return "{}";
+    }
 
     let Ok(exe_path) = std::env::current_exe() else {
         cfg.log_debug("hook.stop", "current_exe_failed", json!({}));
