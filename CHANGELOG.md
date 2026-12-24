@@ -54,6 +54,9 @@ that section as the GitHub release notes.
   It shows the query, the hits with their scores and origins, what was left out and the time
   it took. `--show` adds the text agy would get, and `--json` prints everything as one object.
   It leaves no session on the server and writes no file.
+- `ov-agy learned <id>` shows for each commit of a conversation which memories OpenViking
+  added, changed and deleted, or why it could not extract any. `--diff` adds the changed
+  lines. Without an id it takes the running conversation or lists the recent ones.
 - `ov-bench quality` asks each plugin the questions of a file and compares which of the
   expected memories recall injects, at which place in the list and in what time. With
   `--env` it compares two sets of recall settings of one build. It searches a real server

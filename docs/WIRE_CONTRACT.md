@@ -268,6 +268,33 @@ This document locks the verified public HTTP REST, MCP Streamable HTTP, configur
 - **What it cannot delete**: memories the model wrote with the MCP `remember` tool, which the server does not link to a conversation, and sessions of subagents whose state is on another machine. The output says so.
 - Each request gets `timeoutMs` but at least 60 s. The rules above are those of the OpenViking 0.5.10 sources (`server/routers`, `session/compressor_v3.py`, `session/memory`, `service/filesystem`). Previews were compared with a live 0.5.10 server; no deletion has been tried on one.
 
+### 2.7 What a Commit Did (`ov-agy learned`)
+- `learned` asks as `forget` does (§2.6): only `GET` requests, without a peer, each with `timeoutMs` but at least 60 s. It lists the archives with the same request, and the same files tell how a commit ended. It lists them first and reads their files afterwards, so what it shows of a commit that has ended is complete. Any request that fails, other than a 404 with the code `NOT_FOUND`, ends the command without a result.
+- **Files of an archive**:
+
+  | File | What is read of it |
+  | :--- | :--- |
+  | `.done` | that it is there, and its time: the extraction worked |
+  | `.failed.json` | that it is there without a `.done`, and its time: the extraction failed. `error` says why; `stage`, `failed_at` and `skipped` are not read |
+  | `messages.jsonl` | its time, for an extraction that still runs. Never its text |
+  | `memory_diff.json` | what the extraction did to memories (§2.6). A commit that failed can have one too, with what was done before |
+
+- **Times** are the `modTime` of an entry in the listing, such as `2026-12-22T08:55:34Z`. The server passes on what its storage says, so a fraction of a second and another offset are read as well. Without a time that can be read the output has `?`.
+- **Changes**: a commit in several batches lists the changes of each batch in turn, so a memory can be in a record several times. It counts once: as added when it is in `adds`, else as changed, from the first `before` to the last `after`. One that is also in `deletes` counts there as well, because a record does not say what came last. `--diff` compares the two texts line by line, without blank lines and whitespace at the end of a line, and does not show that a line has moved. When the record lacks one of the texts, as for an update that only adds links, it says so.
+- **Why an extraction failed**: `error` has the text of the model's provider or of the server. The first rule that fits names it, without regard to case:
+
+  | Shown | Signs |
+  | :--- | :--- |
+  | `model output limit` | `output-token budget`, `finish_reason='length'` |
+  | `quota used up` | `quota`, `billing` |
+  | `rate limit (429)` | `429`; `rate_limit`, `rate limit`, `too many requests`, `cooling` |
+  | `timeout (504)` | `504`; `timeout`, `timed out` |
+  | `model not available (503)` | `503`; `overloaded`, `unavailable`, `no such model`, `model_not_found` |
+  | `credentials refused (401)` | `401`, `403`; `unauthorized`, `forbidden`, `invalid api key` |
+  | `no connection to the model` | `connection`, `connect error` |
+
+  An HTTP code comes before the words, and of several codes the first one counts. Digits that belong to a longer number or a name are no code. Any other error is shown with its first 160 characters, with `…` for what looks like the address of a server.
+
 ---
 
 ## 3. MCP Streamable HTTP Endpoint (`/mcp`)
@@ -479,6 +506,7 @@ Commands that read them:
   4. The sessions, which hold the list of the memories.
 
   A lock that stays busy, a commit whose extraction still runs or a server without the session stops it before anything is deleted on the server. Exits 0 when every step worked, 1 when one failed or nothing was found, and 2 for a wrong id or `--yes` without one. What is done stays done, and the same command finishes the rest.
+- `ov-agy learned [ID] [--diff]`: what each commit of one conversation did to the memories, the oldest first, then the commits of its subagents (§2.7). It finds the conversation and its subagents as `forget` does. It sends only `GET` requests and writes nothing. Exits 0 when it could show them, 1 when the server did not answer or has no session of the conversation, and 2 for a wrong id.
 - `ov-agy setup [--url URL] [--api-key-stdin | --api-key-env VAR] [--account A --user U] [--no-verify] [--yes] [--dry-run]`: checks the values with `GET /health` (key accepted, not `role=root`) and `GET /api/v1/system/status`, then merges `url`, `api_key`, `account` and `user` into `ovcli.conf` (`OPENVIKING_CLI_CONFIG_FILE`), keeping every other key, after copying the old file to `ovcli.conf.bak-<epoch ms>`. Both files are mode 0600; a file that is not a JSON object is never overwritten.
 
 Hooks and the MCP server learn their data directory from `PLUGIN_DATA`, which a terminal and the agent's shell do not have. `doctor` and `status` read the directory of the first rule that applies:

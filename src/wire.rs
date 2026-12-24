@@ -306,6 +306,9 @@ pub struct OvFsEntry {
     pub is_dir: bool,
     #[serde(default)]
     pub rel_path: Option<String>,
+    /// When it was last written, as `2026-12-22T08:55:34Z`.
+    #[serde(default, rename = "modTime")]
+    pub mod_time: Option<String>,
     #[serde(default)]
     pub name: Option<String>,
     #[serde(default)]
@@ -541,8 +544,8 @@ pub struct OvSkillItem {
     pub description: Option<String>,
 }
 
-/// Session metadata from `GET /api/v1/sessions/{session_id}`; only what the commit policy and
-/// `ov-agy forget` read.
+/// Session metadata from `GET /api/v1/sessions/{session_id}`; only what the commit policy and the
+/// commands about a conversation read.
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct OvSessionMeta {
     #[serde(default)]
@@ -578,6 +581,16 @@ pub struct OvMemoryChange {
     /// What an add or an update left.
     #[serde(default)]
     pub after: String,
+    /// What a delete removed.
+    #[serde(default)]
+    pub deleted_content: Option<String>,
+}
+
+/// The `.failed.json` a commit leaves in its archive when its extraction failed.
+#[derive(Debug, Clone, Deserialize)]
+pub struct OvExtractionFailure {
+    #[serde(default)]
+    pub error: Option<String>,
 }
 
 /// The JSON in the comment `MEMORY_FIELDS` that ends a stored memory; only what tells who wrote
