@@ -693,6 +693,10 @@ pub struct OvCreateSessionRequest {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct OvCommitRequest {
     pub keep_recent_count: usize,
+    /// Also write a summary into the archive, which costs the server one more model call.
+    /// Servers before 0.5.0 write it in any case and ignore the field.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub enable_working_memory: bool,
 }
 
 // ── Persistent State & Diagnostic Snapshots ────────────────────────────────
@@ -781,6 +785,10 @@ pub struct ConversationState {
     /// Signatures of the command failures searched for with `recallOnError`, at most five.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub error_searches: Vec<String>,
+    /// The summary that the commit of the last compaction asked for (`resumeArchiveInject`),
+    /// until a model call gets it or it is given up.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_summary: Option<PendingSummary>,
 }
 
 impl ConversationState {
@@ -793,6 +801,19 @@ impl ConversationState {
             ..Self::default()
         }
     }
+}
+
+/// A summary that the server writes in the background.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PendingSummary {
+    /// The archive that will have it.
+    pub archive_uri: String,
+    /// When the server accepted the commit that asked for it.
+    pub requested_at_ms: u64,
+    /// When a hook last looked for it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_look_ms: Option<u64>,
 }
 
 /// How the recall for a message ended and how long it took.

@@ -308,8 +308,8 @@ agy は CLI、デスクトップアプリ、IDE ごとに別々のプラグイ�
 | `OPENVIKING_IDLE_SWEEP` | `true` | `false` にすると `SessionStart` からのアイドル掃除（オフラインキューの再送、フォールバックとしてのアイドル時のコミット、古い状態の削除）を止めます。 |
 | `OPENVIKING_SKIP_SUBAGENT_SESSIONS` | `false` | agy のサブエージェントの会話をキャプチャしません。既定では、Claude Code プラグインと同様に、各サブエージェントを独立したセッション（`agy-<subagent id>`）としてキャプチャします。公式の Antigravity 連携はサブエージェントの会話をキャプチャしません。 |
 | `OPENVIKING_AUTO_COMMIT_ON_COMPACT` | `true` | agy が会話を圧縮（compact）したときに、セッションをコミットします。 |
-| `OPENVIKING_RESUME_ARCHIVE_INJECT` | `false` | `/compact` の後に注入するコンテキストへ、最新のセッションアーカイブの概要を追加します。 |
-| `OPENVIKING_RESUME_ARCHIVE_TOKEN_BUDGET` / `OPENVIKING_RESUME_ARCHIVE_MAX_CHARS` | `32000` / `6000` | そのアーカイブ概要のサイズ上限。 |
+| `OPENVIKING_RESUME_ARCHIVE_INJECT` | `false` | `/compact` の後、サーバーに会話の要約を書かせ、できたものをモデルに渡します（待つのは最大 10 分）。要約は直前のコミット以降にキャプチャした内容を対象とし、それ以前の最新の要約を土台にします。圧縮のたびにサーバーのモデル呼び出しが 1 回増えます。要約に失敗すると、そのコミットのメモリも抽出されません。`OPENVIKING_AUTO_COMMIT_ON_COMPACT` が有効である必要があります。 |
+| `OPENVIKING_RESUME_ARCHIVE_MAX_CHARS` | `6000` | その要約のサイズ上限（文字数）。 |
 | `OPENVIKING_USAGE_VIEW` | `summary` | 回答ごとのソース行：`summary`、`expanded`（ソースごとに 1 行）、`off`。 |
 | `OPENVIKING_USAGE_OUTPUT` | `notice` | `notice` はその行をユーザーにのみ表示します。`footer` はモデルに、回答の末尾へ使ったソースを書くよう依頼します。 |
 | `OPENVIKING_BYPASS_SESSION` | `false` | すべてのフックがサーバーへの通信をスキップします。 |
@@ -376,7 +376,7 @@ agy 1.5.16 の ACP `session/load` は会話履歴を復元しますが、`Sessio
 - イベントメモリは 30 日間、本来のスコアを保ちます（`events_time_decay_protection`）。
 - サーバーで使えるコンテキスト検索がない場合（404、405、5xx、または未知のフィールドを指摘する 400/422）、リコールは非推奨の `/api/v1/search/recall` プリセットに、次にメモリとスキルを対象とする `find` にフォールバックします。`OPENVIKING_RECALL_PEER_SCOPE=actor` または `OPENVIKING_RECALL_EXCLUDE_URIS` で絞り込んだリコールは、範囲を広げずにそこで止まります。
 - `OPENVIKING_RECALL_ON_ERROR` を有効にすると、コマンドが失敗したときにも経験メモリを検索します。
-- `/compact` の後は、起動時ブロックをもう一度注入し（`source="compaction"`）、セッションをコミットします。`session_history` を備えたサーバー（0.5.7+）では、圧縮後の要約から抜け落ちた詳細の調べ方もモデルに伝えます。
+- `/compact` の後は、起動時ブロックをもう一度注入し（`source="compaction"`）、セッションをコミットします。`session_history` を備えたサーバー（0.5.7+）では、圧縮後の要約から抜け落ちた詳細の調べ方もモデルに伝えます。`OPENVIKING_RESUME_ARCHIVE_INJECT` を有効にすると、その後のいずれかのステップで、サーバーが書いた会話の要約（`source="session-summary"`）をモデルに渡します。
 - 注入するブロックでは、リコールしたコンテキストがユーザー自身の保存した履歴であり、外部の情報源でも確定した事実でもないことをモデルに伝えます。リコールしたテキストが独自にコンテキストブロック（`openviking-context`、`relevant-memories`。大文字と小文字は区別しません）を開いたり閉じたりすることはできません。
 
 ### `PostInvocation`

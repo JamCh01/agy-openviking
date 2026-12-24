@@ -38,6 +38,7 @@ mod private_turns;
 mod recall_on_error;
 mod recall_preview;
 mod redact_preview;
+mod resume;
 mod retry;
 mod statusline;
 
@@ -3930,8 +3931,10 @@ async fn compaction_reinjects_startup_context_once_and_commits() {
             && first.contains("Pass session=\\\"agy-compacted\\\""),
         "{first}"
     );
-    assert!(first.contains("<session-archive session=\\\"agy-compacted\\\">"));
-    assert!(first.contains("archive of agy-compacted"));
+    assert!(
+        !first.contains("archive of"),
+        "the summary comes with a later model call: {first}"
+    );
     assert_eq!(
         invoke(3, "1").trim(),
         "{}",

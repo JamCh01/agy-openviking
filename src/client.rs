@@ -283,36 +283,6 @@ impl OvClient {
         env.result
     }
 
-    pub async fn latest_archive(
-        &self,
-        session: &str,
-        token_budget: usize,
-        timeout: Duration,
-    ) -> Option<String> {
-        let path = urlencoding_segment(session);
-        let env = self
-            .http
-            .get(format!(
-                "{}/api/v1/sessions/{path}/context",
-                self.cfg.base_url
-            ))
-            .headers(self.default_headers())
-            .query(&[("token_budget", token_budget.to_string())])
-            .timeout(timeout)
-            .send_on(self)
-            .await
-            .ok()?
-            .error_for_status()
-            .ok()?
-            .json::<OvEnvelope<Value>>()
-            .await
-            .ok()?;
-        env.result?
-            .get("latest_archive_overview")?
-            .as_str()
-            .map(str::to_owned)
-    }
-
     /// Lists both skill roots through `GET /api/v1/skills`; older servers without the endpoint
     /// return an error and the caller falls back to listing the roots.
     pub async fn list_skills(
@@ -676,22 +646,26 @@ impl OvClient {
         Ok(env.result.unwrap_or_default())
     }
 
-    /// Commits a session via `POST /api/v1/sessions/{session_id}/commit`.
-    pub async fn commit_session(&self, session_id: &str) -> Result<(), ClientError> {
+    /// Commits a session via `POST /api/v1/sessions/{session_id}/commit` and returns the address
+    /// of the new archive, if the reply names one. `with_summary` asks for a summary in it, which
+    /// the server writes in the background.
+    pub async fn commit_session(
+        &self,
+        session_id: &str,
+        with_summary: bool,
+    ) -> Result<Option<String>, ClientError> {
         let encoded_id = urlencoding_segment(session_id);
         let url = format!("{}/api/v1/sessions/{encoded_id}/commit", self.cfg.base_url);
-        let resp = self
-            .http
-            .post(&url)
-            .headers(self.default_headers())
-            .json(&OvCommitRequest {
-                keep_recent_count: 0,
-            })
-            .send_on(self)
-            .await?;
-        let status = resp.status();
-        let text = resp.text().await?;
-        write_outcome(status.as_u16(), &text)
+        let request = self.http.post(url).json(&OvCommitRequest {
+            keep_recent_count: 0,
+            enable_working_memory: with_summary,
+        });
+        let text = self.enveloped(request).await?;
+        // The commit is accepted, whatever else the reply says.
+        let envelope: Option<OvEnvelope<Value>> = serde_json::from_str(&text).ok();
+        let archive =
+            envelope.and_then(|reply| Some(reply.result?["archive_uri"].as_str()?.into()));
+        Ok(archive)
     }
 
     /// Sets the session's auto-commit policy and event tags with

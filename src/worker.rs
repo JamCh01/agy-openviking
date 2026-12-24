@@ -16,6 +16,7 @@ use crate::wal::{WalEntry, WalOp, WalStore};
 use crate::wire::{
     ConversationState, LastCaptureSnapshot, OvAddMessageRequest, OvAutoCommitPolicy,
     OvEventExtractionConfig, OvMemoryExtractionConfig, OvMessagePart, OvSessionConfigRequest,
+    PendingSummary,
 };
 
 /// A worker runs detached from the hook, so it can wait for an earlier worker of the same
@@ -226,6 +227,7 @@ pub async fn run(args: WorkerArgs) -> Result<()> {
     }
 
     let mut commit = "pending";
+    let mut archive = None;
     let mut pending_tokens = None;
     if uncommitted > 0 {
         let due = if args.finalize {
@@ -260,8 +262,15 @@ pub async fn run(args: WorkerArgs) -> Result<()> {
             }
         }
         if due && commit == "pending" {
-            commit =
-                commit_or_queue(&client, &cfg, &ov_session_id, &mut offline, &mut wal_batch).await;
+            (commit, archive) = commit_or_queue(
+                &client,
+                &cfg,
+                &ov_session_id,
+                args.with_summary,
+                &mut offline,
+                &mut wal_batch,
+            )
+            .await;
             if commit != "failed" {
                 uncommitted = 0;
                 uncommitted_bytes = 0;
@@ -291,6 +300,13 @@ pub async fn run(args: WorkerArgs) -> Result<()> {
             state.commit_policy.clone_from(&policy_stored);
             state.commit_policy_unsupported = policy_unsupported;
             state.event_tags.clone_from(&tags_stored);
+            if args.with_summary {
+                state.pending_summary = archive.map(|archive_uri| PendingSummary {
+                    archive_uri,
+                    requested_at_ms: config::now_epoch_ms(),
+                    last_look_ms: None,
+                });
+            }
         },
     )?;
 
@@ -738,17 +754,19 @@ where
     .map(drop)
 }
 
-/// `committed`, `queued` (to replay with the offline queue) or `failed` (rejected for good).
+/// `committed`, `queued` (to replay with the offline queue) or `failed` (rejected for good),
+/// and the archive that the server names for a commit.
 async fn commit_or_queue(
     client: &OvClient,
     cfg: &ResolvedConfig,
     session: &str,
+    with_summary: bool,
     offline: &mut bool,
     batch: &mut Vec<WalEntry>,
-) -> &'static str {
+) -> (&'static str, Option<String>) {
     if !*offline {
-        match client.commit_session(session).await {
-            Ok(()) => return "committed",
+        match client.commit_session(session, with_summary).await {
+            Ok(archive) => return ("committed", archive),
             Err(err) if err.should_queue_to_wal() => *offline = true,
             Err(err) => {
                 cfg.log_debug(
@@ -756,12 +774,12 @@ async fn commit_or_queue(
                     "commit_non_retryable_error",
                     json!({ "error": err.to_string() }),
                 );
-                return "failed";
+                return ("failed", None);
             }
         }
     }
     batch.push(WalEntry::commit(session));
-    "queued"
+    ("queued", None)
 }
 
 #[cfg(test)]

@@ -4,6 +4,7 @@ mod error_recall;
 pub mod post_invocation;
 pub mod pre_invocation;
 pub mod pre_tool;
+mod resume;
 pub mod session_start;
 pub mod stop;
 pub mod transcript;

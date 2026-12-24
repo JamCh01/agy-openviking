@@ -308,8 +308,8 @@ agy 的 CLI、桌面 App 和 IDE 各有一份插件数据。`doctor` 和 `status
 | `OPENVIKING_IDLE_SWEEP` | `true` | 设为 `false` 可禁止 `SessionStart` 启动空闲补扫（重放离线队列、兜底的空闲提交、清理旧状态）。 |
 | `OPENVIKING_SKIP_SUBAGENT_SESSIONS` | `false` | 不采集 agy 子 Agent 的对话。默认每个子 Agent 都作为独立会话（`agy-<subagent id>`）采集，与 Claude Code 插件的做法相同；官方 Antigravity 集成不采集子 Agent 对话。 |
 | `OPENVIKING_AUTO_COMMIT_ON_COMPACT` | `true` | agy 压缩对话时提交会话。 |
-| `OPENVIKING_RESUME_ARCHIVE_INJECT` | `false` | 把最近一次会话归档的概览加入 `/compact` 之后注入的上下文。 |
-| `OPENVIKING_RESUME_ARCHIVE_TOKEN_BUDGET` / `OPENVIKING_RESUME_ARCHIVE_MAX_CHARS` | `32000` / `6000` | 该归档概览的大小限制。 |
+| `OPENVIKING_RESUME_ARCHIVE_INJECT` | `false` | `/compact` 之后，让服务端写一份对话摘要，写好后交给模型，最多等 10 分钟。摘要涵盖上次提交之后采集的内容，并以此前最新的一份摘要为基础。每次压缩会让服务端多调用一次模型；摘要失败时，这次提交的记忆也提取不出来。需要开启 `OPENVIKING_AUTO_COMMIT_ON_COMPACT`。 |
+| `OPENVIKING_RESUME_ARCHIVE_MAX_CHARS` | `6000` | 该摘要的大小限制，单位是字符。 |
 | `OPENVIKING_USAGE_VIEW` | `summary` | 每次回答的来源行：`summary`、`expanded`（每个来源一行）或 `off`。 |
 | `OPENVIKING_USAGE_OUTPUT` | `notice` | `notice` 只向用户显示该行；`footer` 则要求模型在回答末尾列出它用到的来源。 |
 | `OPENVIKING_BYPASS_SESSION` | `false` | 所有钩子都跳过服务端。 |
@@ -376,7 +376,7 @@ flowchart LR
 - 事件记忆在 30 天内分数不衰减（`events_time_decay_protection`）。
 - 服务端没有可用的上下文搜索时（返回 404、405、5xx，或返回指出未知字段的 400/422），召回先回退到已弃用的 `/api/v1/search/recall` 预设，再回退到用 `find` 搜索记忆和技能。用 `OPENVIKING_RECALL_PEER_SCOPE=actor` 或 `OPENVIKING_RECALL_EXCLUDE_URIS` 收窄过范围的召回会直接停止，不会扩大搜索范围。
 - 开启 `OPENVIKING_RECALL_ON_ERROR` 后，命令执行失败时，它也会搜索你的经验记忆。
-- `/compact` 之后，它重新注入启动块（`source="compaction"`）并提交会话。如果服务端支持 `session_history`（0.5.7+），它还会告诉模型怎样查找压缩摘要丢掉的细节。
+- `/compact` 之后，它重新注入启动块（`source="compaction"`）并提交会话。如果服务端支持 `session_history`（0.5.7+），它还会告诉模型怎样查找压缩摘要丢掉的细节。开启 `OPENVIKING_RESUME_ARCHIVE_INJECT` 后，模型在之后的某一步会收到服务端写的对话摘要（`source="session-summary"`）。
 - 注入块会告诉模型：召回的上下文是用户自己保存的历史，不是外部来源，也不是既定事实。召回的文本不能自行开启或关闭上下文块（`openviking-context`、`relevant-memories`，不区分大小写）。
 
 ### `PostInvocation`

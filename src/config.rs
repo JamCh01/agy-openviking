@@ -163,9 +163,9 @@ pub struct ResolvedConfig {
     pub usage_output: String,
     /// Commit pending messages when agy compacts the conversation.
     pub auto_commit_on_compact: bool,
-    /// Add the session archive overview to the context re-injected after a compaction.
+    /// Ask for a summary of the conversation when agy compacts it, and inject the summary once
+    /// the server has written it.
     pub resume_archive_inject: bool,
-    pub resume_archive_token_budget: usize,
     pub resume_archive_max_chars: usize,
     /// `SessionStart` starts the idle sweep unless `OPENVIKING_IDLE_SWEEP=0`.
     pub idle_sweep: bool,
@@ -867,10 +867,6 @@ impl ResolvedConfig {
         let resume_archive_inject = env_bool(env, "OPENVIKING_RESUME_ARCHIVE_INJECT")
             .or_else(|| layer_bool(&layers, &["resumeArchiveInject"]))
             .unwrap_or(false);
-        let resume_archive_token_budget = env_usize(env, "OPENVIKING_RESUME_ARCHIVE_TOKEN_BUDGET")
-            .or_else(|| layer_usize(&layers, &["resumeArchiveTokenBudget"]))
-            .unwrap_or(32_000)
-            .min(128_000);
         let resume_archive_max_chars = env_usize(env, "OPENVIKING_RESUME_ARCHIVE_MAX_CHARS")
             .or_else(|| layer_usize(&layers, &["resumeArchiveMaxChars"]))
             .unwrap_or(6_000)
@@ -995,7 +991,6 @@ impl ResolvedConfig {
             usage_output,
             auto_commit_on_compact,
             resume_archive_inject,
-            resume_archive_token_budget,
             resume_archive_max_chars,
             idle_sweep,
             recall_timeout_ms,

@@ -71,12 +71,11 @@ This document locks the verified public HTTP REST, MCP Streamable HTTP, configur
   }
   ```
 
-### 2.2 Profiles, session archive and skill discovery (`SessionStart`)
+### 2.2 Profiles and skill discovery (`SessionStart`)
 - Queries private home-alias skills `viking://~/skills` and shared account skills `viking://agent/skills` (never uid-less `viking://user/skills`):
   - `GET /api/v1/fs/ls?uri=viking%3A%2F%2F~%2Fskills&include_abstract=true&limit=30`
   - `GET /api/v1/fs/ls?uri=viking%3A%2F%2Fagent%2Fskills&include_abstract=true&limit=30`
 - Reads `profile.md` with `GET /api/v1/content/read` and recursively lists `preferences/` and `entities/` under `viking://~/memories` and the active `viking://~/peers/{peer}/memories`.
-- Requests `latest_archive_overview` from `GET /api/v1/sessions/{session_id}/context?token_budget=1000`. Missing data is skipped.
 - Entry fields: `name`, `uri`, `isDir`, `abstract` (optional), `access` (optional).
 
 ### 2.3 Context-Aware Recall (`POST /api/v1/search/search`)
@@ -228,7 +227,8 @@ This document locks the verified public HTTP REST, MCP Streamable HTTP, configur
     "keep_recent_count": 0
   }
   ```
-  - Response: `{"status": "ok", "result": {"session_id": "...", "status": "accepted", "task_id": "...", "archived": true}}`.
+  - Response: `{"status": "ok", "result": {"session_id": "...", "status": "accepted", "task_id": "...", "archived": true, "archive_uri": "viking://user/alice/sessions/agy-<conversationId>/history/archive_007"}}`. With nothing to archive the result says `"status": "skipped"` and names no archive.
+  - **Summary** (`resumeArchiveInject`, off by default): the commit that a compaction of a top-level conversation starts also carries `"enable_working_memory": true`, and no other commit does: not the sweep's, not the one at the token threshold, not a subagent's, and not one that is replayed from the offline queue. The server then writes a summary to `<archive_uri>/.overview.md` in the background, which costs it one more model call and takes from under a minute to several minutes. When that fails after retries, the whole commit counts as failed. The summary covers the messages of this commit and builds on the newest summary in an earlier archive, so it lacks what the server's own commits took in between. The file starts with a YAML block between two `---` lines, then an empty line and the text; the server also reads files without the block. Servers before 0.5.0 write the summary with every commit and ignore the field.
 
 ### 2.5 Rule Search (`POST /api/v1/rules/search`)
 - `ov-agy rule-search` sends the task context that the `/ov-rule-search` skill wrote, trimmed and, with `redactSecrets` on, without credentials:
@@ -415,6 +415,10 @@ Desktop app 2.43.0 starts rolling out workspace trust: in a folder the user has 
   - Without an error message in the output (`error`, `failed`, `not found`, ... in English, Chinese or Japanese) there is no search: `grep` exits with 1 when nothing matches.
   - When the transcript is still behind after those 300 ms, this call does without the search.
   - A conversation gets at most five searches, one per failure. The state records each before the request (`error_searches`, §6), so a slow server is not asked for it again; if the state cannot be written, there is no search.
+- **Summary after a compaction** (`resumeArchiveInject`, off by default): when the server has accepted the commit that asked for a summary (§2.4), the worker stores its `archive_uri` and the time as `pending_summary` in the state. Later calls of `PreInvocation`, whatever their `invocationNum`, look for the file with `GET /api/v1/content/read?uri=<archive_uri>/.overview.md&raw=false`: 45 s after the commit at the earliest, then at most every 30 s, for at most 1 s each time, and no more after 10 minutes. A 404, any other failure and a file without a text all mean that it is not there yet. The first call that gets it injects the text without the YAML block, cut at `resumeArchiveMaxChars`, as `<openviking-context source="session-summary">` between the compaction block and the recalled context, and removes `pending_summary`.
+  - Hooks of one conversation can run at the same time. Whether to look, and who gets the summary, is therefore decided inside an update of the state; without the update there is no request and no summary.
+  - A newer compaction ends the wait for the summary of the one before. A commit that was queued, refused, skipped or answered without an `archive_uri` leaves nothing to wait for.
+  - In a private turn there is no request, and the summary stays pending. Subagents and conversations with `capture_off` get none.
 - **`stdout` (Context Injected)**:
   ```json
   {
@@ -426,7 +430,7 @@ Desktop app 2.43.0 starts rolling out workspace trust: in a folder the user has 
   }
   ```
   - **Safety Invariants**: Never emit `systemMessage.metadata` on model context. agy 1.5.16 no longer panics on it, but a step carrying `metadata.user_markdown` is hidden from the model entirely, even when `systemMessage` is non-empty (verified live; older builds panicked in `proto_utils.go`). Never emit `decision` on `SessionStart`, `PreInvocation`, or `Stop`.
-  - agy 1.5.16 does not fire `SessionStart` on `--conversation` resume or after `/compact`. Compaction appends a `CHECKPOINT` transcript step holding a model-written summary, so injected startup context is not preserved verbatim. On the next `PreInvocation` (any `invocationNum`), `ov-agy` finds a `CHECKPOINT` newer than the one it last saw, injects the startup block again as `<openviking-context source="compaction">` (plus the session archive overview when `resumeArchiveInject` is on), and, with `autoCommitOnCompact`, starts a detached `ov-agy worker --finalize` that commits the session.
+  - agy 1.5.16 does not fire `SessionStart` on `--conversation` resume or after `/compact`. Compaction appends a `CHECKPOINT` transcript step holding a model-written summary, so injected startup context is not preserved verbatim. On the next `PreInvocation` (any `invocationNum`), `ov-agy` finds a `CHECKPOINT` newer than the one it last saw, injects the startup block again as `<openviking-context source="compaction">`, and, with `autoCommitOnCompact`, starts a detached `ov-agy worker --finalize` that commits the session (with `--with-summary` when `resumeArchiveInject` is on).
 - **`stdout` (No-Op / Error Fallback)**: `{}`
 
 ### 5.2 `PreToolUse` (`hook pre-tool`)
@@ -516,7 +520,7 @@ Files in the plugin data directory (`OPENVIKING_PLUGIN_DATA`, by default `~/.gem
 
 | File | Writer | Content |
 | :--- | :--- | :--- |
-| `state/<conversation>.json` | worker, hooks, `forget` | Transcript cursor, uncommitted turns and bytes, pinned peer, last checkpoint, recall and usage bookkeeping. `capture_off`, when set, says why the conversation is not captured (`ov-agy forget` sets `forgotten`): the worker and the sweep send and commit nothing of it, a queue replay drops what it had queued, and recall searches without a `session_id` (the server creates the session a search names). `root_conversation_id` says which conversation a subagent belongs to. The sweep keeps the file as long as the transcript exists (§2.4). `private_turn`, `private_step` and `cursor_in_private_turn` keep private turns out (§2.4). `error_searches` holds a signature of each failed command searched for (`recallOnError`): a hash of the program name and the error messages without paths, numbers and hex strings. |
+| `state/<conversation>.json` | worker, hooks, `forget` | Transcript cursor, uncommitted turns and bytes, pinned peer, last checkpoint, recall and usage bookkeeping. `capture_off`, when set, says why the conversation is not captured (`ov-agy forget` sets `forgotten`): the worker and the sweep send and commit nothing of it, a queue replay drops what it had queued, and recall searches without a `session_id` (the server creates the session a search names). `root_conversation_id` says which conversation a subagent belongs to. The sweep keeps the file as long as the transcript exists (§2.4). `private_turn`, `private_step` and `cursor_in_private_turn` keep private turns out (§2.4). `error_searches` holds a signature of each failed command searched for (`recallOnError`): a hash of the program name and the error messages without paths, numbers and hex strings. `pending_summary` names the archive that will have the summary of the last compaction (`resumeArchiveInject`), when it was asked for (`requested_at_ms`) and when a hook last looked (`last_look_ms`). |
 | `wal/<scope>/pending.jsonl` | worker | Offline queue for one URL/account/user/key/peer scope; entries expire after `pendingTtlDays` or `pendingMaxRetries`. |
 | `last-recall.json` | `PreInvocation` | `outcome` (`injected`, `no_relevant`, `failed`), `via` (`context`, `recall`, `find`), latency, the deadline it had (`deadline_ms`), query and injected sizes in characters, error. |
 | `last-capture.json` | worker | `turns_captured`, `turns_queued`, `turns_failed` (rejected for good), `batches`, `pending_tokens`, `commit_threshold`, `commit` (`committed`, `queued`, `failed`, `pending`), error. |

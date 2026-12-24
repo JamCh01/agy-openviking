@@ -425,7 +425,10 @@ impl WalStore {
                     };
                     client.add_session_message(&entry.session_id, &req).await
                 }
-                WalOp::Commit => client.commit_session(&entry.session_id).await,
+                WalOp::Commit => {
+                    let committed = client.commit_session(&entry.session_id, false).await;
+                    committed.map(drop)
+                }
             };
 
             match send_res {

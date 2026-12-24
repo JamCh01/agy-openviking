@@ -308,8 +308,8 @@ agy 的 CLI、桌面 App 和 IDE 各有一份外掛資料。`doctor` 和 `status
 | `OPENVIKING_IDLE_SWEEP` | `true` | 設為 `false` 可停止 `SessionStart` 啟動閒置補掃（重播離線佇列、保底的閒置提交、清除舊狀態）。 |
 | `OPENVIKING_SKIP_SUBAGENT_SESSIONS` | `false` | 不擷取 agy 子代理的對話。預設會將每個子代理擷取為獨立的工作階段（`agy-<subagent id>`），與 Claude Code 外掛一致；官方 Antigravity 整合則不會擷取子代理的對話。 |
 | `OPENVIKING_AUTO_COMMIT_ON_COMPACT` | `true` | agy 壓縮對話時提交工作階段。 |
-| `OPENVIKING_RESUME_ARCHIVE_INJECT` | `false` | 將最新的工作階段封存概覽加入 `/compact` 之後注入的脈絡。 |
-| `OPENVIKING_RESUME_ARCHIVE_TOKEN_BUDGET` / `OPENVIKING_RESUME_ARCHIVE_MAX_CHARS` | `32000` / `6000` | 該封存概覽的大小上限。 |
+| `OPENVIKING_RESUME_ARCHIVE_INJECT` | `false` | `/compact` 之後，讓伺服器寫一份對話摘要，寫好後交給模型，最多等 10 分鐘。摘要涵蓋上次提交之後擷取的內容，並以此前最新的一份摘要為基礎。每次壓縮會讓伺服器多呼叫一次模型；摘要失敗時，這次提交的記憶也萃取不出來。需要啟用 `OPENVIKING_AUTO_COMMIT_ON_COMPACT`。 |
+| `OPENVIKING_RESUME_ARCHIVE_MAX_CHARS` | `6000` | 該摘要的大小上限，單位是字元。 |
 | `OPENVIKING_USAGE_VIEW` | `summary` | 每則回答附帶的來源行：`summary`、`expanded`（每個來源一行）或 `off`。 |
 | `OPENVIKING_USAGE_OUTPUT` | `notice` | `notice` 僅向使用者顯示該行；`footer` 則請模型在回答結尾列出它用到的來源。 |
 | `OPENVIKING_BYPASS_SESSION` | `false` | 所有掛鉤都略過伺服器。 |
@@ -376,7 +376,7 @@ flowchart LR
 - 事件記憶在 30 天內維持完整分數（`events_time_decay_protection`）。
 - 伺服器沒有可用的脈絡搜尋時（404、405、5xx，或錯誤訊息指出未知欄位的 400/422），檢索會先回退到已棄用的 `/api/v1/search/recall` 預設集，再回退到以 `find` 搜尋記憶和技能。以 `OPENVIKING_RECALL_PEER_SCOPE=actor` 或 `OPENVIKING_RECALL_EXCLUDE_URIS` 限縮過範圍的檢索會直接停止，不會擴大搜尋範圍。
 - 啟用 `OPENVIKING_RECALL_ON_ERROR` 後，指令執行失敗時，它也會搜尋你的經驗記憶。
-- `/compact` 之後，它會重新注入啟動區塊（`source="compaction"`）並提交工作階段。如果伺服器支援 `session_history`（0.5.7+），它還會告訴模型如何查找壓縮摘要遺漏的細節。
+- `/compact` 之後，它會重新注入啟動區塊（`source="compaction"`）並提交工作階段。如果伺服器支援 `session_history`（0.5.7+），它還會告訴模型如何查找壓縮摘要遺漏的細節。啟用 `OPENVIKING_RESUME_ARCHIVE_INJECT` 後，模型在之後的某一步會收到伺服器寫的對話摘要（`source="session-summary"`）。
 - 注入的區塊會告訴模型：檢索到的脈絡是使用者自己儲存的歷史紀錄，不是外部來源，也不是既定事實。檢索到的文字無法自行開啟或關閉脈絡區塊（`openviking-context`、`relevant-memories`，不分大小寫）。
 
 ### `PostInvocation`

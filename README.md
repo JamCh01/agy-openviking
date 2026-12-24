@@ -308,8 +308,8 @@ Filters, debug logging, timeouts and other behavior come from your personal conf
 | `OPENVIKING_IDLE_SWEEP` | `true` | Set `false` to stop `SessionStart` from starting the idle sweep (offline-queue replay, the fallback idle commit, retiring old state). |
 | `OPENVIKING_SKIP_SUBAGENT_SESSIONS` | `false` | Do not capture agy subagent conversations. By default each subagent is captured as a session of its own (`agy-<subagent id>`), as the Claude Code plugin does; the official Antigravity integration does not capture them. |
 | `OPENVIKING_AUTO_COMMIT_ON_COMPACT` | `true` | Commit the session when agy compacts the conversation. |
-| `OPENVIKING_RESUME_ARCHIVE_INJECT` | `false` | Add the latest session archive overview to the context injected after `/compact`. |
-| `OPENVIKING_RESUME_ARCHIVE_TOKEN_BUDGET` / `OPENVIKING_RESUME_ARCHIVE_MAX_CHARS` | `32000` / `6000` | Size limits for that archive overview. |
+| `OPENVIKING_RESUME_ARCHIVE_INJECT` | `false` | After `/compact`, has the server write a summary of the conversation and gives it to the model once it is written, up to 10 minutes later. The summary covers what was captured since the last commit and builds on the newest earlier one. Each compaction costs the server one more model call, and when the summary fails, the memories of that commit are not extracted either. Needs `OPENVIKING_AUTO_COMMIT_ON_COMPACT`. |
+| `OPENVIKING_RESUME_ARCHIVE_MAX_CHARS` | `6000` | Size limit for that summary, in characters. |
 | `OPENVIKING_USAGE_VIEW` | `summary` | The per-answer source line: `summary`, `expanded` (one line per source) or `off`. |
 | `OPENVIKING_USAGE_OUTPUT` | `notice` | `notice` shows the line to the user only; `footer` asks the model to end its answer with the sources it used. |
 | `OPENVIKING_BYPASS_SESSION` | `false` | Every hook skips the server. |
@@ -376,7 +376,7 @@ With agy 1.5.16, ACP `session/load` restores conversation history without a seco
 - Event memories keep their full score for 30 days (`events_time_decay_protection`).
 - When the server has no working context search (404, 405, 5xx, or a 400/422 naming a field it does not know), recall falls back to the deprecated `/api/v1/search/recall` preset and then to `find` over memories and skills. A recall narrowed by `OPENVIKING_RECALL_PEER_SCOPE=actor` or `OPENVIKING_RECALL_EXCLUDE_URIS` stops instead of searching wider.
 - With `OPENVIKING_RECALL_ON_ERROR` on, it also searches your experience memories after a command has failed.
-- After `/compact` it injects the startup block again (`source="compaction"`) and commits the session. On a server with `session_history` (0.5.7+) it also tells the model how to look up details the compaction summary dropped.
+- After `/compact` it injects the startup block again (`source="compaction"`) and commits the session. On a server with `session_history` (0.5.7+) it also tells the model how to look up details the compaction summary dropped. With `OPENVIKING_RESUME_ARCHIVE_INJECT` on, a later step of the model gets the server's summary of the conversation (`source="session-summary"`).
 - The injected block tells the model that recalled context is the user's own saved history, not an external source or established fact. Recalled text cannot open or close a context block of its own (`openviking-context`, `relevant-memories`, in any letter case).
 
 ### `PostInvocation`
