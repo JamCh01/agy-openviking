@@ -44,7 +44,7 @@
 
 ### 前置条件
 
-1. macOS 或 Linux 上的 **Google Antigravity CLI（`agy`）**。Windows 未经测试：钩子和 MCP 服务都通过 `sh ./scripts/ov-agy` 启动，所以 Git for Windows 自带的 `sh` 必须在 `PATH` 中（安装时选择 “Use Git and optional Unix tools from the Command Prompt”）。
+1. macOS 或 Linux 上的 **Google Antigravity CLI（`agy`）**。Intel Mac 没有预编译的二进制文件，需要[从源码构建](#从源码构建本地开发)。Windows 未经测试：钩子和 MCP 服务都通过 `sh ./scripts/ov-agy` 启动，所以 Git for Windows 自带的 `sh` 必须在 `PATH` 中（安装时选择 “Use Git and optional Unix tools from the Command Prompt”）。
 2. **OpenViking 服务端**，在本机运行（`http://127.0.0.1:1933`），或能通过 HTTPS 访问。
    - **空闲提交**：agy 没有会话结束事件，闲置的对话要靠服务端来提交。这需要 OpenViking 0.4.14 或更高版本，并在它的 `ov.conf` 中设置 `"memory": {"session_auto_commit": {"enabled": true}}`。
    - **TLS**：`ov-agy` 使用 rustls，信任内置的 Mozilla 根证书和操作系统的证书库（macOS 钥匙串、Linux CA 证书包、Windows 证书存储；设置 `SSL_CERT_FILE` / `SSL_CERT_DIR` 后，用它们代替系统证书库）。私有 CA 不在证书库里时，把 `OPENVIKING_CA_CERTS` 指向它的 PEM 文件。
@@ -66,7 +66,7 @@ agy 的 `/plugin` 市场只列出 Google 精选的目录，所以本插件要从
 如果没有本地编译的版本，`./scripts/ov-agy` 第一次启动时会下载预编译的二进制文件：
 
 1. 从 `.antigravity-plugin/plugin.json` 读取插件的 `version`。
-2. 把对应版本和平台的压缩包（`aarch64-apple-darwin`、`x86_64-apple-darwin`、`x86_64-unknown-linux-musl`、`aarch64-unknown-linux-musl` 或 `x86_64-pc-windows-msvc`）下载到单独的临时目录。
+2. 把对应版本和平台的压缩包（`aarch64-apple-darwin`、`x86_64-unknown-linux-musl`、`aarch64-unknown-linux-musl` 或 `x86_64-pc-windows-msvc`）下载到单独的临时目录。
 3. 用 `checksums.txt` 校验压缩包的 **SHA-256**。
 4. 用原子重命名（`mv -f`）把可执行文件放到 `${PLUGIN_DATA}/bin/ov-agy-v<version>`，这样 `mcp-proxy` 和 `SessionStart` 同时启动也不会冲突。
 

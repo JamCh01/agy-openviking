@@ -44,7 +44,7 @@
 
 ### 前提条件
 
-1. macOS または Linux 上の **Google Antigravity CLI（`agy`）**。Windows は未検証です。フックと MCP サーバーは `sh ./scripts/ov-agy` を起動するため、Git for Windows の `sh` が `PATH` 上に必要です（インストール時に「Use Git and optional Unix tools from the Command Prompt」を選んでください）。
+1. macOS または Linux 上の **Google Antigravity CLI（`agy`）**。Intel Mac 向けのビルド済みバイナリはないため、[ソースからビルド](#ソースからのビルドローカル開発)してください。Windows は未検証です。フックと MCP サーバーは `sh ./scripts/ov-agy` を起動するため、Git for Windows の `sh` が `PATH` 上に必要です（インストール時に「Use Git and optional Unix tools from the Command Prompt」を選んでください）。
 2. **OpenViking サーバー**。ローカル（`http://127.0.0.1:1933`）で動いているか、HTTPS で接続できる必要があります。
    - **アイドル時のコミット**：agy にはセッション終了イベントがないため、アイドル状態になった会話はサーバーにコミットさせます。それには OpenViking 0.4.14 以降と、サーバーの `ov.conf` の `"memory": {"session_auto_commit": {"enabled": true}}` が必要です。
    - **TLS**：`ov-agy` は rustls を使い、同梱の Mozilla ルート証明書と OS の証明書ストア（macOS のキーチェーン、Linux の CA バンドル、Windows の証明書ストア。`SSL_CERT_FILE` / `SSL_CERT_DIR` を設定するとストアの代わりにそれを使います）を信頼します。ストアにないプライベート CA は、その PEM ファイルを `OPENVIKING_CA_CERTS` に指定してください。
@@ -66,7 +66,7 @@ agy の `/plugin` マーケットプレイスには Google が選んだカタロ
 ローカルでビルドしたバイナリがない場合、`./scripts/ov-agy` は初回の起動時にビルド済みバイナリをダウンロードします。
 
 1. `.antigravity-plugin/plugin.json` からプラグインの `version` を読みます。
-2. そのバージョンとプラットフォームに合うアーカイブ（`aarch64-apple-darwin`、`x86_64-apple-darwin`、`x86_64-unknown-linux-musl`、`aarch64-unknown-linux-musl`、`x86_64-pc-windows-msvc`）を専用の一時ディレクトリにダウンロードします。
+2. そのバージョンとプラットフォームに合うアーカイブ（`aarch64-apple-darwin`、`x86_64-unknown-linux-musl`、`aarch64-unknown-linux-musl`、`x86_64-pc-windows-msvc`）を専用の一時ディレクトリにダウンロードします。
 3. アーカイブの **SHA-256** を `checksums.txt` と照合します。
 4. アトミックなリネーム（`mv -f`）で実行ファイルを `${PLUGIN_DATA}/bin/ov-agy-v<version>` に置きます。そのため `mcp-proxy` と `SessionStart` が同時に起動しても競合しません。
 

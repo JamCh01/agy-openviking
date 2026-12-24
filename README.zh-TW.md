@@ -44,7 +44,7 @@
 
 ### 前置條件
 
-1. macOS 或 Linux 上的 **Google Antigravity CLI（`agy`）**。Windows 尚未測試：掛鉤和 MCP 伺服器都以 `sh ./scripts/ov-agy` 啟動，因此 Git for Windows 內附的 `sh` 必須在 `PATH` 中（安裝時請選擇「Use Git and optional Unix tools from the Command Prompt」）。
+1. macOS 或 Linux 上的 **Google Antigravity CLI（`agy`）**。Intel Mac 沒有預先編譯的執行檔，需要[從原始碼建置](#從原始碼建置本機開發)。Windows 尚未測試：掛鉤和 MCP 伺服器都以 `sh ./scripts/ov-agy` 啟動，因此 Git for Windows 內附的 `sh` 必須在 `PATH` 中（安裝時請選擇「Use Git and optional Unix tools from the Command Prompt」）。
 2. **OpenViking 伺服器**，在本機執行（`http://127.0.0.1:1933`），或可透過 HTTPS 連線。
    - **閒置提交**：agy 沒有工作階段結束事件，閒置的對話要靠伺服器提交。這需要 OpenViking 0.4.14 或更新版本，並在其 `ov.conf` 中設定 `"memory": {"session_auto_commit": {"enabled": true}}`。
    - **TLS**：`ov-agy` 使用 rustls，信任內建的 Mozilla 根憑證和作業系統的憑證存放區（macOS 鑰匙圈、Linux CA 憑證包、Windows 憑證存放區；設定 `SSL_CERT_FILE` / `SSL_CERT_DIR` 後，會以其取代系統憑證存放區）。私有 CA 不在憑證存放區時，請將 `OPENVIKING_CA_CERTS` 指向其 PEM 檔案。
@@ -66,7 +66,7 @@ agy 的 `/plugin` 市集只列出 Google 精選的目錄，因此本外掛要從
 如果沒有本機編譯的版本，`./scripts/ov-agy` 第一次啟動時會下載預先編譯的執行檔：
 
 1. 從 `.antigravity-plugin/plugin.json` 讀取外掛的 `version`。
-2. 將對應版本和平台的壓縮檔（`aarch64-apple-darwin`、`x86_64-apple-darwin`、`x86_64-unknown-linux-musl`、`aarch64-unknown-linux-musl` 或 `x86_64-pc-windows-msvc`）下載到獨立的暫存目錄。
+2. 將對應版本和平台的壓縮檔（`aarch64-apple-darwin`、`x86_64-unknown-linux-musl`、`aarch64-unknown-linux-musl` 或 `x86_64-pc-windows-msvc`）下載到獨立的暫存目錄。
 3. 以 `checksums.txt` 驗證壓縮檔的 **SHA-256**。
 4. 以原子重新命名（`mv -f`）將執行檔放到 `${PLUGIN_DATA}/bin/ov-agy-v<version>`，這樣 `mcp-proxy` 和 `SessionStart` 同時啟動也不會衝突。
 
