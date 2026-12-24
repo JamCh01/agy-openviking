@@ -84,6 +84,8 @@ esac
 DEST_BIN="${2:-${OPENVIKING_PLUGIN_DATA:-${PLUGIN_DATA:-$HOME/.openviking/agy-plugin}}/bin/ov-agy-v${VERSION}${BIN_EXT}}"
 REPO="${OPENVIKING_AGY_RELEASE_REPO:-JamCh01/agy-openviking}"
 RAW_BASE_URL="${OPENVIKING_RELEASE_BASE_URL:-${OPENVIKING_AGY_RELEASE_BASE_URL:-https://github.com/${REPO}/releases/download/v${VERSION}}}"
+# A mirror can name the version in its address: ".../v{version}".
+RAW_BASE_URL=$(printf '%s\n' "$RAW_BASE_URL" | sed "s/{version}/$VERSION/g")
 BASE_URL="${RAW_BASE_URL%/}"
 
 ARCHIVE="ov-agy-v${VERSION}-${TARGET}.${ARCHIVE_EXT}"

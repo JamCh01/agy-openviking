@@ -72,6 +72,9 @@ pub enum Command {
     /// was installed; with `--yes` captures them, the oldest first. Exits 1 when a step failed
     /// and 2 for a wrong id or folder.
     Import(ImportArgs),
+    /// Installs the newest release of the plugin in the place of this one. Exits 1 when it cannot
+    /// look for one, or when there is one that it cannot install.
+    Update(UpdateArgs),
 }
 
 /// Lifecycle hook events invoked by `agy`.
@@ -348,4 +351,16 @@ pub struct ImportArgs {
     /// Imports them. Without this flag nothing is sent.
     #[arg(long)]
     pub yes: bool,
+}
+
+/// Arguments for `ov-agy update`.
+#[derive(Args, Debug, Clone, Default)]
+pub struct UpdateArgs {
+    /// Only says whether there is a newer version.
+    #[arg(long)]
+    pub check: bool,
+
+    /// Started by `SessionStart`: prints nothing, and installs only with `updates: auto`.
+    #[arg(long, hide = true, conflicts_with = "check")]
+    pub background: bool,
 }

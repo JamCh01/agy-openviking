@@ -72,13 +72,33 @@ agy 的 `/plugin` 市集只列出 Google 精選的目錄，因此本外掛要從
 
 MCP 伺服器會等下載完成，掛鉤不等，因為舊版 agy（CLI 早於 1.5.25，桌面 App 早於 2.39.0）在 `PreToolUse` 掛鉤逾時後會判定工具呼叫失敗。執行檔快取好之前，每個掛鉤都立即回覆（`PreToolUse` 回傳 `ask`，其餘回傳 `{}`），並只在背景啟動一次下載。
 
-### 受限網路與鏡像
+### 更新
 
-在中國大陸、企業內網或隔離網路中，請將 `OPENVIKING_RELEASE_BASE_URL` 設為 GitHub Release 檔案的鏡像或代理網址。該處必須有 `ov-agy-v<version>-<target>.tar.gz` / `.zip` 和 `checksums.txt`：
+agy 不會更新外掛，因此新對話開始時，`ov-agy` 會在背景向 GitHub 查詢最新版本：每天最多一次，查詢失敗時每小時最多一次。有新版本時，對話開頭會有一行提示，每天最多一次。這行只有你看得到，模型看不到。`ov-agy status`、`ov-agy doctor` 和狀態列也會顯示新版本。安裝新版本：
 
 ```bash
-export OPENVIKING_RELEASE_BASE_URL="https://mirror.example.com/JamCh01/agy-openviking/releases/download/v0.4.1"
+~/.gemini/config/plugins/openviking/scripts/ov-agy update
 ```
+
+這個指令先下載新的執行檔，驗證 SHA-256 並試執行，再讓 agy 安裝這個版本。agy 會取代整個外掛目錄，所以如果你在裡面改過或新增過內容，指令會停下來。任何一步失敗，原來的版本都會保留。已經開啟的對話，可能要到結束才會換用新的 MCP 伺服器。加上 `--check`，指令只顯示最新版本是哪個。
+
+平時自動做什麼，由個人設定中的 `updates` 或環境變數 `OPENVIKING_UPDATES` 決定：
+
+- `notify`（預設）：提示有新版本。
+- `auto`：還會在背景安裝，並在下一個對話開頭告訴你。這樣，新版本的程式碼在你看過之前就會在你的機器上執行。主版本號變更時只提示，不自動安裝。
+- `off`：不查詢新版本。`ov-agy update` 仍然可用。
+
+儲存庫內的設定檔不能設定它。查詢時只告訴 GitHub 你目前的版本。從原始碼建置的外掛不會查詢，`update` 也不會取代它。0.4.1 及更早的版本不能自行更新，請重新執行一次上面的安裝指令。要退回舊版本，就指定它的標籤，例如 `agy plugin install https://github.com/JamCh01/agy-openviking/tree/v0.4.1`。如果用的是 `auto`，先改掉這個設定，否則又會更新到最新版本。
+
+### 受限網路與鏡像
+
+在中國大陸、企業內網或隔離網路中，請將 `OPENVIKING_RELEASE_BASE_URL` 設為 GitHub Release 檔案的鏡像或代理網址，其中的 `{version}` 代表版本號。該處必須有 `ov-agy-v<version>-<target>.tar.gz` / `.zip` 和 `checksums.txt`：
+
+```bash
+export OPENVIKING_RELEASE_BASE_URL="https://mirror.example.com/JamCh01/agy-openviking/releases/download/v{version}"
+```
+
+如果網址裡寫的是固定版本，`ov-agy` 就找不到新版本的檔案，也不會提示更新。查詢新版本和 agy 的安裝仍需連線到 github.com。
 
 ### 從原始碼建置（本機開發）
 
@@ -131,6 +151,7 @@ printf '%s\n' "$OV_KEY" | ~/.gemini/config/plugins/openviking/scripts/ov-agy set
 | `ov-agy status` | 用一個畫面顯示外掛目前在做什麼。 |
 | `ov-agy statusline` | 輸出一行文字，供 agy 的狀態列顯示（見下文）。 |
 | `ov-agy setup` | 將驗證過的網址和金鑰寫入 `ovcli.conf`（見上文）。 |
+| `ov-agy update` | 安裝外掛的最新版本。加上 `--check` 只顯示最新版本是哪個（見[更新](#更新)）。 |
 | `ov-agy recall [問題]` | 依自動檢索的方式搜尋一次，並說明結果（見[檢查檢索與萃取](#檢查檢索與萃取)）。 |
 | `ov-agy learned [id]` | 顯示一個對話的每次提交新增、修改、刪除了哪些記憶（見[檢查檢索與萃取](#檢查檢索與萃取)）。 |
 | `ov-agy retry [id]` | 列出沒能萃取出記憶的提交；加上 `--yes` 就讓伺服器重新萃取。 |
@@ -152,7 +173,7 @@ agy 的 CLI、桌面 App 和 IDE 各有一份外掛資料。`doctor` 和 `status
 
 `doctor` 的檢查結果標示為 ok/info/warn/fail，分為五個部分：
 
-- **外掛安裝**：manifest、掛鉤、啟動器、MCP 項目、是否在 agy 中啟用、其他 OpenViking 整合。
+- **外掛安裝**：manifest、最近一次更新查詢、掛鉤、啟動器、MCP 項目、是否在 agy 中啟用、其他 OpenViking 整合。
 - **設定**：來源、網址格式檢查、遮蔽後的金鑰、root key 誤用檢查、peer、開關、代理伺服器變數、TLS 根憑證。
 - **伺服器**：`/health` 以及金鑰對應的身分、`/ready`、`/api/v1/system/status`、試讀 `viking://~/memories`、MCP `tools/list`。如果伺服器就在本機，還會檢查 `ov.conf` 中只有外掛才讀取的設定和讓閒置提交維持停用的設定，以及它的連接埠上有沒有程式在監聽。
 - **記憶萃取**：最近 7 天的提交中，萃取成功、失敗和仍在進行的各有多少，以及失敗的原因。
@@ -160,7 +181,7 @@ agy 的 CLI、桌面 App 和 IDE 各有一份外掛資料。`doctor` 和 `status
 
 有檢查失敗時，文字報告的結束代碼是 1。`--json` 的結束代碼是 0，並帶有 `ok` 欄位。
 
-`statusline` 用於 agy CLI 的狀態列。它輸出一行文字，例如 `OpenViking capturing · recall 4 memories, 0.8 s`：目前的對話是否正在擷取、最近一次檢索找到什麼、離線佇列中有多少筆等待送出。它只讀取本機檔案。若要啟用，將以下內容加入 `~/.gemini/antigravity-cli/settings.json`：
+`statusline` 用於 agy CLI 的狀態列。它輸出一行文字，例如 `OpenViking capturing · recall 4 memories, 0.8 s`：目前的對話是否正在擷取、最近一次檢索找到什麼、離線佇列中有多少筆等待送出，以及外掛有沒有可以安裝的新版本。它只讀取本機檔案。若要啟用，將以下內容加入 `~/.gemini/antigravity-cli/settings.json`：
 
 ```json
 {
@@ -335,7 +356,8 @@ OpenViking 0.6.0 起可以刪除若干天沒有使用的工作階段，但只在
 | `OPENVIKING_PENDING_TTL_DAYS` / `OPENVIKING_PENDING_MAX_RETRIES` | `7` / `50` | 離線佇列項目存放超過此天數，或重試達此次數時會被丟棄。 |
 | `OPENVIKING_DEBUG` | `false` | 將結構化的診斷事件附加到 `OPENVIKING_DEBUG_LOG`（絕不寫入 `stdout`）。 |
 | `OPENVIKING_DEBUG_LOG` | `~/.openviking/logs/agy.jsonl` | `OPENVIKING_DEBUG=true` 時 JSONL 診斷日誌的路徑。 |
-| `OPENVIKING_RELEASE_BASE_URL` | GitHub Releases 網址 | `scripts/fetch-binary.sh` 下載預先編譯的執行檔時使用的 URL 前綴。 |
+| `OPENVIKING_UPDATES` | `notify` | 外掛有新版本時怎麼做（個人設定中的 `updates`；儲存庫內的設定檔不能設定它）：`notify` 提示你，`auto` 還會自動安裝，`off` 不查詢新版本（見[更新](#更新)）。 |
+| `OPENVIKING_RELEASE_BASE_URL` | GitHub Releases 網址 | 下載預先編譯的執行檔時使用的 URL 前綴，其中的 `{version}` 代表版本號（見[受限網路與鏡像](#受限網路與鏡像)）。 |
 
 ## 架構與元件
 
@@ -366,7 +388,7 @@ flowchart LR
 | **`PreToolUse` 掛鉤** | `sh ./scripts/ov-agy hook pre-tool` | 阻止檔案工具開啟 `viking://` 路徑。 |
 | **`Stop` 掛鉤與 worker** | `sh ./scripts/ov-agy hook stop` -> `ov-agy worker` | 在背景儲存已完成的輪次。 |
 | **閒置補掃** | `ov-agy sweep`（由 `SessionStart` 啟動） | 重播離線佇列，清除舊狀態。 |
-| **指令** | `scripts/ov-agy doctor` / `status` / `statusline` / `setup` / `recall` / `learned` / `retry` / `forget` / `import` / `redact` / `rule-search` | 見[指令](#指令)。 |
+| **指令** | `scripts/ov-agy doctor` / `status` / `statusline` / `setup` / `update` / `recall` / `learned` / `retry` / `forget` / `import` / `redact` / `rule-search` | 見[指令](#指令)。 |
 | **子代理** | `agents/viking-navigator.md` | 在背景查閱 `viking://` 目錄樹。 |
 | **技能** | `skills/*/SKILL.md` | 見[技能與子代理](#技能與子代理)。 |
 | **常駐規則** | `rules/openviking-context.md` | 告訴模型如何使用 `viking://` 路徑。 |
@@ -384,7 +406,7 @@ flowchart LR
 ### `SessionStart`
 
 - 它檢查連線，注入 `<openviking-session>` 狀態區塊和 `<openviking-context source="startup">`：使用者與專案設定檔、記憶索引和技能清單，大小不超過 `sessionStartMaxBytes`。啟用 `OPENVIKING_RESOURCE_INDEX` 後，後面還會列出已索引的文件和儲存庫。
-- 伺服器沒有回應、拒絕金鑰或傳回錯誤時，對話開頭會有一行說明。這行只有你看得到，模型看不到。恢復舊對話時沒有這行說明。
+- 伺服器沒有回應、拒絕金鑰或傳回錯誤時，對話開頭會有一行說明。這行只有你看得到，模型看不到。外掛有新版本時，也有這樣一行提示（見[更新](#更新)）。恢復舊對話時兩者都沒有。
 - 它還會啟動閒置補掃。
 - agy 在子代理裡也會執行掛鉤，此時輸入中的 `rootConversationId` 指向最上層的對話。子代理不會收到啟動區塊。
 

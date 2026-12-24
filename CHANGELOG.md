@@ -85,6 +85,20 @@ that section as the GitHub release notes.
 - A new conversation starts with a line that only you see when memory does not work: the
   server does not answer, refuses the API key or answers with an error. It says when messages
   are kept and sent later, and points to `/ov-doctor`. Until now only the debug log had it.
+- The plugin looks for newer versions of itself, which agy does not do. When a conversation
+  starts it asks GitHub in the background, at most once a day, and a line that only you see
+  says when there is one. `ov-agy status`, `ov-agy doctor` and the status line show it too.
+- `ov-agy update` installs the newest release. It downloads the binary, checks its digest and
+  tries it out, then has agy install that release. If a step fails, the installed version
+  stays. agy replaces the whole plugin directory, so the command stops when you have changed
+  or added something there. `--check` only shows which version is the newest.
+- `updates` in your personal settings or `OPENVIKING_UPDATES` says what happens by itself.
+  `notify`, the default, tells you. `auto` also installs new versions, but only names a new
+  major version. With `off` nobody looks. Repository files cannot set it, and a plugin built
+  from source is neither checked nor replaced. Version 0.4.1 and earlier cannot update
+  themselves: run the install command once more to get there.
+- `{version}` in `OPENVIKING_RELEASE_BASE_URL` stands for the version, so that the address of
+  a mirror fits every release.
 - `ov-bench quality` asks each plugin the questions of a file and compares which of the
   expected memories recall injects, at which place in the list and in what time. With
   `--env` it compares two sets of recall settings of one build. It searches a real server

@@ -28,7 +28,7 @@ const RETIRE_AFTER_MS: u64 = 30 * 24 * 60 * 60 * 1000;
 const MAX_FINALIZED_PER_SWEEP: usize = 20;
 
 /// Lock names shared across conversations, which must never be deleted.
-const SHARED_LOCK_PREFIXES: &[&str] = &["wal-", "sweep", "fetch-"];
+const SHARED_LOCK_PREFIXES: &[&str] = &["wal-", "sweep", "fetch-", "update"];
 
 /// Returns `true` when enough time passed since the previous sweep, and records this one.
 #[must_use]
@@ -216,4 +216,33 @@ fn remove_stale_locks(locks_dir: &Path, now: u64) -> usize {
         }
     }
     removed
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_the_lock_of_an_old_conversation_is_removed() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let shared = [
+            "fetch-v1.0.0.lock",
+            "sweep.lock",
+            "update-state.lock",
+            "update.lock",
+            "wal-0123.lock",
+        ];
+        for name in shared.iter().chain(&["agy-c.lock"]) {
+            fs::write(temp.path().join(name), "").unwrap();
+        }
+        let now = config::now_epoch_ms();
+        assert_eq!(remove_stale_locks(temp.path(), now), 0, "it is in use");
+        assert_eq!(remove_stale_locks(temp.path(), now + RETIRE_AFTER_MS), 1);
+        let mut left: Vec<String> = fs::read_dir(temp.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect();
+        left.sort();
+        assert_eq!(left, shared);
+    }
 }

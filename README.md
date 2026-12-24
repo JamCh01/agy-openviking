@@ -72,13 +72,33 @@ If there is no local Cargo build, the first start of `./scripts/ov-agy` download
 
 The MCP server waits for this download. Hooks do not, because older versions of agy (CLI before 1.5.25, desktop app before 2.39.0) fail a tool call whose `PreToolUse` hook times out. Until the binary is cached, each hook answers at once (`ask` for `PreToolUse`, `{}` otherwise) and starts a single background download.
 
-### Restricted Networks and Mirrors
+### Updating
 
-In mainland China, on a corporate intranet or in an air-gapped environment, set `OPENVIKING_RELEASE_BASE_URL` to a mirror or proxy of the GitHub release files. It must serve `ov-agy-v<version>-<target>.tar.gz` / `.zip` and `checksums.txt`:
+agy does not update plugins. When a conversation starts, `ov-agy` therefore asks GitHub in the background for the newest release: at most once a day, or once an hour as long as that fails. If there is a newer version, one line at the start of a conversation says so, at most once a day. Only you see it, not the model. `ov-agy status`, `ov-agy doctor` and the status line show the version too. To install it:
 
 ```bash
-export OPENVIKING_RELEASE_BASE_URL="https://mirror.example.com/JamCh01/agy-openviking/releases/download/v0.4.1"
+~/.gemini/config/plugins/openviking/scripts/ov-agy update
 ```
+
+The command downloads the new binary, checks its SHA-256 digest and tries it out. Then it has agy install the release, which replaces the whole plugin directory. The command therefore stops when you have changed or added something there. If a step fails, the installed version stays. A conversation that is open may keep the old MCP server until it ends. With `--check` the command only shows which version is the newest.
+
+What happens by itself depends on `updates` in your personal settings or `OPENVIKING_UPDATES`:
+
+- `notify` (default): you are told about a new version.
+- `auto`: it is also installed in the background, and the next conversation tells you so. Code of a new release then runs on your machine before you have looked at it. A new major version is only announced.
+- `off`: nobody looks for new versions. `ov-agy update` still works.
+
+Repository files cannot set it. The check tells GitHub only which version you have. For a plugin built from source nobody looks, and `update` does not replace it. Version 0.4.1 and earlier cannot update themselves, so run the install command above once more. To go back to an older version, name its tag, as in `agy plugin install https://github.com/JamCh01/agy-openviking/tree/v0.4.1`. If you use `auto`, change that first, or the newest version comes back.
+
+### Restricted Networks and Mirrors
+
+In mainland China, on a corporate intranet or in an air-gapped environment, set `OPENVIKING_RELEASE_BASE_URL` to a mirror or proxy of the GitHub release files. `{version}` in the address stands for the version. The mirror must serve `ov-agy-v<version>-<target>.tar.gz` / `.zip` and `checksums.txt`:
+
+```bash
+export OPENVIKING_RELEASE_BASE_URL="https://mirror.example.com/JamCh01/agy-openviking/releases/download/v{version}"
+```
+
+With a fixed version in the address, `ov-agy` finds no files for a newer one and does not offer it. The check for a new version and the installation by agy need github.com itself.
 
 ### Build from Source (Local Development)
 
@@ -131,6 +151,7 @@ printf '%s\n' "$OV_KEY" | ~/.gemini/config/plugins/openviking/scripts/ov-agy set
 | `ov-agy status` | Shows on one screen what the plugin is doing right now. |
 | `ov-agy statusline` | Prints one line for agy's status bar (see below). |
 | `ov-agy setup` | Writes a verified url and key to `ovcli.conf` (see above). |
+| `ov-agy update` | Installs the newest release of the plugin. `--check` only shows which one it is (see [Updating](#updating)). |
 | `ov-agy recall [question]` | Searches as automatic recall does and explains the result (see [Checking Recall and Extraction](#checking-recall-and-extraction)). |
 | `ov-agy learned [id]` | Shows which memories each commit of a conversation added, changed or deleted (see [Checking Recall and Extraction](#checking-recall-and-extraction)). |
 | `ov-agy retry [id]` | Lists the commits whose memories could not be extracted and, with `--yes`, has the server extract them again. |
@@ -152,7 +173,7 @@ agy keeps separate plugin data for its CLI, desktop app and IDE. `doctor` and `s
 
 `doctor` reports ok/info/warn/fail findings in five sections:
 
-- **Plugin install**: manifest, hooks, launcher, MCP entry, enablement in agy, other OpenViking integrations.
+- **Plugin install**: manifest, the last check for updates, hooks, launcher, MCP entry, enablement in agy, other OpenViking integrations.
 - **Configuration**: sources, url lint, masked key, root-key guard, peer, toggles, proxy variables, TLS roots.
 - **Server**: `/health` with the identity the key resolves to, `/ready`, `/api/v1/system/status`, a read of `viking://~/memories`, and MCP `tools/list`. For a server on this machine, also `ov.conf` settings that only plugins read or that leave idle commits off, and whether anything listens on its port.
 - **Memory extraction**: how many commits of the last 7 days OpenViking extracted memories from, how many failed and why, and how many still run.
@@ -160,7 +181,7 @@ agy keeps separate plugin data for its CLI, desktop app and IDE. `doctor` and `s
 
 The text report exits 1 when a check fails. `--json` exits 0 and carries `ok`.
 
-`statusline` is for the status bar of the agy CLI. It prints a line such as `OpenViking capturing · recall 4 memories, 0.8 s`: whether this conversation is being captured, what the last recall found, and how many entries wait in the offline queue. It reads local files only. To turn it on, add this to `~/.gemini/antigravity-cli/settings.json`:
+`statusline` is for the status bar of the agy CLI. It prints a line such as `OpenViking capturing · recall 4 memories, 0.8 s`: whether this conversation is being captured, what the last recall found, how many entries wait in the offline queue, and whether there is a newer version of the plugin to install. It reads local files only. To turn it on, add this to `~/.gemini/antigravity-cli/settings.json`:
 
 ```json
 {
@@ -335,7 +356,8 @@ Filters, debug logging, timeouts and other behavior come from your personal conf
 | `OPENVIKING_PENDING_TTL_DAYS` / `OPENVIKING_PENDING_MAX_RETRIES` | `7` / `50` | Offline-queue entries older than this, or retried this often, are dropped. |
 | `OPENVIKING_DEBUG` | `false` | Appends structured diagnostic events to `OPENVIKING_DEBUG_LOG` (never `stdout`). |
 | `OPENVIKING_DEBUG_LOG` | `~/.openviking/logs/agy.jsonl` | File path for JSONL diagnostic logs when `OPENVIKING_DEBUG=true`. |
-| `OPENVIKING_RELEASE_BASE_URL` | GitHub Releases URL | URL prefix from which `scripts/fetch-binary.sh` downloads prebuilt binaries. |
+| `OPENVIKING_UPDATES` | `notify` | What happens when there is a newer version of the plugin (`updates` in your personal settings; repository files cannot set it): `notify` tells you, `auto` also installs it, and with `off` nobody looks for one (see [Updating](#updating)). |
+| `OPENVIKING_RELEASE_BASE_URL` | GitHub Releases URL | URL prefix from which prebuilt binaries are downloaded. `{version}` in it stands for the version (see [Restricted Networks and Mirrors](#restricted-networks-and-mirrors)). |
 
 ## Architecture and Components
 
@@ -366,7 +388,7 @@ flowchart LR
 | **`PreToolUse` Hook** | `sh ./scripts/ov-agy hook pre-tool` | Stops file tools from opening `viking://` paths. |
 | **`Stop` Hook & Worker** | `sh ./scripts/ov-agy hook stop` -> `ov-agy worker` | Saves finished turns in the background. |
 | **Idle Sweep** | `ov-agy sweep` (started by `SessionStart`) | Replays offline queues and retires old state. |
-| **Commands** | `scripts/ov-agy doctor` / `status` / `statusline` / `setup` / `recall` / `learned` / `retry` / `forget` / `import` / `redact` / `rule-search` | See [Commands](#commands). |
+| **Commands** | `scripts/ov-agy doctor` / `status` / `statusline` / `setup` / `update` / `recall` / `learned` / `retry` / `forget` / `import` / `redact` / `rule-search` | See [Commands](#commands). |
 | **Subagent** | `agents/viking-navigator.md` | Explores `viking://` trees in the background. |
 | **Skills** | `skills/*/SKILL.md` | See [Skills and Subagent](#skills-and-subagent). |
 | **Always-On Rule** | `rules/openviking-context.md` | Tells the model how to work with `viking://` paths. |
@@ -384,7 +406,7 @@ With agy 1.5.16, ACP `session/load` restores conversation history without a seco
 ### `SessionStart`
 
 - It checks connectivity and injects an `<openviking-session>` status block plus `<openviking-context source="startup">`: the user and project profiles, the memory index and the skill catalog, within `sessionStartMaxBytes`. With `OPENVIKING_RESOURCE_INDEX` on, a list of the indexed documents and repositories follows.
-- When the server does not answer, refuses the key or answers with an error, the conversation starts with one line that says so. Only you see it, not the model. A conversation that you resume does not get it.
+- When the server does not answer, refuses the key or answers with an error, the conversation starts with one line that says so. Only you see it, not the model. Another such line names a newer version of the plugin (see [Updating](#updating)). A conversation that you resume gets neither.
 - It also starts the idle sweep.
 - agy runs hooks inside subagents too, with a `rootConversationId` that names the top-level conversation. A subagent gets no startup block.
 

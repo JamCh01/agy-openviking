@@ -12,6 +12,7 @@ use serde_json::Value;
 use crate::cli::HostArg;
 use crate::config::{self, ResolvedConfig};
 use crate::data_dirs;
+use crate::update;
 use crate::wal;
 use crate::wire::RecallEnd;
 
@@ -66,6 +67,8 @@ struct StatusLine {
     capture: Vec<Span>,
     recall: Option<Span>,
     queue: Option<Span>,
+    /// A newer version of the plugin that waits for the user.
+    update: Option<Span>,
 }
 
 impl StatusLine {
@@ -87,6 +90,7 @@ impl StatusLine {
             capture: vec![plain(state)],
             recall: None,
             queue: None,
+            update: None,
         };
         if !cfg.enabled {
             return only("OpenViking off");
@@ -142,16 +146,22 @@ impl StatusLine {
             capture,
             recall,
             queue: (queued > 0).then(|| yellow(format!("queue {queued}"))),
+            update: update::waiting(&cfg).map(|version| yellow(format!("update {version}"))),
         }
     }
 
     /// Every character of the line, and whether it is yellow.
     fn characters(&self) -> Vec<(char, bool)> {
         let separator = plain(" · ");
-        let parts = [&self.recall, &self.queue].into_iter().flatten();
+        let parts = [&self.recall, &self.queue, &self.update];
         self.capture
             .iter()
-            .chain(parts.flat_map(|part| [&separator, part]))
+            .chain(
+                parts
+                    .into_iter()
+                    .flatten()
+                    .flat_map(|part| [&separator, part]),
+            )
             .flat_map(|span| span.text.chars().map(|c| (c, span.yellow)))
             .collect()
     }

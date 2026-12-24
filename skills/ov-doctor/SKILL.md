@@ -34,7 +34,7 @@ If the plugin is installed elsewhere, take the `path` of the plugin named `openv
 
 The human report exits 1 when a check fails; `--json` exits 0. It has five sections:
 
-1. **Plugin install**: binary and manifest versions, enablement in agy, the five hooks, the launcher, the MCP server entry.
+1. **Plugin install**: binary and manifest versions, what the last check for updates found, enablement in agy, the five hooks, the launcher, the MCP server entry.
 2. **Configuration**: enablement and its reason, which files or variables supplied the connection, url lint (an `/api/v1` or `/mcp` suffix, whitespace, a missing scheme), the masked key (a v2 key also shows the account and user it names), the root-key guard, the peer and its source, the recall and capture toggles, bypass patterns, `OPENVIKING_*` variables (secrets masked), proxy variables, the TLS roots (bundled, system store, `OPENVIKING_CA_CERTS`), the debug log.
 3. **Server**: `/health` with and without the key (reachability, version, `auth_mode`, the identity the key resolves to, a root key), `/ready` (storage, vector index, embedder), `/api/v1/system/status`, a read of `viking://~/memories`, and an MCP `initialize` plus `tools/list` with the tool count.
 4. **Memory extraction**: what the server made of the commits of the last 7 days: how many it extracted memories from, how many failed and why, how many still run. Left out with `--offline` and when the server cannot be used.
@@ -61,6 +61,7 @@ For a quick look instead, run `.../scripts/ov-agy status` (add `--offline` to sk
 | "agy last wrote plugin state to …" | `OPENVIKING_PLUGIN_DATA`, `PLUGIN_DATA` or `OPENVIKING_STATE_DIR` names a different data directory than the hooks use | Run it again with the option the warning names, or without the variable, to see the queue as the hooks do. |
 | Proxy warning for the server host | `HTTPS_PROXY`/`ALL_PROXY` set without a `NO_PROXY` entry | Add the host (for a local server `127.0.0.1,localhost`) to `NO_PROXY` in the environment that starts agy. |
 | TLS error against a self-hosted server | The certificate does not chain to a trusted root: ov-agy trusts the bundled Mozilla roots, the system store (or what `SSL_CERT_FILE` / `SSL_CERT_DIR` name instead) and `OPENVIKING_CA_CERTS` | The Configuration section's `TLS roots` line shows what is loaded. Add the CA to the system store, or set `OPENVIKING_CA_CERTS=/path/to/ca.pem` in the environment that starts agy. |
+| A newer version of the plugin is available, or installing it failed | agy does not update plugins, so the plugin looks for new releases itself | The `updates` line of the Plugin install section has the version and the reason. `.../scripts/ov-agy update` installs the newest release and says what is in the way. It has agy replace the plugin's folder, so ask the user before you run it. `updates` in the `plugin.antigravity` block of `~/.openviking/ovcli.conf` sets what happens by itself: `notify`, `auto` or `off`. |
 | "Ignoring … in workspace config.json" | A personal setting in a repository file | Move it into the `plugin.antigravity` block of `~/.openviking/ovcli.conf`. |
 
 Fixes for configuration problems:
@@ -72,4 +73,4 @@ Fixes for configuration problems:
 ## Safety rules
 
 - Never print raw API keys, and never dump `~/.openviking/ovcli.conf` or `~/.openviking/ov.conf` verbatim; the doctor already masks secrets.
-- Ask the user before changing `~/.openviking/ovcli.conf`, running `setup`, or restarting `openviking-server`.
+- Ask the user before changing `~/.openviking/ovcli.conf`, running `setup` or `update`, or restarting `openviking-server`.
