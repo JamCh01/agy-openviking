@@ -60,6 +60,7 @@ struct StatusReport {
     /// The deadline rule in words, e.g. `3800–15000 ms by prompt length`.
     recall_deadline: String,
     recall_on_error: bool,
+    resource_index: bool,
     auto_capture: bool,
     capture_tool_calls: bool,
     redact_secrets: bool,
@@ -147,6 +148,7 @@ fn build_report(
         recall_timeout_ms: cfg.recall_timeout_ms,
         recall_deadline: cfg.recall_deadline_summary(),
         recall_on_error: cfg.recall_on_error,
+        resource_index: cfg.resource_index,
         auto_capture: cfg.auto_capture,
         capture_tool_calls: cfg.capture_tool_calls,
         redact_secrets: cfg.redact_secrets,
@@ -344,9 +346,10 @@ fn render(r: &StatusReport) -> String {
         r.host.map_or_else(String::new, |host| format!(" ({host})"))
     ));
     lines.push(format!(
-        "  toggles   usage {}/{} · commit on compaction {} · idle sweep {} · private marker {}",
+        "  toggles   usage {}/{} · resource index {} · commit on compaction {} · idle sweep {} · private marker {}",
         r.usage_view,
         r.usage_output,
+        on_off(r.resource_index),
         on_off(r.auto_commit_on_compact),
         on_off(r.idle_sweep),
         r.private_marker.as_deref().unwrap_or("off")
@@ -380,6 +383,7 @@ mod tests {
             recall_timeout_ms: 3800,
             recall_deadline: "3800–15000 ms by prompt length".into(),
             recall_on_error: false,
+            resource_index: false,
             auto_capture: true,
             capture_tool_calls: true,
             redact_secrets: false,

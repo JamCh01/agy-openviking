@@ -376,8 +376,9 @@ async fn after_compaction(
     }
     let client = OvClient::try_new(cfg.clone()).ok()?;
     let ov_session_id = format!("agy-{conversation_id}");
+    let workspace = parsed.common.effective_workspace().map(Path::new);
     let (startup, health) = tokio::join!(
-        startup::build(&client, cfg, startup::PER_REQUEST_TIMEOUT),
+        startup::build(&client, cfg, workspace, startup::PER_REQUEST_TIMEOUT),
         async {
             if captured {
                 client.health(startup::PER_REQUEST_TIMEOUT).await.ok()

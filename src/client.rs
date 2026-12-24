@@ -229,7 +229,7 @@ impl OvClient {
         Ok(env.result.unwrap_or_default())
     }
 
-    /// Lists skill packages under `uri` (e.g. `viking://~/skills` or `viking://agent/skills`).
+    /// Lists the folder `uri` with `GET /api/v1/fs/ls`: up to `limit` entries and their abstracts.
     pub async fn list_entries(
         &self,
         uri: &str,

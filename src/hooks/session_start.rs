@@ -60,10 +60,11 @@ async fn run_inner(parsed: CommonHookInput, cfg: ResolvedConfig) -> InjectOutput
         return InjectOutput::empty();
     };
 
+    let workspace = parsed.effective_workspace().map(Path::new);
     let (health_res, status_res, startup) = tokio::join!(
         client.health(request_timeout),
         client.system_status(request_timeout),
-        startup::build(&client, &cfg, request_timeout),
+        startup::build(&client, &cfg, workspace, request_timeout),
     );
 
     let mut root_key_403 = cfg.root_key_warning.clone();

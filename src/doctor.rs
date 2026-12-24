@@ -243,6 +243,7 @@ async fn build_report(args: &DoctorArgs) -> Result<DoctorReport, String> {
         private_marker: cfg.private_marker.clone(),
         event_tags: cfg.event_tags.clone(),
         recall_on_error: cfg.recall_on_error,
+        resource_index: cfg.resource_index,
         commit_token_threshold: cfg.commit_token_threshold,
         capture_tool_calls: cfg.capture_tool_calls,
         idle_sweep: cfg.idle_sweep,
@@ -717,7 +718,7 @@ fn on_off(flag: bool) -> &'static str {
 
 fn toggles(cfg: &ResolvedConfig) -> String {
     format!(
-        "recall {} (limit {}, {}, query_expansion={}, peer scope {}, event decay protection {}, failed-command recall {}) · capture {} (tool calls {}, subagents {}, secret redaction {}) · {} · usage {}/{} · compaction re-inject, commit {} · idle sweep {} · private marker {}",
+        "recall {} (limit {}, {}, query_expansion={}, peer scope {}, event decay protection {}, failed-command recall {}) · capture {} (tool calls {}, subagents {}, secret redaction {}) · {} · usage {}/{} · resource index {} · compaction re-inject, commit {} · idle sweep {} · private marker {}",
         on_off(cfg.auto_recall),
         cfg.recall_limit,
         cfg.recall_deadline_summary(),
@@ -732,6 +733,7 @@ fn toggles(cfg: &ResolvedConfig) -> String {
         commit_rule(cfg),
         cfg.usage_view,
         cfg.usage_output,
+        on_off(cfg.resource_index),
         on_off(cfg.auto_commit_on_compact),
         on_off(cfg.idle_sweep),
         cfg.private_marker.as_deref().unwrap_or("off"),
