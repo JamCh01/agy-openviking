@@ -101,14 +101,11 @@ pub async fn run(args: SweepArgs) -> Result<()> {
                     "error": outcome.err().map(|e| e.to_string()),
                 }),
             );
-        } else if !pending && idle_ms >= RETIRE_AFTER_MS && !guards_a_transcript(&state) {
-            let _ = fs::remove_file(&path);
-            for name in [
-                state.conversation_id.clone(),
-                format!("recall-{}", state.conversation_id),
-            ] {
-                let _ = fs::remove_file(cfg.lock_file_path(&name));
-            }
+        } else if !pending
+            && idle_ms >= RETIRE_AFTER_MS
+            && !guards_a_transcript(&state)
+            && retire(&cfg, &path, &state)
+        {
             retired.push(state.conversation_id);
         }
     }
@@ -126,6 +123,25 @@ pub async fn run(args: SweepArgs) -> Result<()> {
     Ok(())
 }
 
+/// Removes a conversation's state and locks, unless the state has changed since it was `listed`:
+/// the conversation can have come back, or `ov-agy forget` can have marked it.
+fn retire(cfg: &ResolvedConfig, path: &Path, listed: &ConversationState) -> bool {
+    let id = &listed.conversation_id;
+    // Whoever writes the state holds this lock.
+    let state_lock = cfg.lock_file_path(&format!("state-{id}"));
+    let Ok(Some(_state)) = config::try_acquire_exclusive_lock(&state_lock) else {
+        return false;
+    };
+    if config::read_json_optional(path).as_ref() != Some(listed) {
+        return false;
+    }
+    let _ = fs::remove_file(path);
+    for name in [id.clone(), format!("recall-{id}")] {
+        let _ = fs::remove_file(cfg.lock_file_path(&name));
+    }
+    true
+}
+
 fn list_states(state_dir: &Path) -> Vec<(PathBuf, ConversationState)> {
     fs::read_dir(state_dir.join("state"))
         .into_iter()
@@ -140,10 +156,13 @@ fn list_states(state_dir: &Path) -> Vec<(PathBuf, ConversationState)> {
         .collect()
 }
 
-/// Whether this state still keeps something from being captured, a whole conversation or a
-/// private turn: agy can resume it as long as the transcript exists.
+/// Whether this state still has a use: it keeps something from being captured, a whole conversation
+/// or a private turn, or it is the only thing that tells `ov-agy forget` which conversation a
+/// subagent belongs to. agy can resume either as long as the transcript exists.
 fn guards_a_transcript(state: &ConversationState) -> bool {
-    (state.capture_off.is_some() || !state.private_step.is_empty())
+    (state.capture_off.is_some()
+        || !state.private_step.is_empty()
+        || state.root_conversation_id.is_some())
         && state
             .transcript_path
             .as_deref()

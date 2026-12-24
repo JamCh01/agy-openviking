@@ -144,6 +144,123 @@ pub fn survey_queues(data_dir: &Path) -> (Vec<ScopeQueue>, WalStats) {
     (scopes, legacy)
 }
 
+/// Every queue file in `data_dir`: the unscoped legacy one, and one for each identity scope.
+fn queue_files(data_dir: &Path) -> Vec<(Option<String>, PathBuf)> {
+    let wal_root = data_dir.join("wal");
+    let scopes = fs::read_dir(&wal_root)
+        .into_iter()
+        .flatten()
+        .filter_map(Result::ok)
+        .map(|entry| {
+            let scope = entry.file_name().to_string_lossy().into_owned();
+            (Some(scope), entry.path().join("pending.jsonl"))
+        });
+    std::iter::once((None, wal_root.join("pending.jsonl")))
+        .chain(scopes)
+        .filter(|(_, path)| path.is_file())
+        .collect()
+}
+
+/// How many queued entries in `data_dir` belong to one of `sessions`.
+#[must_use]
+pub fn queued_for(data_dir: &Path, sessions: &[String]) -> usize {
+    queue_files(data_dir)
+        .iter()
+        .filter_map(|(_, path)| fs::read(path).ok())
+        .map(|bytes| {
+            let lines = bytes.split(|byte| *byte == b'\n');
+            lines.filter(|line| belongs_to(line, sessions)).count()
+        })
+        .sum()
+}
+
+/// Removes the entries of `sessions` from every queue in `cfg.state_dir` and returns how many
+/// there were. All other lines keep their order and their bytes. Waits up to `wait` for each
+/// lock; the replay lock comes first, because a replay that runs writes back at its end what it
+/// could not send.
+pub fn purge_sessions(cfg: &ResolvedConfig, sessions: &[String], wait: Duration) -> Result<usize> {
+    let mut removed = 0;
+    for (scope, path) in queue_files(&cfg.state_dir) {
+        // Nothing writes the legacy file, so it has no lock.
+        let _guards = match scope {
+            Some(scope) => {
+                let store = WalStore::of_scope(cfg, scope);
+                let replay = config::acquire_exclusive_lock(&store.replay_lock_path, wait)?;
+                let data = config::acquire_exclusive_lock(&store.lock_path, wait)?;
+                Some((data, replay))
+            }
+            None => None,
+        };
+        removed += remove_entries(&path, sessions)?;
+    }
+    Ok(removed)
+}
+
+fn remove_entries(path: &Path, sessions: &[String]) -> Result<usize> {
+    let bytes = match fs::read(path) {
+        Ok(bytes) => bytes,
+        // A replay that has just ended sent everything.
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+        Err(err) => {
+            return Err(err).with_context(|| format!("failed reading WAL {}", path.display()))
+        }
+    };
+    let mut kept = Vec::with_capacity(bytes.len());
+    let mut removed = 0;
+    for line in bytes.split_inclusive(|byte| *byte == b'\n') {
+        if belongs_to(line, sessions) {
+            removed += 1;
+        } else {
+            kept.extend_from_slice(line);
+        }
+    }
+    if removed == 0 {
+        return Ok(0);
+    }
+    if kept.iter().all(u8::is_ascii_whitespace) {
+        fs::remove_file(path).with_context(|| format!("failed removing WAL {}", path.display()))?;
+    } else {
+        replace_file(path, &kept)?;
+    }
+    Ok(removed)
+}
+
+/// Whether a queued line is an entry of one of `sessions`. A line that cannot be read is not.
+fn belongs_to(line: &[u8], sessions: &[String]) -> bool {
+    #[derive(Deserialize)]
+    struct Owner {
+        session_id: String,
+    }
+    serde_json::from_slice::<Owner>(line).is_ok_and(|entry| sessions.contains(&entry.session_id))
+}
+
+/// Replaces a queue file through a temporary file, so that a crash leaves the old or the new one.
+fn replace_file(path: &Path, content: &[u8]) -> Result<()> {
+    let tmp_path = path.with_extension(format!("jsonl.tmp.{}", std::process::id()));
+    let write_res = (|| -> Result<()> {
+        let mut temp_file = config::open_private_file(&tmp_path, PrivateOpenMode::TruncateWrite)
+            .with_context(|| format!("failed opening temp WAL {}", tmp_path.display()))?;
+        temp_file.write_all(content)?;
+        temp_file.sync_all()?;
+        Ok(())
+    })();
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+    if let Err(err) = fs::rename(&tmp_path, path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err).with_context(|| {
+            format!(
+                "failed atomically updating WAL {} -> {}",
+                tmp_path.display(),
+                path.display()
+            )
+        });
+    }
+    Ok(())
+}
+
 /// Whether the conversation behind an `agy-<id>` session must not be captured.
 fn capture_is_off(cfg: &ResolvedConfig, session_id: &str) -> bool {
     session_id.strip_prefix("agy-").is_some_and(|id| {
@@ -198,7 +315,11 @@ impl WalStore {
             digest.update((part.len() as u64).to_be_bytes());
             digest.update(part.as_bytes());
         }
-        let scope = hex::encode(digest.finalize());
+        Self::of_scope(cfg, hex::encode(digest.finalize()))
+    }
+
+    /// The store of one identity scope in `cfg.state_dir`.
+    fn of_scope(cfg: &ResolvedConfig, scope: String) -> Self {
         Self {
             wal_path: cfg.state_dir.join("wal").join(&scope).join("pending.jsonl"),
             lock_path: cfg.lock_file_path(&format!("wal-{scope}")),
@@ -392,34 +513,9 @@ impl WalStore {
             config::ensure_private_dir(parent)
                 .with_context(|| format!("failed creating WAL directory {}", parent.display()))?;
         }
-        let tmp_path = self
-            .wal_path
-            .with_extension(format!("jsonl.tmp.{}", std::process::id()));
-        let write_res = (|| -> Result<()> {
-            let mut temp_file =
-                config::open_private_file(&tmp_path, PrivateOpenMode::TruncateWrite)
-                    .with_context(|| format!("failed opening temp WAL {}", tmp_path.display()))?;
-            for line in lines {
-                writeln!(temp_file, "{line}")?;
-            }
-            temp_file.sync_all()?;
-            Ok(())
-        })();
-        if let Err(err) = write_res {
-            let _ = fs::remove_file(&tmp_path);
-            return Err(err);
-        }
-        if let Err(err) = fs::rename(&tmp_path, &self.wal_path) {
-            let _ = fs::remove_file(&tmp_path);
-            return Err(err).with_context(|| {
-                format!(
-                    "failed atomically updating WAL {} -> {}",
-                    tmp_path.display(),
-                    self.wal_path.display()
-                )
-            });
-        }
-        Ok(())
+        let mut content = lines.join("\n");
+        content.push('\n');
+        replace_file(&self.wal_path, content.as_bytes())
     }
 }
 

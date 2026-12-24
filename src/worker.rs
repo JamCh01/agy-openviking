@@ -48,7 +48,7 @@ pub async fn run(args: WorkerArgs) -> Result<()> {
     } else {
         config::acquire_exclusive_lock(&lock_path, CONVERSATION_LOCK_WAIT).ok()
     };
-    let Some(_conv_lock) = lock else {
+    let Some(conversation_lock) = lock else {
         cfg.log_debug(
             "worker",
             "lock_busy",
@@ -93,7 +93,16 @@ pub async fn run(args: WorkerArgs) -> Result<()> {
         }
     };
 
-    if let Some(reason) = initial_state.capture_off.as_deref() {
+    let mut capture_off = initial_state.capture_off.clone();
+    if capture_off.is_none() {
+        capture_off = root_capture_off(&cfg, &args, &initial_state)?;
+        if let Some(reason) = &capture_off {
+            drop(conversation_lock);
+            let id = &args.conversation_id;
+            config::mark_capture_off(&cfg, id, reason, CONVERSATION_LOCK_WAIT)?;
+        }
+    }
+    if let Some(reason) = capture_off {
         cfg.log_debug(
             "worker",
             "capture_off",
@@ -282,9 +291,6 @@ pub async fn run(args: WorkerArgs) -> Result<()> {
             state.commit_policy.clone_from(&policy_stored);
             state.commit_policy_unsupported = policy_unsupported;
             state.event_tags.clone_from(&tags_stored);
-            if let Some(ref root) = args.root_conversation_id {
-                state.root_conversation_id = Some(root.clone());
-            }
         },
     )?;
 
@@ -355,6 +361,25 @@ fn said_before(
     let own = transcript::preferred_transcript(path);
     turns.extend(transcript::turns_before(&own, offset));
     turns
+}
+
+/// Why the conversation this subagent belongs to must not be captured, which goes for the subagent
+/// as well. `ov-agy forget` marks that conversation and then looks for its subagents, so a subagent
+/// writes down where it belongs before it looks for the mark: one of the two sees the other.
+fn root_capture_off(
+    cfg: &ResolvedConfig,
+    args: &WorkerArgs,
+    state: &ConversationState,
+) -> Result<Option<String>> {
+    let Some(root) = args.root_conversation_id.as_deref() else {
+        return Ok(None);
+    };
+    if state.root_conversation_id.as_deref() != Some(root) {
+        config::update_conversation_state(cfg, &args.conversation_id, |state| {
+            state.root_conversation_id = Some(root.to_string());
+        })?;
+    }
+    Ok(config::load_conversation_state(cfg, root).capture_off)
 }
 
 /// The messages a batch of turns becomes: sanitized, filtered, redacted and shaped, with the

@@ -186,17 +186,32 @@ fn unique(found: Vec<DataDir>) -> Vec<DataDir> {
     unique.into_iter().map(|(_, dir)| dir).collect()
 }
 
+/// Every conversation `dir` has state for, with the time it was last active.
+#[must_use]
+pub fn states(dir: &Path) -> Vec<(ConversationState, u64)> {
+    state_files(dir)
+        .into_iter()
+        .filter_map(|path| {
+            let state = config::read_json_optional::<ConversationState>(&path)?;
+            let active = state.updated_at_ms.or_else(|| written_ms(&path));
+            Some((state, active.unwrap_or(0)))
+        })
+        .filter(|(state, _)| !state.conversation_id.is_empty())
+        .collect()
+}
+
 /// How many conversations `dir` has state for, and when one of them last changed.
 #[must_use]
 pub fn conversations(dir: &Path) -> (usize, Option<u64>) {
     let states = state_files(dir);
-    let last_activity_ms = states
-        .iter()
-        .filter_map(|path| fs::metadata(path).ok()?.modified().ok())
-        .filter_map(|time| time.duration_since(UNIX_EPOCH).ok())
-        .map(|since| u64::try_from(since.as_millis()).unwrap_or(u64::MAX))
-        .max();
+    let last_activity_ms = states.iter().filter_map(|path| written_ms(path)).max();
     (states.len(), last_activity_ms)
+}
+
+fn written_ms(path: &Path) -> Option<u64> {
+    let time = fs::metadata(path).ok()?.modified().ok()?;
+    let since = time.duration_since(UNIX_EPOCH).ok()?;
+    Some(u64::try_from(since.as_millis()).unwrap_or(u64::MAX))
 }
 
 fn state_files(dir: &Path) -> Vec<PathBuf> {

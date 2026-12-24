@@ -9,6 +9,7 @@ use reqwest::header::{
     HeaderMap, HeaderName, HeaderValue, AUTHORIZATION, CONTENT_TYPE, USER_AGENT,
 };
 use reqwest::{Certificate, Client, ClientBuilder, RequestBuilder, Response};
+use serde::de::DeserializeOwned;
 use serde_json::{json, Value};
 use thiserror::Error;
 use url::Url;
@@ -74,6 +75,16 @@ impl ClientError {
             | ClientError::InvalidJson(_)
             | ClientError::UnexpectedBody { .. } => None,
         }
+    }
+
+    /// Whether `OpenViking` itself said that it does not have the session or file. The 404 page
+    /// of a proxy says nothing about it.
+    #[must_use]
+    pub fn is_not_found(&self) -> bool {
+        matches!(
+            self,
+            ClientError::HttpStatus { status: 404, code: Some(code), .. } if code == "NOT_FOUND"
+        )
     }
 }
 
@@ -712,6 +723,73 @@ impl OvClient {
         }
         let text = resp.text().await?;
         write_outcome(status, &text).map(|()| true)
+    }
+
+    /// Lists what is below a directory with `GET /api/v1/fs/tree`, hidden files too, `depth`
+    /// levels down and up to `limit` entries.
+    pub async fn list_tree(
+        &self,
+        uri: &str,
+        depth: usize,
+        limit: usize,
+    ) -> Result<Vec<OvFsEntry>, ClientError> {
+        let request = self
+            .http
+            .get(format!("{}/api/v1/fs/tree", self.cfg.base_url))
+            .query(&[("uri", uri), ("output", "original")])
+            .query(&[("show_all_hidden", true)])
+            .query(&[("level_limit", depth), ("node_limit", limit)]);
+        self.result_of(request).await
+    }
+
+    /// Reads a file with `GET /api/v1/content/read`: a memory with `raw` as the server stores it,
+    /// else without the metadata at its end.
+    pub async fn read_content(&self, uri: &str, raw: bool) -> Result<String, ClientError> {
+        let url = format!("{}/api/v1/content/read", self.cfg.base_url);
+        let request = self.http.get(url).query(&[("uri", uri)]);
+        self.result_of(request.query(&[("raw", raw)])).await
+    }
+
+    /// Deletes one file with `DELETE /api/v1/fs`. The server refuses a directory, because the
+    /// request does not say `recursive`.
+    pub async fn delete_file(&self, uri: &str) -> Result<(), ClientError> {
+        let url = format!("{}/api/v1/fs", self.cfg.base_url);
+        self.enveloped(self.http.delete(url).query(&[("uri", uri)]))
+            .await
+            .map(drop)
+    }
+
+    /// Deletes a session, its messages and its archives with
+    /// `DELETE /api/v1/sessions/{session_id}`.
+    pub async fn delete_session(&self, session_id: &str) -> Result<(), ClientError> {
+        let encoded_id = urlencoding_segment(session_id);
+        let url = format!("{}/api/v1/sessions/{encoded_id}", self.cfg.base_url);
+        self.enveloped(self.http.delete(url)).await.map(drop)
+    }
+
+    /// Sends `request` and returns the `result` in the reply.
+    async fn result_of<T: Default + DeserializeOwned>(
+        &self,
+        request: RequestBuilder,
+    ) -> Result<T, ClientError> {
+        let text = self.enveloped(request).await?;
+        let envelope: OvEnvelope<T> =
+            serde_json::from_str(&text).map_err(|err| ClientError::InvalidJson(err.to_string()))?;
+        envelope
+            .result
+            .ok_or_else(|| ClientError::InvalidJson("the reply has no result".to_string()))
+    }
+
+    /// Sends `request` and returns the reply, which has to pass [`write_outcome`].
+    async fn enveloped(&self, request: RequestBuilder) -> Result<String, ClientError> {
+        let resp = request
+            .headers(self.default_headers())
+            .send_on(self)
+            .await?;
+        let status = resp.status().as_u16();
+        let text = resp.text().await?;
+        write_outcome(status, &text)?;
+        Ok(text)
     }
 
     /// Searches the compiled Rules that apply to a task with `POST /api/v1/rules/search` and

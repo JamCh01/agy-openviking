@@ -52,6 +52,9 @@ pub enum Command {
     /// and counts them by kind on stderr. Works while the setting is off. Exits 2 when the input
     /// cannot be read, is not UTF-8 or is larger than 16 MiB.
     Redact(RedactArgs),
+    /// Shows what `OpenViking` keeps of one conversation; with `--yes` deletes it and stops
+    /// capturing the conversation. Exits 1 when a step failed and 2 for a wrong id.
+    Forget(ForgetArgs),
 }
 
 /// Lifecycle hook events invoked by `agy`.
@@ -232,4 +235,21 @@ pub struct RedactArgs {
     /// The text file to redact, or `-` for stdin.
     #[arg(value_name = "FILE")]
     pub file: PathBuf,
+}
+
+/// Arguments for `ov-agy forget`. Without an id it takes the conversation agy runs the command
+/// in, and outside agy it lists the recent ones.
+#[derive(Args, Debug, Clone, Default)]
+pub struct ForgetArgs {
+    /// The conversation, as agy's id or as its session id `agy-<id>`.
+    #[arg(value_name = "CONVERSATION_ID")]
+    pub conversation_id: Option<String>,
+
+    /// Deletes. Needs the id on the command line; without this flag nothing is changed.
+    #[arg(long)]
+    pub yes: bool,
+
+    /// Also deletes the memories the conversation created and nobody changed since.
+    #[arg(long)]
+    pub memories: bool,
 }

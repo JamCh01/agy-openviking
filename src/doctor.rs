@@ -258,6 +258,19 @@ struct Install {
     version: Option<String>,
 }
 
+/// Where the plugin is installed: what agy tells a process it starts, else agy's plugin folder.
+#[must_use]
+pub fn plugin_root() -> Option<PathBuf> {
+    std::env::var_os("PLUGIN_ROOT")
+        .map(PathBuf::from)
+        .filter(|p| p.is_dir())
+        .or_else(|| {
+            dirs::home_dir()
+                .map(|h| h.join(".gemini/config/plugins/openviking"))
+                .filter(|p| p.exists())
+        })
+}
+
 fn check_install(f: &mut Findings) -> Install {
     f.section("Plugin install");
     let exe = std::env::current_exe()
@@ -266,15 +279,7 @@ fn check_install(f: &mut Findings) -> Install {
     f.ok(format!("ov-agy {} ({exe})", env!("CARGO_PKG_VERSION")));
 
     let home = dirs::home_dir();
-    let root = std::env::var_os("PLUGIN_ROOT")
-        .map(PathBuf::from)
-        .filter(|p| p.is_dir())
-        .or_else(|| {
-            home.as_ref()
-                .map(|h| h.join(".gemini/config/plugins/openviking"))
-                .filter(|p| p.exists())
-        });
-    let Some(root) = root else {
+    let Some(root) = plugin_root() else {
         f.warn(
             "the plugin is not installed for agy",
             "no ~/.gemini/config/plugins/openviking",

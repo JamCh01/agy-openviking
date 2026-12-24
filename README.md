@@ -131,6 +131,7 @@ printf '%s\n' "$OV_KEY" | ~/.gemini/config/plugins/openviking/scripts/ov-agy set
 | `ov-agy status` | Shows on one screen what the plugin is doing right now. |
 | `ov-agy statusline` | Prints one line for agy's status bar (see below). |
 | `ov-agy setup` | Writes a verified url and key to `ovcli.conf` (see above). |
+| `ov-agy forget [id]` | Shows what OpenViking keeps of a conversation and, with `--yes`, deletes it (see [Deleting a Saved Conversation](#deleting-a-saved-conversation)). |
 | `ov-agy redact <file>` | Prints a text as credential redaction would send it. |
 | `ov-agy rule-search` | Prints the compiled team Rules that apply to a task, for the `/ov-rule-search` skill. |
 
@@ -173,6 +174,7 @@ The text report exits 1 when a check fails. `--json` exits 0 and carries `ok`.
 - **`/ov-ingest`** imports web docs, local specifications or Git repositories into `viking://resources/...` (`add_resource`) or packages reusable skills (`add_skill`), and follows the asynchronous L0/L1 indexing tasks until they finish.
 - **`/ov-experience`** helps with troubleshooting. It searches `viking://~/memories/experiences` with `find` or `search`, then reads the full bodies of at most three matching Experiences with `read`, passing canonical `viking://` URIs verbatim.
 - **`/ov-rule-search`** looks up the team's rules before unfamiliar modules, public contracts or security boundaries are modified. It runs `ov-agy rule-search`, which sends the task to `POST /api/v1/rules/search` with the plugin's credentials and prints the compiled team constraints that apply (`applies_when` / `exception` predicates). If the delivery is incomplete, the skill reads the Rules that were left out before acting. OpenViking 0.5.10 removed the MCP `rule_search` tool that the skill used before; this endpoint is older and takes the same input.
+- **`/ov-forget`** deletes a conversation from OpenViking. It shows you what `ov-agy forget` would delete, asks whether the memories should go as well, and deletes only after you have answered.
 - **The `viking-navigator` subagent** takes over broad surveys of `viking://resources` or `viking://~/memories` when you ask `agy` to delegate them. It sorts candidates by their L0 `.abstract.md` and L1 `.overview.md` summaries, then reads only selected L2 source documents.
 
 ### Keeping Something Out of Memory
@@ -182,6 +184,24 @@ Every finished turn is captured by default. To keep something out:
 - **One message and its answer**: write `#nomem` anywhere in the message. Nothing is recalled for that turn and nothing of it is saved: not the message, the answers, the tool calls, nor subagents started in it. A line after the answer confirms it. Your next message is captured again, even when you send it while agy still works on the private one. agy keeps the private turn in its own context, so a later answer can repeat it.
 - **A whole project**: put `{"capture": {"enabled": false}}` in `<repo>/.openviking/config.local.json`. For a single start of agy, set `OPENVIKING_BYPASS_SESSION=1`.
 - **Only passwords and keys**: turn on [Credential Redaction](#credential-redaction).
+
+### Deleting a Saved Conversation
+
+`ov-agy forget` deletes what OpenViking keeps of a conversation. Use `/ov-forget` in agy, or run the command in a terminal:
+
+```bash
+~/.gemini/config/plugins/openviking/scripts/ov-agy forget        # lists the recent conversations
+~/.gemini/config/plugins/openviking/scripts/ov-agy forget <id>   # shows what is kept of one
+```
+
+Neither of the two changes anything. The second one ends with the commands that delete:
+
+- `forget <id> --yes` deletes the conversation's session, the sessions of its subagents and their turns in the offline queue. From then on no agy product on this machine captures the conversation.
+- `forget <id> --yes --memories` also deletes the memories the conversation created. Decide on the memories first: once the sessions are gone, nothing lists them any more.
+
+A memory that may hold something from another conversation stays, and the output lists it; you can still ask agy to delete it. If OpenViking shortened, merged or deleted any memory while it processed this conversation, all the memories it created stay. So does what the model stored with the MCP `remember` tool. A later conversation that only repeats a fact leaves no trace in the memory, so that memory is deleted.
+
+This cannot be undone. agy's own copy of the conversation stays on your machine. If a step fails, the command says what is left and exits 1; run it again to finish.
 
 ### Credential Redaction
 
@@ -316,7 +336,7 @@ flowchart LR
 | **`PreToolUse` Hook** | `sh ./scripts/ov-agy hook pre-tool` | Stops file tools from opening `viking://` paths. |
 | **`Stop` Hook & Worker** | `sh ./scripts/ov-agy hook stop` -> `ov-agy worker` | Saves finished turns in the background. |
 | **Idle Sweep** | `ov-agy sweep` (started by `SessionStart`) | Replays offline queues and retires old state. |
-| **Commands** | `scripts/ov-agy doctor` / `status` / `statusline` / `setup` / `redact` / `rule-search` | See [Commands](#commands). |
+| **Commands** | `scripts/ov-agy doctor` / `status` / `statusline` / `setup` / `forget` / `redact` / `rule-search` | See [Commands](#commands). |
 | **Subagent** | `agents/viking-navigator.md` | Explores `viking://` trees in the background. |
 | **Skills** | `skills/*/SKILL.md` | See [Skills and Subagent](#skills-and-subagent). |
 | **Always-On Rule** | `rules/openviking-context.md` | Tells the model how to work with `viking://` paths. |

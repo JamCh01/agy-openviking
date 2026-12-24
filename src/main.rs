@@ -5,6 +5,7 @@ mod client;
 mod config;
 mod data_dirs;
 mod doctor;
+mod forget;
 mod git_peer;
 mod hooks;
 mod mcp_proxy;
@@ -85,6 +86,7 @@ fn main() {
         Command::RuleSearch(args) => exit_with("rule-search", rule_search::run(args)),
         Command::Statusline => statusline::run(),
         Command::Redact(args) => std::process::exit(redact_preview::run(&args)),
+        Command::Forget(args) => exit_with("forget", forget::run(args)),
     }
 }
 
