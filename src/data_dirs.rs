@@ -133,6 +133,27 @@ pub fn choose(cfg: &ResolvedConfig, host: Option<HostArg>) -> Result<Vec<DataDir
     Ok(vec![dir])
 }
 
+/// Every agy product with conversations on this machine, as its directory and the one where the
+/// plugin keeps its state for that product: `None` when it has never run there.
+#[must_use]
+pub fn with_conversations(cfg: &ResolvedConfig) -> Vec<(PathBuf, Option<PathBuf>)> {
+    let named = cfg.state_dir_from_env.then(|| cfg.state_dir.clone());
+    let own = products(cfg);
+    let mut found: Vec<PathBuf> = dirs::home_dir()
+        .map(|home| list(&home.join(".gemini")))
+        .unwrap_or_default();
+    found.retain(|product| product.join("brain").is_dir());
+    found.sort();
+    let state_dir = |product: &Path| {
+        let own = own.iter().find(|dir| dir.path.starts_with(product));
+        named.clone().or_else(|| Some(own?.path.clone()))
+    };
+    found
+        .into_iter()
+        .map(|product| (product.clone(), state_dir(&product)))
+        .collect()
+}
+
 /// The directories of agy's products, the one with the newest conversation state first.
 fn products(cfg: &ResolvedConfig) -> Vec<DataDir> {
     let mut dirs = unique(products_in(&cfg.state_dir, dirs::home_dir().as_deref()));

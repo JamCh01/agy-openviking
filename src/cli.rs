@@ -68,6 +68,10 @@ pub enum Command {
     /// after the other. Exits 1 when one failed again or it had to stop, and 2 for wrong
     /// arguments.
     Retry(RetryArgs),
+    /// Shows which conversations of agy the plugin never captured, such as those from before it
+    /// was installed; with `--yes` captures them, the oldest first. Exits 1 when a step failed
+    /// and 2 for a wrong id or folder.
+    Import(ImportArgs),
 }
 
 /// Lifecycle hook events invoked by `agy`.
@@ -322,6 +326,26 @@ pub struct RetryArgs {
     pub limit: Option<NonZeroUsize>,
 
     /// Tries them again. Without it the command only lists them.
+    #[arg(long)]
+    pub yes: bool,
+}
+
+/// Arguments for `ov-agy import`.
+#[derive(Args, Debug, Clone, Default)]
+pub struct ImportArgs {
+    /// Only these conversations, as agy's ids.
+    #[arg(value_name = "CONVERSATION_ID")]
+    pub conversation_ids: Vec<String>,
+
+    /// Only the conversations that ran in this folder or below it.
+    #[arg(long, value_name = "DIR")]
+    pub folder: Option<PathBuf>,
+
+    /// Imports at most N of them in one run, 5 when not given.
+    #[arg(long, value_name = "N", conflicts_with = "conversation_ids")]
+    pub limit: Option<NonZeroUsize>,
+
+    /// Imports them. Without this flag nothing is sent.
     #[arg(long)]
     pub yes: bool,
 }

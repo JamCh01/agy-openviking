@@ -72,6 +72,11 @@ that section as the GitHub release notes.
   personal settings or `OPENVIKING_SKILL_EXPERIENCE=1`, the model call after one that opened a
   `SKILL.md` searches the experience memories for the skill's name and description. At most
   three that fit are injected. The limits are those of recall after a failed command.
+- `ov-agy import` lists the agy conversations that the plugin has never captured, such as
+  those from before it was installed. With `--yes` it sends them to OpenViking, the oldest
+  first and at most five per run, and waits after each until its memories are extracted. It
+  leaves out conversations whose directory is gone, those of subagents and those that
+  OpenViking already has. Private turns, the capture settings and redaction apply.
 - `ov-bench quality` asks each plugin the questions of a file and compares which of the
   expected memories recall injects, at which place in the list and in what time. With
   `--env` it compares two sets of recall settings of one build. It searches a real server

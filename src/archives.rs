@@ -12,7 +12,7 @@ use std::time::Duration;
 
 use futures_util::stream::{self, StreamExt, TryStreamExt};
 use regex::Regex;
-use tokio::time::{timeout_at, Instant};
+use tokio::time::{sleep, timeout_at, Instant};
 
 use crate::client::{ClientError, OvClient};
 use crate::config::{now_epoch_ms, ResolvedConfig};
@@ -46,6 +46,12 @@ pub const DAYS: u64 = 7;
 
 /// Conversations listed per data directory.
 const MAX_LISTED: usize = 10;
+
+/// How long a command waits for the end of an extraction. They usually take minutes.
+const PATIENCE: Duration = Duration::from_mins(30);
+
+/// How long the questions about it may fail.
+const SILENCE: Duration = Duration::from_mins(2);
 
 /// Characters shown of an error that has no name of its own.
 const MAX_ERROR_CHARS: usize = 160;
@@ -628,6 +634,31 @@ pub fn wait(time: Duration) -> Duration {
     hurry.map_or(time, |hurry| time / hurry.get())
 }
 
+/// Asks about an extraction until it has ended. `Ok(None)` is the answer that it goes on. The error
+/// says why nobody knows how it ended: 2 minutes without an answer, or 30 minutes without an end.
+pub async fn end_of<T>(ask: impl AsyncFn() -> Result<Option<T>, String>) -> Result<T, String> {
+    let start = Instant::now();
+    let mut answered = start;
+    loop {
+        let is_new = start.elapsed() < wait(Duration::from_secs(5));
+        sleep(wait(Duration::from_secs(if is_new { 1 } else { 5 }))).await;
+        match ask().await {
+            Ok(Some(end)) => return Ok(end),
+            Ok(None) => answered = Instant::now(),
+            Err(why) if answered.elapsed() > wait(SILENCE) => {
+                return Err(format!(
+                    "the server has not said for 2 minutes how far it is, and may go on with it: \
+                     {why}"
+                ));
+            }
+            Err(_) => {}
+        }
+        if start.elapsed() > wait(PATIENCE) {
+            return Err("not finished after 30 minutes; the server goes on with it".to_string());
+        }
+    }
+}
+
 // ── Why an extraction failed ──────────────────────────────────────────────
 
 /// Why an extraction failed, as far as the error the server stored tells.
@@ -692,6 +723,21 @@ impl Cause {
         let by_code = by_code.min_by_key(|(at, _)| *at).map(|(_, sign)| sign);
         let sign = by_code.or_else(|| SIGNS.iter().find(|sign| has(sign.2)));
         sign.map_or_else(|| Self::Other(excerpt(error)), |sign| sign.0.clone())
+    }
+
+    /// Why a command that has one commit after the other extracted ends with this failure, the
+    /// `in_a_row`th one: the next commit would run into most causes as well.
+    #[must_use]
+    pub fn stops(&self, in_a_row: usize) -> Option<&'static str> {
+        if !matches!(self, Self::OutputLimit | Self::Other(_)) {
+            return Some(
+                "It stopped because the next one would fail for the same reason. When that is \
+                 solved, go on with the rest:",
+            );
+        }
+        (in_a_row == 2).then_some(
+            "It stopped after two failures in a row. When that is solved, go on with the rest:",
+        )
     }
 }
 

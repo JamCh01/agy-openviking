@@ -1,5 +1,6 @@
 //! Binary entrypoint for `ov-agy` implementing the two-tier synchronous/async runtime split.
 
+mod agy_index;
 mod archives;
 mod cli;
 mod client;
@@ -9,6 +10,7 @@ mod doctor;
 mod forget;
 mod git_peer;
 mod hooks;
+mod import;
 mod learned;
 mod mcp_proxy;
 mod output;
@@ -95,6 +97,7 @@ fn main() {
         Command::Recall(args) => exit_with("recall", recall_preview::run(args)),
         Command::Learned(args) => exit_with("learned", learned::run(args)),
         Command::Retry(args) => exit_with("retry", retry::run(args)),
+        Command::Import(args) => exit_with("import", import::run(args)),
     }
 }
 

@@ -330,6 +330,37 @@ When the extraction of a commit has failed, the server does not try it again by 
 - **Order**: the oldest failure first, one at a time, each at most once in a run, with 1 s between two because the server holds a session a moment longer than its task. `--limit N` counts the retries that were started. It stops at the first failure that the next commit would run into as well, which is every kind but `model output limit` and errors without a name of their own, and after two failures in a row.
 - These are the rules of the OpenViking 0.5.10 sources (`server/routers/sessions.py`, `server/routers/tasks.py`, `session/session.py`). No retry has been tried on a live server.
 
+### 2.9 Importing Old Conversations (`ov-agy import`)
+`import` finds the conversations of agy that the plugin never captured, such as those from before it was installed. With `--yes` it captures them as their hooks would have done.
+
+- **Conversations**: every `~/.gemini/<product>/brain/<conversation>/.system_generated/logs/` with a transcript, `transcript_full.jsonl` before `transcript.jsonl`. One that has state in any data directory was seen by the plugin and is not part of the list, not even as left out. The state of an imported one goes to the data directory of its product, or to the one the environment names. A product where the plugin has never run has no such directory, so its conversations are not counted, and the output says so.
+- **Their directories**: a transcript does not say where its conversation ran, but agy's index does. It is the table `conversation_summaries` in `~/.gemini/<product>/conversation_summaries.db`, a SQLite file, of which these columns are read:
+
+  | Column | Use |
+  | :--- | :--- |
+  | `conversation_id` | the name of the directory in `brain` |
+  | `workspace_uris` | a JSON list of URLs; the first `file://` one is the directory the conversation ran in |
+  | `parent_conversation_id` | not empty for a subagent |
+  | `title` | shown in the list |
+
+  The file is opened for reading only. While agy has it open, `conversation_summaries.db-wal` and `-shm` are next to it and hold the newest rows, which are read as well. Without these two files it is opened with `immutable=1`, because SQLite would create them otherwise and leave them behind. When an index is missing, cannot be read or lacks a column, the conversations of its product are not counted, the output says why, and the command exits 1.
+- **Sessions on the server**: `GET /api/v1/fs/tree?uri=viking://~/sessions&output=original&show_all_hidden=true&level_limit=1&node_limit=1000000`, without a peer and with `timeoutMs` but at least 60 s. The `rel_path` of each entry is the name of a session. `GET /api/v1/sessions` does not serve for this, because it returns at most 1,000. A 404 with the code `NOT_FOUND` means that there are none; any other failure ends the command. Without `--yes` this is the only request.
+- **Left out** are, by the first rule that fits, conversations
+  1. that agy's index does not have, or has without a local directory;
+  2. of subagents, which the index tells by `parent_conversation_id`;
+  3. whose directory does not exist any more, because the settings and the peer come from there;
+  4. whose transcript changed in the last 30 minutes, because agy may still be working on them;
+  5. of a directory with capture switched off, or that `bypassSession` or `bypassSessionPatterns` fits;
+  6. that the server has as `agy-<id>`, or as `ag-<id>`, the name the official plugin gives them;
+  7. whose transcript cannot be read;
+  8. of which nothing is to be sent, for example because every turn is private.
+- **Capture** (`--yes`), the oldest first by the time of the transcript. Each conversation is looked at again right before its turn: one whose transcript has changed since, or that has state by now, is skipped. Its state is written before anything is sent. When the command is interrupted, the idle sweep finds the state and sends the rest (§2.4), unless `commitIdleSeconds` is 0. Everything goes out as in §2.4 with the settings of the conversation's directory, followed by one commit, with two differences:
+  - A last step of the model that has no results is sent without them, because they will not come.
+  - Event tags with `{branch}` are left out. Nothing says on which branch the conversation ran.
+- **Wait**: the next conversation is sent only when the server has extracted this one. The command lists the archives of the session (§2.7) once a second for 5 s, then every 5 s, until none of them runs. There can be several, because the server commits by itself at the token threshold. The limits of 2 and 30 minutes and the kinds of failure that stop the command are those of §2.8.
+- **When the server does not take it**: if it takes nothing of a conversation, the state is removed, so that a later `import` offers it again, and the command stops. Messages or a commit that wait in the offline queue stop it as well; they go out by themselves (§2.4). If the server refuses single messages for good, the others are committed and the output counts the refused ones.
+- No conversation has been imported into a live server yet; the listing has been compared with one.
+
 ---
 
 ## 3. MCP Streamable HTTP Endpoint (`/mcp`)
@@ -552,6 +583,7 @@ Commands that read them:
   A lock that stays busy, a commit whose extraction still runs or a server without the session stops it before anything is deleted on the server. Exits 0 when every step worked, 1 when one failed or nothing was found, and 2 for a wrong id or `--yes` without one. What is done stays done, and the same command finishes the rest.
 - `ov-agy learned [ID] [--diff]`: what each commit of one conversation did to the memories, the oldest first, then the commits of its subagents (§2.7). It finds the conversation and its subagents as `forget` does. It sends only `GET` requests and writes nothing. Exits 0 when it could show them, 1 when the server did not answer or has no session of the conversation, and 2 for a wrong id.
 - `ov-agy retry [ID] [--days N] [--limit N] [--yes]`: the failed commits of the last 7 days, or of the last `N` (1 to 365), of every conversation on this machine, the oldest failure first; with `ID` all of that conversation and its subagents, and no `--days`. Without `--yes` it lists them with the reasons and sends only `GET` requests. With it the server extracts them again, one after the other and at most `--limit` of them (§2.8). It writes nothing on this machine. Exits 0 when it showed them or everything it started was extracted, 1 when one failed again or was not finished, when it had to stop or could not look at every conversation, and 2 for wrong arguments.
+- `ov-agy import [ID]... [--folder DIR] [--limit N] [--yes]`: the conversations of agy on this machine that the plugin has never captured, or those named, and which of them can be imported (§2.9). `--folder` takes those that ran in a directory or below it. Without `--yes` it shows what it would send next, sends one `GET` request and writes nothing. With it at most `--limit` of them (5 when not given) or all the named ones are captured, the oldest first, each after the extraction of the one before. Exits 0 when it showed them or everything it sent was extracted, 1 when an extraction failed or was not finished, the server refused something or an index could not be read, and 2 for an id that agy does not have, one that the plugin has already seen, or a directory that does not exist.
 - `ov-agy setup [--url URL] [--api-key-stdin | --api-key-env VAR] [--account A --user U] [--no-verify] [--yes] [--dry-run]`: checks the values with `GET /health` (key accepted, not `role=root`) and `GET /api/v1/system/status`, then merges `url`, `api_key`, `account` and `user` into `ovcli.conf` (`OPENVIKING_CLI_CONFIG_FILE`), keeping every other key, after copying the old file to `ovcli.conf.bak-<epoch ms>`. Both files are mode 0600; a file that is not a JSON object is never overwritten.
 
 Hooks and the MCP server learn their data directory from `PLUGIN_DATA`, which a terminal and the agent's shell do not have. `doctor` and `status` read the directory of the first rule that applies:
