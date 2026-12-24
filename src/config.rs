@@ -190,6 +190,9 @@ pub struct ResolvedConfig {
     /// `key=value` tags the server puts on the event memories it extracts from a session
     /// (`eventTags`), with `{branch}` replaced by the branch checked out in this workspace.
     pub event_tags: Vec<String>,
+    /// Search for notes on a failed command before the next model call. Off unless
+    /// `recallOnError` (personal settings) or `OPENVIKING_RECALL_ON_ERROR` turns it on.
+    pub recall_on_error: bool,
     pub cli_config_path: Option<PathBuf>,
     pub ov_config_path: Option<PathBuf>,
     pub workspace_config_paths: Vec<PathBuf>,
@@ -917,6 +920,9 @@ impl ResolvedConfig {
             || git_peer::current_branch(&git_peer_res.as_ref()?.git_dir),
             &mut warnings,
         );
+        let recall_on_error = env_bool(env, "OPENVIKING_RECALL_ON_ERROR")
+            .or_else(|| layer_bool(&layers, &["recallOnError"]))
+            .unwrap_or(false);
 
         let recall_query_expansion = env_non_empty(env, "OPENVIKING_RECALL_QUERY_EXPANSION")
             .or_else(|| layer_str(&layers, &["recallQueryExpansion"]))
@@ -999,6 +1005,7 @@ impl ResolvedConfig {
             redact_secrets,
             private_marker,
             event_tags,
+            recall_on_error,
             cli_config_path: cli_path,
             ov_config_path: ov_path,
             workspace_config_paths,
@@ -2759,6 +2766,46 @@ mod tests {
                 .is_some(),
             "both locks are free again"
         );
+    }
+
+    #[test]
+    fn recall_on_error_is_off_unless_personally_turned_on() {
+        let on = |settings: &str, env: &[(&str, &str)]| {
+            plugin_config(&serde_json::from_str(settings).unwrap(), env).recall_on_error
+        };
+        assert!(!on("{}", &[]));
+        assert!(on(r#"{"recallOnError": true}"#, &[]));
+        assert!(on("{}", &[("OPENVIKING_RECALL_ON_ERROR", "1")]));
+        assert!(
+            !on(
+                r#"{"recallOnError": true}"#,
+                &[("OPENVIKING_RECALL_ON_ERROR", "0")]
+            ),
+            "the environment wins"
+        );
+
+        // A repository cannot turn it on for whoever opens it.
+        let temp = TempDir::new().unwrap();
+        let repo = temp.path().join("repo");
+        for (dir, file, text) in [
+            (
+                temp.path(),
+                "ovcli.conf",
+                r#"{"url":"http://127.0.0.1:1933","api_key":"user-key-0123"}"#,
+            ),
+            (
+                &repo,
+                "config.json",
+                r#"{"peer": {"id": "project"}, "recallOnError": true, "plugin": {"antigravity": {"recallOnError": true}}}"#,
+            ),
+        ] {
+            fs::create_dir_all(dir.join(".openviking")).unwrap();
+            fs::write(dir.join(".openviking").join(file), text).unwrap();
+        }
+        let env = HashMap::from([("HOME".to_string(), temp.path().display().to_string())]);
+        let cfg = ResolvedConfig::load_with_env(Some(&repo), &env);
+        assert_eq!(cfg.peer_id, "project", "the workspace file was read");
+        assert!(!cfg.recall_on_error);
     }
 
     #[test]

@@ -15,7 +15,7 @@ use url::Url;
 
 use crate::config::ResolvedConfig;
 use crate::wire::{
-    OvAddMessageRequest, OvApiError, OvBatchAddMessagesRequest, OvCommitRequest,
+    OvAddMessageRequest, OvApiError, OvBatchAddMessagesRequest, OvCommitRequest, OvContextEntry,
     OvContextSearchRequest, OvCreateSessionRequest, OvEnvelope, OvFindRequest, OvFsEntry,
     OvHealthResponse, OvLegacyRecallRequest, OvMatchedItem, OvRuleSearchRequest, OvSearchResult,
     OvSessionConfigRequest, OvSessionMeta, OvSkillItem, OvSkillList, OvSystemStatusResult,
@@ -419,7 +419,7 @@ impl OvClient {
                 Some(session_id.to_string())
             },
             dedup_turns: Some(self.cfg.recall_dedup_turns),
-            purpose: "coding",
+            purpose: Some("coding"),
             quotas: self.cfg.explicit_recall_limit.map(coding_quotas),
             max_tokens: self.cfg.recall_max_tokens,
             rewrite: self.cfg.recall_rewrite.clone(),
@@ -454,6 +454,47 @@ impl OvClient {
             return Err(Miss::http(status, &text));
         }
         rendered_search(status, &text, recall_char_budget(&self.cfg)).map_err(Miss::from)
+    }
+
+    /// Searches the experience memories for a failed command (`recallOnError`), leaving out
+    /// `known_uris`. The request names no session, because the server would then count hits as
+    /// shown that the caller drops, and no older endpoint is asked. The caller sets the deadline.
+    pub async fn search_experiences(
+        &self,
+        query: &str,
+        known_uris: &[String],
+    ) -> Result<Vec<OvContextEntry>, ClientError> {
+        let exclude_uris = self.cfg.recall_exclude_uris.iter().chain(known_uris);
+        let req_body = OvContextSearchRequest {
+            query: query.to_string(),
+            mode: "context".to_string(),
+            session_id: None,
+            dedup_turns: None,
+            quotas: Some(json!({ "experiences": 5 })),
+            purpose: None,
+            max_tokens: Some(1_500),
+            rewrite: None,
+            rewrite_max_bullets: None,
+            score_threshold: Some(self.cfg.score_threshold),
+            peer_scope: (self.cfg.recall_peer_scope == "actor").then(|| "actor".to_string()),
+            exclude_uris: exclude_uris.take(200).cloned().collect(),
+            query_expansion: Some("off".to_string()),
+            events_time_decay_protection: None,
+        };
+        let url = format!("{}/api/v1/search/search", self.cfg.base_url);
+        let resp = self
+            .http
+            .post(&url)
+            .headers(self.default_headers())
+            .json(&req_body)
+            .send_on(self)
+            .await?;
+        let status = resp.status().as_u16();
+        let text = resp.text().await?;
+        if !(200..300).contains(&status) {
+            return Err(parse_http_error(status, &text));
+        }
+        search_result(status, &text).map(|result| result.entries)
     }
 
     /// The deprecated `/recall` preset, for servers without the context search. Its request
@@ -975,6 +1016,11 @@ fn time_left(deadline: Instant) -> Option<Duration> {
 /// The block in a 2xx search reply, `None` when the server found nothing relevant. Raw hits,
 /// which the server did not fit to a budget, are listed within `budget` characters.
 fn rendered_search(status: u16, text: &str, budget: usize) -> Result<Option<String>, ClientError> {
+    search_result(status, text).map(|result| render_search_result(&result, budget))
+}
+
+/// The result in a 2xx search reply, empty when the envelope carries none.
+fn search_result(status: u16, text: &str) -> Result<OvSearchResult, ClientError> {
     let env: OvEnvelope<OvSearchResult> = serde_json::from_str(text)
         .map_err(|err| ClientError::InvalidJson(format!("{err}: {text}")))?;
     if env.status.as_deref() == Some("error") {
@@ -991,10 +1037,7 @@ fn rendered_search(status: u16, text: &str, budget: usize) -> Result<Option<Stri
             retryable,
         });
     }
-    Ok(env
-        .result
-        .as_ref()
-        .and_then(|res| render_search_result(res, budget)))
+    Ok(env.result.unwrap_or_default())
 }
 
 fn render_search_result(res: &OvSearchResult, budget: usize) -> Option<String> {

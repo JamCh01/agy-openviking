@@ -12,6 +12,7 @@ use sha2::Sha256;
 
 use crate::client::OvClient;
 use crate::config::{self, ResolvedConfig};
+use crate::hooks::error_recall;
 use crate::hooks::transcript::{self, LatestUserTurn};
 use crate::redact::Redactor;
 use crate::startup;
@@ -24,8 +25,8 @@ const PRE_INVOCATION_BUDGET: Duration = Duration::from_secs(27);
 /// Kept free after recall for the state write and the reply.
 const REPLY_MARGIN: Duration = Duration::from_secs(1);
 /// Recall does not start with less than this left of the budget.
-const MIN_RECALL_WINDOW: Duration = Duration::from_millis(500);
-const STATE_LOCK_BUDGET: Duration = Duration::from_millis(150);
+pub(super) const MIN_RECALL_WINDOW: Duration = Duration::from_millis(500);
+pub(super) const STATE_LOCK_BUDGET: Duration = Duration::from_millis(150);
 /// How long a subagent's hook waits for each lock of its conversation to turn capture off.
 const SUBAGENT_LOCK_WAIT: Duration = Duration::from_secs(1);
 
@@ -79,14 +80,9 @@ async fn run_inner(raw_stdin: &str, budget_end: Instant) -> InjectOutput {
     // a compaction starts reads it, and so does the hook of every subagent.
     let subagent = parsed.common.is_subagent();
     let first_call = parsed.invocation_num.unwrap_or(0) == 0;
-    // A message sent while agy works can join the running turn, so a later call can be the first
-    // one to see the marker.
-    let may_turn_private = || {
-        cfg.private_marker.is_some()
-            && !config::load_conversation_state(&cfg, conversation_id).private_turn
-    };
+    let mut private = config::load_conversation_state(&cfg, conversation_id).private_turn;
+    // The message that starts the turn, or the one that makes a running turn private.
     let mut message = None;
-    let mut private = false;
     if subagent {
         if keep_private_subagent(&cfg, &parsed.common, conversation_id) {
             if config::load_conversation_state(&cfg, conversation_id)
@@ -101,7 +97,9 @@ async fn run_inner(raw_stdin: &str, budget_end: Instant) -> InjectOutput {
             // Nothing is ever injected here, and what agy compacted must not be sent.
             return InjectOutput::empty();
         }
-    } else if first_call || may_turn_private() {
+    } else if first_call || (!private && cfg.private_marker.is_some()) {
+        // A message sent while agy works can join the running turn, so a later call can be the
+        // first one to see the marker.
         let latest = UserMessage::read(&parsed);
         private = cfg
             .private_marker
@@ -116,15 +114,19 @@ async fn run_inner(raw_stdin: &str, budget_end: Instant) -> InjectOutput {
     // agy compacts without a hook; the startup context is gone from the summary that replaced
     // the history, so it is injected again on the next model call.
     let compaction = Box::pin(after_compaction(&cfg, &parsed, conversation_id, subagent)).await;
-    let turn_start = match message {
+    let found = match message {
         Some(message) if private => message.unanswered().map(|_| PRIVATE_TURN_NOTE.to_string()),
-        // A subagent works from the task its parent wrote, and the parent's turn already recalled.
         Some(message) if cfg.auto_recall => {
             recall(&cfg, &parsed, &message, conversation_id, budget_end).await
         }
+        // A subagent works from the task its parent wrote, and the parent's turn already recalled.
+        None if cfg.auto_recall && cfg.recall_on_error && !private && !subagent => {
+            let search = error_recall::recall(&cfg, &parsed, conversation_id, budget_end);
+            Box::pin(search).await
+        }
         _ => None,
     };
-    let blocks: Vec<String> = [compaction, turn_start].into_iter().flatten().collect();
+    let blocks: Vec<String> = [compaction, found].into_iter().flatten().collect();
     if blocks.is_empty() {
         InjectOutput::empty()
     } else {
@@ -697,7 +699,7 @@ pub(super) fn wrap_openviking_context(raw_body: &str) -> String {
 /// `</OpenViking-Context>` would end the block early and the rest would be captured as the
 /// user's words; `<relevant-memories>` is the wrapper other `OpenViking` plugins use
 /// (upstream `wrapContext`).
-fn neutralize_context_tags(body: &str) -> Cow<'_, str> {
+pub(super) fn neutralize_context_tags(body: &str) -> Cow<'_, str> {
     static TAGS: LazyLock<Option<Regex>> = LazyLock::new(|| {
         Regex::new(r"(?i)<(/?)(openviking-context|relevant-memor(?:y|ies))\b[^>]*>").ok()
     });

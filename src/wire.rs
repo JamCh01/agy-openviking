@@ -327,7 +327,8 @@ pub struct OvContextSearchRequest {
     pub dedup_turns: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub quotas: Option<Value>,
-    pub purpose: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub purpose: Option<&'static str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max_tokens: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -674,6 +675,9 @@ pub struct ConversationState {
     /// The event tags the server accepted for this session.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub event_tags: Vec<String>,
+    /// Signatures of the command failures searched for with `recallOnError`, at most five.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub error_searches: Vec<String>,
 }
 
 impl ConversationState {
@@ -862,6 +866,9 @@ pub struct DoctorReport {
     /// The tags captured sessions get, with `{branch}` resolved for this directory.
     #[serde(default)]
     pub event_tags: Vec<String>,
+    /// Whether a failed command starts a search of its own.
+    #[serde(default)]
+    pub recall_on_error: bool,
     pub commit_token_threshold: u64,
     pub capture_tool_calls: bool,
     pub idle_sweep: bool,

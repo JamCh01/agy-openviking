@@ -31,6 +31,7 @@ mod event_tags;
 mod host;
 mod mcp_workspace;
 mod private_turns;
+mod recall_on_error;
 mod redact_preview;
 mod statusline;
 
