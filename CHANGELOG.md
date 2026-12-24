@@ -68,6 +68,10 @@ that section as the GitHub release notes.
 - With `resourceIndex: true` in your personal settings or `OPENVIKING_RESOURCE_INDEX=1`, the
   startup block lists the documents and repositories that OpenViking has indexed: first what
   is named like the current repository, then the newest, at most 20. Off by default.
+- Experimental notes for a skill, off by default. With `skillExperience: true` in your
+  personal settings or `OPENVIKING_SKILL_EXPERIENCE=1`, the model call after one that opened a
+  `SKILL.md` searches the experience memories for the skill's name and description. At most
+  three that fit are injected. The limits are those of recall after a failed command.
 - `ov-bench quality` asks each plugin the questions of a file and compares which of the
   expected memories recall injects, at which place in the list and in what time. With
   `--env` it compares two sets of recall settings of one build. It searches a real server

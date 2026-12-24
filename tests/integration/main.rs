@@ -41,6 +41,7 @@ mod redact_preview;
 mod resource_index;
 mod resume;
 mod retry;
+mod skill_experience;
 mod statusline;
 
 fn ov_agy_bin() -> PathBuf {

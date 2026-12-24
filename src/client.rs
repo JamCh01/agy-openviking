@@ -429,9 +429,10 @@ impl OvClient {
         rendered_search("context", status, &text, budget).map_err(Miss::from)
     }
 
-    /// Searches the experience memories for a failed command (`recallOnError`), leaving out
-    /// `known_uris`. The request names no session, because the server would then count hits as
-    /// shown that the caller drops, and no older endpoint is asked. The caller sets the deadline.
+    /// Searches the experience memories for a failed command (`recallOnError`) or a skill
+    /// (`skillExperience`), leaving out `known_uris`. The request names no session, because the
+    /// server would then count hits as shown that the caller drops, and no older endpoint is
+    /// asked. The caller sets the deadline.
     pub async fn search_experiences(
         &self,
         query: &str,

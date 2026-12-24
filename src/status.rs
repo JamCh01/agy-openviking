@@ -61,6 +61,7 @@ struct StatusReport {
     recall_deadline: String,
     recall_on_error: bool,
     resource_index: bool,
+    skill_experience: bool,
     auto_capture: bool,
     capture_tool_calls: bool,
     redact_secrets: bool,
@@ -149,6 +150,7 @@ fn build_report(
         recall_deadline: cfg.recall_deadline_summary(),
         recall_on_error: cfg.recall_on_error,
         resource_index: cfg.resource_index,
+        skill_experience: cfg.skill_experience,
         auto_capture: cfg.auto_capture,
         capture_tool_calls: cfg.capture_tool_calls,
         redact_secrets: cfg.redact_secrets,
@@ -292,11 +294,12 @@ fn render(r: &StatusReport) -> String {
         },
     );
     lines.push(format!(
-        "  recall    {} · limit {} · {} · failed-command recall {} · last: {recall}",
+        "  recall    {} · limit {} · {} · failed-command recall {} · skill experiences {} · last: {recall}",
         on_off(r.auto_recall),
         r.recall_limit,
         r.recall_deadline,
-        on_off(r.recall_on_error)
+        on_off(r.recall_on_error),
+        on_off(r.skill_experience)
     ));
     let capture = r.last_capture.as_ref().map_or_else(
         || "never".to_string(),
@@ -384,6 +387,7 @@ mod tests {
             recall_deadline: "3800–15000 ms by prompt length".into(),
             recall_on_error: false,
             resource_index: false,
+            skill_experience: false,
             auto_capture: true,
             capture_tool_calls: true,
             redact_secrets: false,

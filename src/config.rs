@@ -196,6 +196,9 @@ pub struct ResolvedConfig {
     /// List documents and repositories in the startup block. Off unless `resourceIndex`
     /// (personal settings) or `OPENVIKING_RESOURCE_INDEX` turns it on.
     pub resource_index: bool,
+    /// Search for experiences with a skill after the model opened its file. Off unless
+    /// `skillExperience` (personal settings) or `OPENVIKING_SKILL_EXPERIENCE` turns it on.
+    pub skill_experience: bool,
     pub cli_config_path: Option<PathBuf>,
     pub ov_config_path: Option<PathBuf>,
     pub workspace_config_paths: Vec<PathBuf>,
@@ -925,6 +928,9 @@ impl ResolvedConfig {
         let resource_index = env_bool(env, "OPENVIKING_RESOURCE_INDEX")
             .or_else(|| layer_bool(&layers, &["resourceIndex"]))
             .unwrap_or(false);
+        let skill_experience = env_bool(env, "OPENVIKING_SKILL_EXPERIENCE")
+            .or_else(|| layer_bool(&layers, &["skillExperience"]))
+            .unwrap_or(false);
 
         let recall_query_expansion = env_non_empty(env, "OPENVIKING_RECALL_QUERY_EXPANSION")
             .or_else(|| layer_str(&layers, &["recallQueryExpansion"]))
@@ -1008,6 +1014,7 @@ impl ResolvedConfig {
             event_tags,
             recall_on_error,
             resource_index,
+            skill_experience,
             cli_config_path: cli_path,
             ov_config_path: ov_path,
             workspace_config_paths,
@@ -2773,12 +2780,15 @@ mod tests {
     #[test]
     fn optional_requests_are_off_unless_personally_turned_on() {
         type Switch = fn(&ResolvedConfig) -> bool;
-        let switches: [(&str, &str, Switch); 2] = [
+        let switches: [(&str, &str, Switch); 3] = [
             ("recallOnError", "OPENVIKING_RECALL_ON_ERROR", |cfg| {
                 cfg.recall_on_error
             }),
             ("resourceIndex", "OPENVIKING_RESOURCE_INDEX", |cfg| {
                 cfg.resource_index
+            }),
+            ("skillExperience", "OPENVIKING_SKILL_EXPERIENCE", |cfg| {
+                cfg.skill_experience
             }),
         ];
         for (key, variable, is_on) in switches {
