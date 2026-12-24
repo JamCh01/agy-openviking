@@ -299,7 +299,7 @@ pub struct OvSystemStatusResult {
     pub user: Option<String>,
 }
 
-/// Directory or file entry returned by `GET /api/v1/fs/ls`.
+/// Directory or file entry returned by `GET /api/v1/fs/ls` and `GET /api/v1/fs/tree`.
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct OvFsEntry {
     #[serde(default, rename = "isDir")]
@@ -539,11 +539,55 @@ pub struct OvSkillItem {
     pub description: Option<String>,
 }
 
-/// Session metadata from `GET /api/v1/sessions/{session_id}`; only what the commit policy reads.
+/// Session metadata from `GET /api/v1/sessions/{session_id}`; only what the commit policy and
+/// `ov-agy forget` read.
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct OvSessionMeta {
     #[serde(default)]
     pub pending_tokens: Option<u64>,
+    /// Every message the session got; absent for a session older than the counter.
+    #[serde(default)]
+    pub total_message_count: Option<usize>,
+    #[serde(default)]
+    pub commit_count: Option<usize>,
+}
+
+/// The `memory_diff.json` a commit leaves in its archive: what the extraction did to memories.
+#[derive(Debug, Clone, Deserialize)]
+pub struct OvMemoryDiff {
+    pub operations: OvMemoryOperations,
+}
+
+/// The changes of one commit. A commit in several batches lists each batch's in turn.
+#[derive(Debug, Clone, Deserialize)]
+pub struct OvMemoryOperations {
+    pub adds: Vec<OvMemoryChange>,
+    pub updates: Vec<OvMemoryChange>,
+    pub deletes: Vec<OvMemoryChange>,
+}
+
+/// One memory in a commit's record. A text the server could not tell is empty.
+#[derive(Debug, Clone, Deserialize)]
+pub struct OvMemoryChange {
+    pub uri: String,
+    /// What an update replaced.
+    #[serde(default)]
+    pub before: String,
+    /// What an add or an update left.
+    #[serde(default)]
+    pub after: String,
+}
+
+/// The JSON in the comment `MEMORY_FIELDS` that ends a stored memory; only what tells who wrote
+/// it.
+#[derive(Debug, Clone, Deserialize)]
+pub struct OvMemoryFields {
+    /// 1 for a new memory, and one more with every write since.
+    pub version: usize,
+    /// The commits one write was for when there were several. They can be those of different
+    /// conversations.
+    #[serde(default)]
+    pub source_extraction_ids: Vec<String>,
 }
 
 /// The server-side commit rule a session carries (`auto_commit_policy`): the server checks the
@@ -593,7 +637,7 @@ pub struct OvCommitRequest {
 // ── Persistent State & Diagnostic Snapshots ────────────────────────────────
 
 /// Per-conversation cursor and deduplication state stored under `${STATE_DIR}/state/`.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ConversationState {
     pub conversation_id: String,
     pub ov_session_id: String,

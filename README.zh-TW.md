@@ -131,6 +131,7 @@ printf '%s\n' "$OV_KEY" | ~/.gemini/config/plugins/openviking/scripts/ov-agy set
 | `ov-agy status` | 用一個畫面顯示外掛目前在做什麼。 |
 | `ov-agy statusline` | 輸出一行文字，供 agy 的狀態列顯示（見下文）。 |
 | `ov-agy setup` | 將驗證過的網址和金鑰寫入 `ovcli.conf`（見上文）。 |
+| `ov-agy forget [id]` | 顯示 OpenViking 儲存了一個對話的哪些內容；加上 `--yes` 就刪除它們（見[刪除已儲存的對話](#刪除已儲存的對話)）。 |
 | `ov-agy redact <檔案>` | 輸出一段文字經過憑證遮罩後的樣子。 |
 | `ov-agy rule-search` | 列出適用於某個任務的團隊規範（編譯後的），供 `/ov-rule-search` 技能使用。 |
 
@@ -173,6 +174,7 @@ agy 的 CLI、桌面 App 和 IDE 各有一份外掛資料。`doctor` 和 `status
 - **`/ov-ingest`**：將網頁文件、本機規格或 Git 儲存庫匯入 `viking://resources/...`（`add_resource`），或將可重複使用的技能打包匯入（`add_skill`），並追蹤非同步的 L0/L1 索引工作，直到完成。
 - **`/ov-experience`**：排查故障時使用。它用 `find` 或 `search` 搜尋 `viking://~/memories/experiences`，再用 `read` 讀取最多三筆相符經驗的全文，標準 `viking://` URI 原樣傳遞。
 - **`/ov-rule-search`**：在修改不熟悉的模組、公開介面或安全邊界之前使用。它執行 `ov-agy rule-search`，以外掛自己的憑證將任務送到 `POST /api/v1/rules/search`，列出適用的團隊約束（`applies_when` / `exception` 條件）。如果傳回結果不完整，技能會先讀取遺漏的規範，再開始行動。OpenViking 0.5.10 移除了技能先前使用的 MCP `rule_search` 工具；這個端點比 0.5.10 更早，輸入與該工具相同。
+- **`/ov-forget`**：從 OpenViking 中刪除一個對話。它先列出 `ov-agy forget` 會刪除什麼，問你要不要連記憶一起刪，你回答之後才刪除。
 - **`viking-navigator` 子代理**：需要大範圍查閱 `viking://resources` 或 `viking://~/memories` 時，可以請 `agy` 委派給它。它先看 L0 `.abstract.md` 和 L1 `.overview.md` 摘要來篩選，再有選擇地讀取 L2 原文。
 
 ### 不想存入記憶的內容
@@ -182,6 +184,24 @@ agy 的 CLI、桌面 App 和 IDE 各有一份外掛資料。`doctor` 和 `status
 - **一則訊息和它的回答**：在訊息中的任意位置寫上 `#nomem`。這一輪不會檢索，也不會儲存任何內容，包括這則訊息、回答、工具呼叫，以及這一輪中啟動的子代理。回答之後會顯示一行確認。下一則訊息照常擷取，即使送出時 agy 仍在處理那則私密訊息。agy 自己的脈絡裡仍留著這一輪，因此之後的回答有可能重複其中的內容。
 - **整個專案**：在 `<repo>/.openviking/config.local.json` 中寫入 `{"capture": {"enabled": false}}`。只想對某一次啟動的 agy 生效時，設定 `OPENVIKING_BYPASS_SESSION=1`。
 - **只去除密碼和金鑰**：啟用[憑證遮罩](#憑證遮罩)。
+
+### 刪除已儲存的對話
+
+`ov-agy forget` 刪除 OpenViking 儲存的某個對話。在 agy 裡用 `/ov-forget`，在終端機裡直接執行指令：
+
+```bash
+~/.gemini/config/plugins/openviking/scripts/ov-agy forget        # 列出最近的對話
+~/.gemini/config/plugins/openviking/scripts/ov-agy forget <id>   # 查看儲存了一個對話的哪些內容
+```
+
+這兩個指令都不會更動任何東西。第二個會在結尾列出用來刪除的指令：
+
+- `forget <id> --yes`：刪除這個對話的工作階段、它的子代理工作階段，以及它們在離線佇列中的輪次。此後這台電腦上的所有 agy 產品都不再擷取這個對話。
+- `forget <id> --yes --memories`：同時刪除這個對話建立的記憶。要不要刪記憶，得先決定：工作階段刪除之後，就查不到有哪些記憶了。
+
+可能含有其他對話內容的記憶會保留，並在輸出中列出；你仍可以請 agy 逐筆刪除。如果 OpenViking 在處理這個對話時精簡、合併或刪除過任何記憶，這個對話建立的記憶就全部保留。模型用 MCP `remember` 工具存入的內容也會保留。後來的對話如果只是重複了某個事實，不會在那筆記憶裡留下痕跡，所以那筆記憶照樣會被刪除。
+
+刪除後無法復原。agy 自己保存的對話仍留在你的電腦上。某個步驟失敗時，指令會說明還剩下什麼，結束代碼是 1；再執行一次即可完成。
 
 ### 憑證遮罩
 
@@ -316,7 +336,7 @@ flowchart LR
 | **`PreToolUse` 掛鉤** | `sh ./scripts/ov-agy hook pre-tool` | 阻止檔案工具開啟 `viking://` 路徑。 |
 | **`Stop` 掛鉤與 worker** | `sh ./scripts/ov-agy hook stop` -> `ov-agy worker` | 在背景儲存已完成的輪次。 |
 | **閒置補掃** | `ov-agy sweep`（由 `SessionStart` 啟動） | 重播離線佇列，清除舊狀態。 |
-| **指令** | `scripts/ov-agy doctor` / `status` / `statusline` / `setup` / `redact` / `rule-search` | 見[指令](#指令)。 |
+| **指令** | `scripts/ov-agy doctor` / `status` / `statusline` / `setup` / `forget` / `redact` / `rule-search` | 見[指令](#指令)。 |
 | **子代理** | `agents/viking-navigator.md` | 在背景查閱 `viking://` 目錄樹。 |
 | **技能** | `skills/*/SKILL.md` | 見[技能與子代理](#技能與子代理)。 |
 | **常駐規則** | `rules/openviking-context.md` | 告訴模型如何使用 `viking://` 路徑。 |

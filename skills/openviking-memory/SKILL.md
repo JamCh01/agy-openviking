@@ -65,6 +65,7 @@ Do not invent other keys or commands for this: those files are the whole interfa
 - Do not surface private memories unrelated to the task, and never echo credentials that appear in stored content; saved secrets are handled as described under "Saved credentials".
 - Reusable task write-ups (Experiences) live under `viking://~/memories/experiences`; the `ov-experience` skill covers them.
 - Team rules compiled into OpenViking are checked with `ov-agy rule-search`; see the `ov-rule-search` skill.
+- When a whole conversation should not have been saved, use the `ov-forget` skill: it deletes the session and stops the capture. Deleting memories with `rm` does neither.
 - When memory itself seems broken (no context blocks, failing tools, 401/403), use the `ov-doctor` skill.
 
 ## Saved credentials

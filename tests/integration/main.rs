@@ -28,6 +28,7 @@ use tokio::time::Instant;
 
 mod capture_off;
 mod event_tags;
+mod forget;
 mod host;
 mod known_credentials;
 mod late_transcript;

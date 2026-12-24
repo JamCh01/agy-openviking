@@ -51,6 +51,7 @@ Windows is untested: the hooks and the MCP server start `sh ./scripts/ov-agy`, w
 | **Skill** | `/ov-ingest` | Import documentation, URLs, Git repositories (`add_resource`), and skills (`add_skill`) into `viking://` |
 | **Skill** | `/ov-experience` | Recall operational troubleshooting procedures from `viking://~/memories/experiences` via `find`/`search` and `read` |
 | **Skill** | `/ov-rule-search` | Check compiled team architectural rules with `ov-agy rule-search` before modifying unfamiliar modules |
+| **Skill** | `/ov-forget` | Show what OpenViking keeps of a conversation, ask, and delete its sessions, queued turns and, if wanted, the memories it created with `ov-agy forget` |
 | **Subagent** | `viking-navigator` | Read-only L0 -> L1 -> L2 `viking://` explorer keeping the main agent context concise |
 | **Rule** | `openviking-context` | Always-on rule enforcing `viking://` virtual path boundaries and `viking://~` home-alias addressing |
 

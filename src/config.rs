@@ -1757,19 +1757,19 @@ where
     Ok(state)
 }
 
-/// Marks a conversation as one that must not be captured, with `reason` as the value of
-/// `ConversationState::capture_off`. Waits up to `wait` for the conversation's lock and again
-/// for its recall lock, so that neither a worker nor a search is in the middle of its work.
+/// Marks the conversation as one that must not be captured, for `reason` (see
+/// `ConversationState::capture_off`). Waits up to `wait` for each of the two locks behind which a
+/// worker sends its turns and a search names its session.
 pub fn mark_capture_off(
     cfg: &ResolvedConfig,
     conversation_id: &str,
     reason: &str,
     wait: Duration,
 ) -> Result<()> {
-    let _capture = acquire_exclusive_lock(&cfg.lock_file_path(conversation_id), wait)?;
+    let _conversation = acquire_exclusive_lock(&cfg.lock_file_path(conversation_id), wait)?;
     let recall_lock = cfg.lock_file_path(&format!("recall-{conversation_id}"));
     let _recall = acquire_exclusive_lock(&recall_lock, wait)?;
-    update_conversation_state(cfg, conversation_id, |state| {
+    update_conversation_state_with_budget(cfg, conversation_id, wait, |state| {
         state.capture_off = Some(reason.to_string());
     })
     .map(drop)

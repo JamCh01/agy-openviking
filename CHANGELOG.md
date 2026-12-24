@@ -24,6 +24,17 @@ that section as the GitHub release notes.
   captured message, whether the setting is on or off, and counts the replaced values by kind
   on stderr. It never shows a value it replaced, sends nothing and writes no file. It exits
   2 for input that cannot be read, is not UTF-8 or is larger than 16 MiB.
+- `ov-agy forget <id>` deletes what OpenViking keeps of one conversation: its session, the
+  sessions of its subagents and their entries in the offline queue. It also stops the capture
+  of that conversation in every agy product on this machine. Without `--yes` it only shows
+  what it would delete, and without an id it takes the running conversation or lists the
+  recent ones.
+- With `--memories`, `ov-agy forget` also deletes the memories the conversation created. One
+  that may hold something from another conversation stays, and the output lists it. That goes
+  for all of them when OpenViking shortened, merged or deleted a memory while it processed
+  the conversation.
+- The `/ov-forget` skill shows that preview, asks what to delete and runs the command the
+  preview printed.
 - `#nomem` in a message makes its turn private: until your next message nothing is recalled,
   sent or queued, and subagents started in it are not captured. A line after the answer
   confirms it, and the status line shows `private turn`. `privateMarker` or
@@ -49,6 +60,9 @@ that section as the GitHub release notes.
   another data directory.
 - `ov-agy doctor` names the agy product each plugin data directory belongs to (`cli`,
   `desktop` or `ide`), also as `host` in the JSON report.
+- A subagent is not captured once the conversation it belongs to must not be captured.
+- The idle sweep keeps the state of a subagent as long as its transcript exists instead of
+  30 days, because nothing else says which conversation the subagent belongs to.
 - The README is rewritten in plainer language, in all four languages. Installing comes
   before the architecture, commands and credential redaction have sections of their own, and
   what each hook does is a list instead of one long table cell.
@@ -96,6 +110,9 @@ that section as the GitHub release notes.
 - When agy starts the hook before your message is in the transcript, the hook waits for it, at
   most 300 ms. A message that repeated the one before got no recall in that case, and the
   source line after the answer was missing.
+- The idle sweep leaves a conversation alone that came back while the sweep ran. It could
+  remove the state of one that had been idle for 30 days, and the conversation was then
+  captured again from its start.
 
 ## [0.4.1] - 2026-12-23
 

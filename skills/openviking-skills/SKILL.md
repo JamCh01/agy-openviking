@@ -99,7 +99,7 @@ Run this only when the user asks. Nothing is uploaded without their approval of 
    - the directory is a symlink or resolves outside the skills folder, the way CLI installers link their own skills;
    - it needs a local binary, CLI or service to work (for example `metadata.<vendor>.requires.bins`, or steps that run a vendor CLI);
    - its name carries a vendor prefix such as `lark-`, `volcengine-`, `ve-`, `claude-` or `mcp-` (a hint, not proof: check the body);
-   - it is one of this plugin's own skills (`openviking-memory`, `openviking-skills`, `ov-doctor`, `ov-experience`, `ov-ingest`, `ov-rule-search`).
+   - it is one of this plugin's own skills (`openviking-memory`, `openviking-skills`, `ov-doctor`, `ov-experience`, `ov-forget`, `ov-ingest`, `ov-rule-search`).
 
    For the rest, list the whole folder, hidden files included (`find <dir> -type f`), and check helper files as well as SKILL.md. Mark a skill "clean up first" when any file holds credentials, tokens, `.env` files, internal hostnames or personal absolute paths. Also flag frontmatter keys other than `name`, `description`, `allowed-tools`, `tags` and `metadata`: OpenViking drops them, which can change how the skill behaves. The rest are portable.
 3. **Confirm.** Show a table of name, path, verdict, one-line reason and target (`viking://~/skills` unless the user wants sharing). The user may flip any verdict. Upload only what they approve.

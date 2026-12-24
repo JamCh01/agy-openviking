@@ -131,6 +131,7 @@ printf '%s\n' "$OV_KEY" | ~/.gemini/config/plugins/openviking/scripts/ov-agy set
 | `ov-agy status` | プラグインが今何をしているかを 1 画面で表示します。 |
 | `ov-agy statusline` | agy のステータスバーに表示する 1 行を出力します（後述）。 |
 | `ov-agy setup` | 確認済みの URL とキーを `ovcli.conf` に書き込みます（前述）。 |
+| `ov-agy forget [id]` | ある会話について OpenViking が保持している内容を表示します。`--yes` を付けると削除します（[保存済みの会話の削除](#保存済みの会話の削除)を参照）。 |
 | `ov-agy redact <ファイル>` | テキストを、認証情報をマスクした後の形で出力します。 |
 | `ov-agy rule-search` | タスクに適用されるチームルール（コンパイル済み）を表示します。`/ov-rule-search` スキルが使います。 |
 
@@ -173,6 +174,7 @@ agy は CLI、デスクトップアプリ、IDE ごとに別々のプラグイ�
 - **`/ov-ingest`**：Web ドキュメント、ローカルの仕様書、Git リポジトリを `viking://resources/...` に取り込む（`add_resource`）か、再利用できるスキルをまとめて登録し（`add_skill`）、非同期の L0/L1 インデックス作成タスクを完了まで追います。
 - **`/ov-experience`**：トラブルシューティングに使います。`find` または `search` で `viking://~/memories/experiences` を検索し、一致した経験を最大 3 件、`read` で全文まで読みます。正規の `viking://` URI はそのまま渡します。
 - **`/ov-rule-search`**：不慣れなモジュール、公開インターフェース、セキュリティ境界を変更する前に使います。`ov-agy rule-search` を実行し、プラグイン自身の認証情報でタスクを `POST /api/v1/rules/search` に送り、適用されるチームの制約（`applies_when` / `exception` 条件）を表示します。返された内容が不完全なら、スキルは省かれたルールを読んでから作業に入ります。スキルが以前使っていた MCP の `rule_search` ツールは OpenViking 0.5.10 で削除されました。このエンドポイントは 0.5.10 より前からあり、入力はそのツールと同じです。
+- **`/ov-forget`**：会話を OpenViking から削除します。`ov-agy forget` で削除される内容を示し、メモリも削除するかを尋ね、回答を得てから削除します。
 - **`viking-navigator` サブエージェント**：`viking://resources` や `viking://~/memories` を広く調べたいときは、`agy` に委譲を頼めます。まず L0 `.abstract.md` と L1 `.overview.md` の要約で候補を絞り、選んだ L2 の本文だけを読みます。
 
 ### メモリに残したくない内容
@@ -182,6 +184,24 @@ agy は CLI、デスクトップアプリ、IDE ごとに別々のプラグイ�
 - **1 つのメッセージとその回答**：メッセージのどこかに `#nomem` と書きます。そのターンではリコールを行わず、メッセージ、回答、ツール呼び出し、そのターンで起動したサブエージェントのいずれも保存しません。回答の後に確認の 1 行を表示します。次のメッセージは、非公開のメッセージを agy がまだ処理している間に送った場合でも、通常どおりキャプチャします。agy 自身のコンテキストにはそのターンが残るため、後の回答がその内容を繰り返すことがあります。
 - **プロジェクト全体**：`<repo>/.openviking/config.local.json` に `{"capture": {"enabled": false}}` と書きます。1 回の agy の起動だけに適用するには、`OPENVIKING_BYPASS_SESSION=1` を設定します。
 - **パスワードとキーだけ**：[認証情報のマスク](#認証情報のマスク)を有効にします。
+
+### 保存済みの会話の削除
+
+`ov-agy forget` は、ある会話について OpenViking が保持している内容を削除します。agy の中では `/ov-forget` を使い、ターミナルでは次のコマンドを実行します。
+
+```bash
+~/.gemini/config/plugins/openviking/scripts/ov-agy forget        # 最近の会話を一覧表示
+~/.gemini/config/plugins/openviking/scripts/ov-agy forget <id>   # ある会話について保持している内容を表示
+```
+
+どちらのコマンドも何も変更しません。2 つ目は、削除に使うコマンドを最後に示します。
+
+- `forget <id> --yes`：その会話のセッション、サブエージェントのセッション、オフラインキューに残っているそれらのターンを削除します。以後、このマシンのどの agy 製品もその会話をキャプチャしません。
+- `forget <id> --yes --memories`：その会話が作成したメモリも削除します。メモリを消すかどうかは先に決めてください。セッションを削除した後は、どのメモリだったかを調べられません。
+
+ほかの会話の内容を含む可能性があるメモリは残し、出力に示します。それらは agy に頼んで個別に削除できます。その会話を処理したときに OpenViking がメモリを短くしたり、統合したり、削除したりしていた場合は、その会話が作成したメモリをすべて残します。モデルが MCP の `remember` ツールで保存した内容も残ります。後の会話が同じ事実を繰り返しただけではメモリに痕跡が残らないため、そのメモリは削除されます。
+
+削除は取り消せません。agy 自身が保存している会話は手元のマシンに残ります。途中で失敗すると、残っているものを示して終了コード 1 で終わります。もう一度実行すれば残りを処理します。
 
 ### 認証情報のマスク
 
@@ -316,7 +336,7 @@ flowchart LR
 | **`PreToolUse` フック** | `sh ./scripts/ov-agy hook pre-tool` | ファイルツールが `viking://` パスを開くのを止めます。 |
 | **`Stop` フックと worker** | `sh ./scripts/ov-agy hook stop` -> `ov-agy worker` | 完了したターンをバックグラウンドで保存します。 |
 | **アイドル掃除** | `ov-agy sweep`（`SessionStart` が起動） | オフラインキューを再送し、古い状態を削除します。 |
-| **コマンド** | `scripts/ov-agy doctor` / `status` / `statusline` / `setup` / `redact` / `rule-search` | [コマンド](#コマンド)を参照。 |
+| **コマンド** | `scripts/ov-agy doctor` / `status` / `statusline` / `setup` / `forget` / `redact` / `rule-search` | [コマンド](#コマンド)を参照。 |
 | **サブエージェント** | `agents/viking-navigator.md` | `viking://` のツリーをバックグラウンドで調べます。 |
 | **スキル** | `skills/*/SKILL.md` | [スキルとサブエージェント](#スキルとサブエージェント)を参照。 |
 | **常駐ルール** | `rules/openviking-context.md` | `viking://` パスの扱い方をモデルに伝えます。 |
