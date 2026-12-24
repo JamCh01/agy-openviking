@@ -14,7 +14,7 @@ use sha2::Sha256;
 use crate::client::OvClient;
 use crate::config::{self, ResolvedConfig};
 use crate::hooks::transcript::{self, LatestUserTurn, NewestStep};
-use crate::hooks::{error_recall, resume};
+use crate::hooks::{error_recall, resume, skill_experience};
 use crate::startup;
 use crate::wire::{
     CommonHookInput, ConversationState, InjectOutput, LastRecallSnapshot, PreInvocationInput,
@@ -143,9 +143,8 @@ async fn run_inner(raw_stdin: &str, budget_end: Instant) -> InjectOutput {
             recall(&cfg, &parsed, &message, conversation_id, budget_end).await
         }
         // A subagent works from the task its parent wrote, and the parent's turn already recalled.
-        None if cfg.auto_recall && cfg.recall_on_error && !private && !subagent => {
-            let search = error_recall::recall(&cfg, &parsed, conversation_id, budget_end);
-            Box::pin(search).await
+        None if cfg.auto_recall && !private && !subagent => {
+            Box::pin(recall_in_turn(&cfg, &parsed, conversation_id, budget_end)).await
         }
         _ => None,
     };
@@ -155,6 +154,44 @@ async fn run_inner(raw_stdin: &str, budget_end: Instant) -> InjectOutput {
     } else {
         InjectOutput::new_system(blocks.join("\n\n"))
     }
+}
+
+/// Notes on what the newest model step ran into: a command that failed (`recallOnError`) and a
+/// skill that it opened (`skillExperience`).
+async fn recall_in_turn(
+    cfg: &ResolvedConfig,
+    parsed: &PreInvocationInput,
+    conversation_id: &str,
+    budget_end: Instant,
+) -> Option<String> {
+    if !cfg.recall_on_error && !cfg.skill_experience {
+        return None;
+    }
+    let steps = parsed.initial_num_steps;
+    let path = parsed.common.transcript_path.as_deref().map(Path::new)?;
+    let path = transcript::preferred_transcript(path);
+    let Some(mut newest) = wait_for_steps(cfg, &path, steps).await else {
+        cfg.log_debug(
+            "hook.pre_invocation",
+            "recall_in_turn_skipped",
+            json!({ "reason": "transcript incomplete" }),
+        );
+        return None;
+    };
+    if !cfg.recall_on_error {
+        newest.failed_commands.clear();
+    }
+    if !cfg.skill_experience {
+        newest.opened_skills.clear();
+    }
+    if newest.failed_commands.is_empty() && newest.opened_skills.is_empty() {
+        return None;
+    }
+    let mut call = error_recall::ModelCall::new(cfg, conversation_id, &path, steps, budget_end);
+    let failure = error_recall::recall(&mut call, &newest.failed_commands).await;
+    let skill = skill_experience::recall(&mut call, &newest.opened_skills).await;
+    let blocks: Vec<String> = [failure, skill].into_iter().flatten().collect();
+    (!blocks.is_empty()).then(|| blocks.join("\n\n"))
 }
 
 /// The newest model step, once the transcript holds all `steps` steps that precede the model call.

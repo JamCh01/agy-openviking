@@ -6,5 +6,6 @@ pub mod pre_invocation;
 pub mod pre_tool;
 mod resume;
 pub mod session_start;
+mod skill_experience;
 pub mod stop;
 pub mod transcript;

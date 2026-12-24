@@ -789,6 +789,9 @@ pub struct ConversationState {
     /// until a model call gets it or it is given up.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pending_summary: Option<PendingSummary>,
+    /// Hashes of the names of the skills searched for with `skillExperience`, at most five.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub skill_searches: Vec<String>,
 }
 
 impl ConversationState {
@@ -1029,6 +1032,9 @@ pub struct DoctorReport {
     /// Whether the startup block lists documents and repositories.
     #[serde(default)]
     pub resource_index: bool,
+    /// Whether a skill that the model opens starts a search of its own.
+    #[serde(default)]
+    pub skill_experience: bool,
     pub commit_token_threshold: u64,
     pub capture_tool_calls: bool,
     pub idle_sweep: bool,

@@ -383,6 +383,15 @@ pub struct FailedCommand {
     pub output: String,
 }
 
+/// A `SKILL.md` that a tool call read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OpenedSkill {
+    /// The folder of the file, which has the name of the skill.
+    pub folder: String,
+    /// What the call returned of the file.
+    pub text: String,
+}
+
 /// What the end of the transcript says about the newest model step.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct NewestStep {
@@ -390,6 +399,8 @@ pub struct NewestStep {
     pub last_step: Option<u64>,
     /// The commands of the newest model step that failed, in call order.
     pub failed_commands: Vec<FailedCommand>,
+    /// The skills whose files the newest model step read, in call order.
+    pub opened_skills: Vec<OpenedSkill>,
 }
 
 /// Reads the newest `PLANNER_RESPONSE` before `before_step` with the results of its tool calls,
@@ -440,10 +451,10 @@ pub fn newest_model_step(path: &Path, before_step: Option<u64>) -> Option<Newest
             }
         }
         if found || start == 0 {
-            newest.failed_commands = step
-                .as_ref()
-                .map(PendingStep::failed_commands)
-                .unwrap_or_default();
+            if let Some(step) = step {
+                newest.failed_commands = step.failed_commands();
+                newest.opened_skills = step.opened_skills();
+            }
             break;
         }
     }
@@ -969,6 +980,16 @@ impl PendingStep {
             .collect()
     }
 
+    /// The skills whose files the calls of the step read, in call order.
+    fn opened_skills(&self) -> Vec<OpenedSkill> {
+        self.calls
+            .iter()
+            .zip(self.paired_results())
+            .filter_map(|(call, record)| Some(skills_read(call, record?)))
+            .flatten()
+            .collect()
+    }
+
     fn into_turn(self) -> Option<RawTranscriptTurn> {
         let tools: Vec<RawToolUse> = self
             .calls
@@ -989,6 +1010,66 @@ impl PendingStep {
             private: false,
         })
     }
+}
+
+/// The files that a call reads: a local one, or one or several in `OpenViking`.
+fn files_read(call: &PendingCall) -> Vec<&str> {
+    let keys = match call.name.as_str() {
+        "read_file" | "view_file" => ["Path", "AbsolutePath"],
+        "read" => ["uri", "uris"],
+        _ => return Vec::new(),
+    };
+    let mut files = Vec::new();
+    for key in keys {
+        match &call.input[key] {
+            Value::Array(several) => files.extend(several.iter().filter_map(Value::as_str)),
+            one => files.extend(one.as_str()),
+        }
+    }
+    files
+}
+
+/// The folder of a skill's file: `deploy` of `/work/skills/deploy/SKILL.md`. `None` for any other
+/// file, and for one in `OpenViking` that is in no `skills` folder.
+fn skill_folder(file: &str) -> Option<&str> {
+    let mut parts = file.rsplit(['/', '\\']);
+    let (name, folder) = (parts.next()?, parts.next().unwrap_or_default());
+    let is_skill = !file.starts_with("viking://") || parts.next() == Some("skills");
+    (name == "SKILL.md" && is_skill).then_some(folder)
+}
+
+/// The skills whose files a call has read without an error, and what its result shows of each.
+fn skills_read(call: &PendingCall, record: &Value) -> Vec<OpenedSkill> {
+    let files = files_read(call);
+    let skills: Vec<_> = files
+        .iter()
+        .filter_map(|file| Some((file, skill_folder(file)?)))
+        .collect();
+    if skills.is_empty() {
+        return Vec::new();
+    }
+    let result = tool_use(call, record);
+    if result.failed || result.running {
+        return Vec::new();
+    }
+    let text_of = |file: &str| {
+        if files.len() == 1 {
+            return Some(result.output.as_str());
+        }
+        // The server puts a line with the address above the text of each file, or above what
+        // went wrong with it.
+        let (_, text) = result.output.split_once(&format!("=== {file} ===\n"))?;
+        Some(text).filter(|text| text.starts_with("---"))
+    };
+    skills
+        .into_iter()
+        .filter_map(|(file, folder)| {
+            Some(OpenedSkill {
+                folder: folder.to_string(),
+                text: text_of(file)?.to_string(),
+            })
+        })
+        .collect()
 }
 
 /// A result step as the call's outcome: running (a backgrounded command), failed (any terminal

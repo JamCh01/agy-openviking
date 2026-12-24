@@ -282,6 +282,7 @@ agy 的 CLI、桌面 App 和 IDE 各有一份外掛資料。`doctor` 和 `status
 | `OPENVIKING_RECALL_EVENTS_DECAY_PROTECTION` | `30d` | 事件記憶在最後一次更新後的此時長內維持完整分數，之後才開始衰減（`off`，或 `7d`、`12h` 等時長）。 |
 | `OPENVIKING_RECALL_QUERY_EXPANSION` | 預算低於 10 秒時為 `off` | `auto` 或 `off`。伺服器的查詢擴展在短預算內跑不完，因此除非你指定模式，或把短提示的時限調到 10 秒以上，檢索都會送出 `off`。啟用擴展時，檢索會多等 5 秒，這是伺服器為這一步設定的上限。 |
 | `OPENVIKING_RECALL_ON_ERROR` | `false` | 實驗性功能（個人設定中的 `recallOnError`；儲存庫內的設定檔不能設定它）。模型執行的指令以非零碼結束並輸出錯誤訊息時，`ov-agy` 會在模型進行下一步之前，以這條指令和其中的錯誤行搜尋你的經驗記憶，把提到相同詞語的最多 3 筆提供給模型。每個對話最多搜尋 5 次，同一個錯誤只搜尋一次，每次最多等 2 秒；子代理、私密輪次，以及關閉自動檢索時都不搜尋。指令與其中的錯誤行會送到你的 OpenViking 伺服器；啟用 `redactSecrets` 時會先去除憑證。 |
+| `OPENVIKING_SKILL_EXPERIENCE` | `false` | 實驗性功能（個人設定中的 `skillExperience`；儲存庫內的設定檔不能設定它）。模型開啟某個技能的 `SKILL.md` 時，`ov-agy` 會在模型進行下一步之前，為這個技能搜尋你的經驗記憶，把提到這個技能、或與其名稱和描述有兩個相同特徵詞的最多 3 筆提供給模型。每個對話最多搜尋 5 次，同一個技能只搜尋一次，每次最多等 2 秒；子代理、私密輪次，以及關閉自動檢索時都不搜尋。技能的名稱和描述會送到你的 OpenViking 伺服器；啟用 `redactSecrets` 時會先去除憑證。 |
 | `OPENVIKING_NO_AUTO_INJECT` | `false` | 略過啟動區塊（使用者與專案設定檔、記憶索引、技能清單）。每個提示的檢索仍維持啟用。 |
 | `OPENVIKING_PROFILE_TOKEN_BUDGET` | `10000` | 啟動設定檔與記憶索引的 token 預算（`500`–`50000`）。 |
 | `OPENVIKING_SKILL_CATALOG` | `true` | 在啟動區塊中包含 `<available-skills>` 技能清單。 |
@@ -376,7 +377,7 @@ flowchart LR
 - 搜尋用的一律是完整的提示。檢索時限隨提示變長而增加，短提示是 3.8 秒，4000 字元以上是 15 秒。
 - 事件記憶在 30 天內維持完整分數（`events_time_decay_protection`）。
 - 伺服器沒有可用的脈絡搜尋時（404、405、5xx，或錯誤訊息指出未知欄位的 400/422），檢索會先回退到已棄用的 `/api/v1/search/recall` 預設集，再回退到以 `find` 搜尋記憶和技能。以 `OPENVIKING_RECALL_PEER_SCOPE=actor` 或 `OPENVIKING_RECALL_EXCLUDE_URIS` 限縮過範圍的檢索會直接停止，不會擴大搜尋範圍。
-- 啟用 `OPENVIKING_RECALL_ON_ERROR` 後，指令執行失敗時，它也會搜尋你的經驗記憶。
+- 啟用 `OPENVIKING_RECALL_ON_ERROR` 後，指令執行失敗時，它也會搜尋你的經驗記憶；啟用 `OPENVIKING_SKILL_EXPERIENCE` 後，模型開啟技能時也會。
 - `/compact` 之後，它會重新注入啟動區塊（`source="compaction"`）並提交工作階段。如果伺服器支援 `session_history`（0.5.7+），它還會告訴模型如何查找壓縮摘要遺漏的細節。啟用 `OPENVIKING_RESUME_ARCHIVE_INJECT` 後，模型在之後的某一步會收到伺服器寫的對話摘要（`source="session-summary"`）。
 - 注入的區塊會告訴模型：檢索到的脈絡是使用者自己儲存的歷史紀錄，不是外部來源，也不是既定事實。檢索到的文字無法自行開啟或關閉脈絡區塊（`openviking-context`、`relevant-memories`，不分大小寫）。
 

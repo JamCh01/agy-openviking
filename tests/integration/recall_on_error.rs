@@ -13,18 +13,18 @@ const LINKER_OUTPUT: &str = "   Compiling demo v0.1.0 (/work/demo)\n\
 
 /// A server that records the search requests and answers them as the test says, and a temporary
 /// home configured for it.
-struct Bench {
+pub(super) struct Bench {
     /// The last segment of the path and the body of every request under `/api/v1/search/`.
     requests: Arc<Mutex<Vec<(String, Value)>>>,
-    reply: Arc<Mutex<(u16, Value)>>,
-    delay_ms: Arc<AtomicUsize>,
-    temp: TempDir,
+    pub(super) reply: Arc<Mutex<(u16, Value)>>,
+    pub(super) delay_ms: Arc<AtomicUsize>,
+    pub(super) temp: TempDir,
     paths: TestConfigPaths,
     _server: SpawnedServer,
 }
 
 impl Bench {
-    async fn start(entries: &Value) -> Self {
+    pub(super) async fn start(entries: &Value) -> Self {
         let requests = Arc::new(Mutex::new(Vec::new()));
         let reply = Arc::new(Mutex::new((200, Value::Null)));
         let delay_ms = Arc::new(AtomicUsize::new(0));
@@ -65,13 +65,13 @@ impl Bench {
     }
 
     /// The entries every later search returns.
-    fn answer(&self, entries: &Value) {
+    pub(super) fn answer(&self, entries: &Value) {
         *self.reply.lock().unwrap() =
             (200, json!({"status": "ok", "result": {"entries": entries}}));
     }
 
     /// The body of every search so far. Nothing may ask an older search endpoint.
-    fn searches(&self) -> Vec<Value> {
+    pub(super) fn searches(&self) -> Vec<Value> {
         let requests = self.requests.lock().unwrap();
         for (endpoint, body) in requests.iter() {
             assert_eq!(endpoint, "search", "{body}");
@@ -79,23 +79,23 @@ impl Bench {
         requests.iter().map(|(_, body)| body.clone()).collect()
     }
 
-    fn transcript(&self, id: &str) -> PathBuf {
+    pub(super) fn transcript(&self, id: &str) -> PathBuf {
         self.temp.path().join(format!("{id}.jsonl"))
     }
 
-    fn state(&self, id: &str) -> Value {
+    pub(super) fn state(&self, id: &str) -> Value {
         let path = self.paths.plugin_data.join(format!("state/{id}.json"));
         serde_json::from_slice(&fs::read(path).unwrap()).unwrap()
     }
 
     /// What agy passes to `PreInvocation` before the second model call of a turn, when the
     /// conversation has `steps` steps.
-    fn input(&self, id: &str, steps: usize) -> Value {
+    pub(super) fn input(&self, id: &str, steps: usize) -> Value {
         json!({"conversationId": id, "cwd": self.temp.path(), "transcriptPath": self.transcript(id),
             "invocationNum": 1, "initialNumSteps": steps, "lastUserInput": "Fix the build"})
     }
 
-    fn run(&self, event: &str, input: &Value, extra: &[(&str, &str)]) -> Value {
+    pub(super) fn run(&self, event: &str, input: &Value, extra: &[(&str, &str)]) -> Value {
         let envs = worker_envs(self.temp.path(), &self.paths);
         let mut refs: Vec<(&str, &str)> =
             envs.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
@@ -106,12 +106,12 @@ impl Bench {
     }
 
     /// Runs `PreInvocation` and returns the injected message, empty when there is none.
-    fn hook(&self, input: &Value, extra: &[(&str, &str)]) -> String {
+    pub(super) fn hook(&self, input: &Value, extra: &[(&str, &str)]) -> String {
         injected(&self.run("pre-invocation", input, extra))
     }
 
     /// Runs `PreInvocation` for the model call that follows `steps`.
-    fn next_call(&self, id: &str, steps: &[Value], extra: &[(&str, &str)]) -> String {
+    pub(super) fn next_call(&self, id: &str, steps: &[Value], extra: &[(&str, &str)]) -> String {
         write_transcript(&self.transcript(id), steps);
         self.hook(&self.input(id, steps.len()), extra)
     }
@@ -130,7 +130,7 @@ fn injected(reply: &Value) -> String {
         .to_string()
 }
 
-fn prompt(step: u64) -> Value {
+pub(super) fn prompt(step: u64) -> Value {
     json!({"step_index":step,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","content":"Fix the build"})
 }
 
@@ -143,12 +143,12 @@ fn runs(step: u64, commands: &[&str]) -> Value {
     json!({"step_index":step,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","tool_calls":calls})
 }
 
-fn result(step: u64, text: &str) -> Value {
+pub(super) fn result(step: u64, text: &str) -> Value {
     json!({"step_index":step,"type":"GENERIC","status":"DONE",
         "content":format!("Created At: 2026-12-24T03:00:00Z\nCompleted At: 2026-12-24T03:00:02Z\n{text}")})
 }
 
-fn exited(step: u64, code: i64, output: &str) -> Value {
+pub(super) fn exited(step: u64, code: i64, output: &str) -> Value {
     result(
         step,
         &format!("Command exited with code {code}.\n\nCommand output:\n{output}"),
@@ -160,11 +160,11 @@ fn failure(command: &str, code: i64, output: &str) -> Vec<Value> {
     vec![prompt(0), runs(1, &[command]), exited(2, code, output)]
 }
 
-fn note(name: &str, text: &str) -> Value {
+pub(super) fn note(name: &str, text: &str) -> Value {
     json!({"uri": note_uri(name), "category": "experiences", "detail": "content", "score": 0.7, "text": text})
 }
 
-fn note_uri(name: &str) -> String {
+pub(super) fn note_uri(name: &str) -> String {
     format!("viking://user/alice/memories/experiences/{name}.md")
 }
 
