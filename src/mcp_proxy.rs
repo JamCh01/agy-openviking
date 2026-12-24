@@ -35,6 +35,8 @@ const DEFAULT_MCP_PROTOCOL_VERSION: &str = "2025-03-26";
 const DELETE_SESSION_TIMEOUT: Duration = Duration::from_secs(1);
 /// Requests forwarded at once, as in the Codex and Claude Code proxies.
 const MAX_IN_FLIGHT: usize = 16;
+/// The ids of our own `roots/list` requests to the host.
+const ROOTS_ID_PREFIX: &str = "ov-agy-roots-";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SessionHeader {
@@ -64,12 +66,22 @@ enum Delivery {
 /// Modification time and size of a credential file, `None` while it does not exist.
 type FileStamp = Option<(SystemTime, u64)>;
 
-/// The upstream session and the configuration it was opened with.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Session {
+    /// The server keeps none, or the host has not sent `initialize` yet.
+    None,
+    Open(String),
+    /// Gone and not replaced yet: the next request opens a new one before it is sent.
+    Lost,
+}
+
+/// The upstream session and the configuration it belongs to.
 struct Conn {
     cfg: ResolvedConfig,
-    session_id: Option<String>,
+    session: Session,
     protocol_version: String,
-    /// Bumped by every (re)initialize, so concurrent failures replace a session only once.
+    /// Bumped by every (re)initialize, failed or not, so the requests that lost the same session
+    /// share one attempt to replace it.
     generation: u64,
 }
 
@@ -78,9 +90,23 @@ impl Conn {
     fn snapshot(&self) -> Self {
         Self {
             cfg: self.cfg.clone(),
-            session_id: self.session_id.clone(),
+            session: self.session.clone(),
             protocol_version: self.protocol_version.clone(),
             generation: self.generation,
+        }
+    }
+
+    fn session_id(&self) -> Option<&str> {
+        match &self.session {
+            Session::Open(id) => Some(id),
+            Session::None | Session::Lost => None,
+        }
+    }
+
+    /// Whatever the server still does with the old session, no request uses it again.
+    fn lose_session(&mut self) {
+        if self.session != Session::None {
+            self.session = Session::Lost;
         }
     }
 }
@@ -136,7 +162,7 @@ pub async fn run() -> Result<()> {
         credentials: Mutex::new(credential_stamp(&cfg)),
         conn: RwLock::new(Conn {
             cfg,
-            session_id: None,
+            session: Session::None,
             protocol_version: DEFAULT_MCP_PROTOCOL_VERSION.to_string(),
             generation: 0,
         }),
@@ -152,6 +178,8 @@ pub async fn run() -> Result<()> {
     let mut roots_supported = false;
     let mut refresh_roots = false;
     let mut roots_seq = 0_u64;
+    // The id of a `roots/list` that the host did not answer in time.
+    let mut overdue_roots = None;
     let slots = Arc::new(Semaphore::new(MAX_IN_FLIGHT));
     // Separate, so a cancellation never waits behind a full set of slow requests.
     let notify_slots = Arc::new(Semaphore::new(MAX_IN_FLIGHT));
@@ -181,9 +209,14 @@ pub async fn run() -> Result<()> {
         if method.is_none()
             && msg["id"]
                 .as_str()
-                .is_some_and(|id| id.starts_with("ov-agy-roots-"))
+                .is_some_and(|id| id.starts_with(ROOTS_ID_PREFIX))
         {
-            continue; // A response that arrived after our roots deadline.
+            // The answer to the newest question still counts after our deadline, once.
+            if overdue_roots.as_deref() == msg["id"].as_str() {
+                overdue_roots = None;
+                switch_workspace(&shared, first_local_root(&msg)).await;
+            }
+            continue;
         }
         match method {
             Some("server/discover") => {
@@ -205,8 +238,10 @@ pub async fn run() -> Result<()> {
         // Older clients can serve roots only after initialize has returned.
         if refresh_roots && !matches!(method, Some("initialize" | "notifications/initialized")) {
             roots_seq += 1;
-            let workspace = request_workspace(&mut lines, &shared, &mut pending, roots_seq).await?;
-            switch_workspace(&shared, workspace).await?;
+            let id = format!("{ROOTS_ID_PREFIX}{roots_seq}");
+            let answer = request_roots(&mut lines, &shared, &mut pending, &id).await?;
+            overdue_roots = answer.is_none().then_some(id);
+            switch_workspace(&shared, answer.as_ref().and_then(first_local_root)).await;
             refresh_roots = false;
         }
 
@@ -226,7 +261,7 @@ pub async fn run() -> Result<()> {
                     *cached = Some(msg.clone());
                 }
             }
-            let stateful = shared.conn.read().await.session_id.is_some();
+            let stateful = shared.conn.read().await.session != Session::None;
             if stateful && carries_initialized(&msg) {
                 let _ = forward_with_recovery(&shared, &msg, ReplyMode::Notification).await;
             } else {
@@ -250,8 +285,8 @@ pub async fn run() -> Result<()> {
     }
 
     while tasks.join_next().await.is_some() {}
-    let mut conn = shared.conn.write().await;
-    delete_mcp_session(&shared, &mut conn).await;
+    let conn = shared.conn.write().await;
+    delete_mcp_session(&shared, &conn).await;
     drop(conn);
     let _ = shared.out.lock().await.flush().await;
     Ok(())
@@ -321,13 +356,28 @@ async fn emit(shared: &Shared, val: &Value) -> Result<()> {
     Ok(())
 }
 
-async fn request_workspace<R: AsyncBufRead + Unpin>(
+/// The first local folder in the host's answer to `roots/list`.
+fn first_local_root(answer: &Value) -> Option<PathBuf> {
+    answer["result"]["roots"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find_map(|root| {
+            url::Url::parse(root["uri"].as_str()?)
+                .ok()?
+                .to_file_path()
+                .ok()
+        })
+}
+
+/// Asks the host for its workspace folders. `None` when no answer came within 2 s; it then
+/// reaches `run` like any other message. Those that arrive meanwhile go to `pending`.
+async fn request_roots<R: AsyncBufRead + Unpin>(
     lines: &mut tokio::io::Lines<R>,
     shared: &Shared,
     pending: &mut VecDeque<Value>,
-    seq: u64,
-) -> Result<Option<PathBuf>> {
-    let id = format!("ov-agy-roots-{seq}");
+    id: &str,
+) -> Result<Option<Value>> {
     emit(
         shared,
         &json!({"jsonrpc":"2.0","id":id,"method":"roots/list"}),
@@ -347,17 +397,7 @@ async fn request_workspace<R: AsyncBufRead + Unpin>(
                 continue;
             };
             if msg.get("method").is_none() && msg["id"] == id {
-                let path = msg["result"]["roots"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .find_map(|root| {
-                        url::Url::parse(root["uri"].as_str()?)
-                            .ok()?
-                            .to_file_path()
-                            .ok()
-                    });
-                return Ok(path);
+                return Ok(Some(msg));
             }
             pending.push_back(msg);
         }
@@ -368,8 +408,9 @@ async fn request_workspace<R: AsyncBufRead + Unpin>(
         .unwrap_or(Ok(None))
 }
 
-/// Applies the host's workspace. A different identity replaces the stateful upstream session.
-async fn switch_workspace(shared: &Shared, workspace: Option<PathBuf>) -> Result<()> {
+/// Applies the host's workspace. A session belongs to one identity, so a different one ends it
+/// and the next request opens another.
+async fn switch_workspace(shared: &Shared, workspace: Option<PathBuf>) {
     let cfg = workspace_config(workspace.as_deref());
     if let Ok(mut current) = shared.workspace.lock() {
         current.clone_from(&workspace);
@@ -378,15 +419,11 @@ async fn switch_workspace(shared: &Shared, workspace: Option<PathBuf>) -> Result
         *stamp = credential_stamp(&cfg);
     }
     let mut conn = shared.conn.write().await;
-    let reconnect = conn.session_id.is_some() && !same_identity(&conn.cfg, &cfg);
-    if reconnect {
-        delete_mcp_session(shared, &mut conn).await;
+    if !same_identity(&conn.cfg, &cfg) {
+        delete_mcp_session(shared, &conn).await;
+        conn.lose_session();
     }
     conn.cfg = cfg;
-    if reconnect {
-        reinitialize_session(shared, &mut conn).await?;
-    }
-    Ok(())
 }
 
 #[derive(Debug, Clone)]
@@ -440,16 +477,28 @@ fn inspect_client_message(msg: &Value) -> Option<ClientMessageMeta> {
     }
 }
 
-/// `initialize` opens a new upstream session. A 401/403 right after `ov config switch`
-/// retries once with the credentials now on disk.
+/// `initialize` opens a new upstream session.
 async fn handle_initialize(shared: &Shared, msg: &Value, req_id: Value) -> Result<()> {
     if let Ok(mut cached) = shared.cached_initialize.lock() {
         *cached = Some(msg.clone());
     }
     let mut conn = shared.conn.write().await;
-    conn.session_id = None;
+    conn.session = Session::None;
     conn.protocol_version = DEFAULT_MCP_PROTOCOL_VERSION.to_string();
-    let mut forwarded = initialize_once(shared, &conn, msg, Delivery::Client).await;
+    let outcome = open_session(shared, &mut conn, msg, Delivery::Client).await;
+    drop(conn);
+    finalize_non_ok_outcome(shared, outcome, &req_id).await
+}
+
+/// Sends `initialize`. A 401/403 right after `ov config switch` retries once with the
+/// credentials now on disk.
+async fn open_session(
+    shared: &Shared,
+    conn: &mut Conn,
+    msg: &Value,
+    delivery: Delivery,
+) -> UpstreamOutcome {
+    let mut forwarded = initialize_once(shared, conn, msg, delivery).await;
     if matches!(
         forwarded.outcome,
         UpstreamOutcome::HttpError {
@@ -460,14 +509,17 @@ async fn handle_initialize(shared: &Shared, msg: &Value, req_id: Value) -> Resul
         if let Some(cfg) = changed_credentials(shared, &conn.cfg) {
             cfg.log_debug("mcp_proxy", "credentials_reloaded", json!({}));
             conn.cfg = cfg;
-            forwarded = initialize_once(shared, &conn, msg, Delivery::Client).await;
+            forwarded = initialize_once(shared, conn, msg, delivery).await;
         }
     }
+    conn.generation += 1;
     if matches!(forwarded.outcome, UpstreamOutcome::Success) {
-        apply_initialize(&mut conn, &forwarded);
+        conn.session = forwarded.session_id.map_or(Session::None, Session::Open);
+        if let Some(version) = forwarded.protocol_version {
+            conn.protocol_version = version;
+        }
     }
-    drop(conn);
-    finalize_non_ok_outcome(shared, forwarded.outcome, &req_id).await
+    forwarded.outcome
 }
 
 async fn initialize_once(
@@ -489,17 +541,12 @@ async fn initialize_once(
     .unwrap_or_else(|err| Forwarded::failed(&err))
 }
 
-fn apply_initialize(conn: &mut Conn, forwarded: &Forwarded) {
-    conn.session_id.clone_from(&forwarded.session_id);
-    if let Some(ref version) = forwarded.protocol_version {
-        conn.protocol_version.clone_from(version);
-    }
-    conn.generation += 1;
-}
-
 /// One attempt on the current session; also returns the session generation it ran under.
 async fn attempt(shared: &Shared, msg: &Value, reply_mode: ReplyMode) -> (UpstreamOutcome, u64) {
     let conn = shared.conn.read().await;
+    if conn.session == Session::Lost {
+        return (UpstreamOutcome::NotFoundExpiredSession, conn.generation);
+    }
     let forwarded = forward_once(
         shared,
         &conn,
@@ -514,7 +561,7 @@ async fn attempt(shared: &Shared, msg: &Value, reply_mode: ReplyMode) -> (Upstre
     (forwarded.outcome, conn.generation)
 }
 
-/// Forwards one client message, recovering once from an expired session (404) or from
+/// Forwards one client message, recovering once from a session that is gone (404) or from
 /// credentials that changed on disk since they were read (401/403).
 async fn forward_with_recovery(
     shared: &Shared,
@@ -582,10 +629,15 @@ async fn forward_notification(shared: &Shared, msg: &Value, stateful: bool) {
     .await;
 }
 
-/// Several requests can hit the same expired session; only the first replaces it.
+/// Several requests can lose the same session; the first one's attempt to replace it counts
+/// for all of them, also when it failed.
 async fn reinitialize_if_stale(shared: &Shared, generation: u64) -> Result<()> {
     let mut conn = shared.conn.write().await;
     if conn.generation != generation {
+        anyhow::ensure!(
+            conn.session != Session::Lost,
+            "re-initialize request failed"
+        );
         return Ok(());
     }
     conn.cfg
@@ -620,7 +672,7 @@ async fn reload_credentials(shared: &Shared, generation: u64) -> bool {
         return false;
     };
     cfg.log_debug("mcp_proxy", "credentials_reloaded", json!({}));
-    delete_mcp_session(shared, &mut conn).await;
+    delete_mcp_session(shared, &conn).await;
     conn.cfg = cfg;
     if has_cached_initialize(shared) {
         reinitialize_session(shared, &mut conn).await.is_ok()
@@ -719,12 +771,12 @@ async fn reinitialize_session(shared: &Shared, conn: &mut Conn) -> Result<()> {
     if let Some(obj) = init_msg.as_object_mut() {
         obj.insert("id".to_string(), json!(format!("ov-agy-reinit-{seq}")));
     }
-    conn.session_id = None;
-    let forwarded = initialize_once(shared, conn, &init_msg, Delivery::Discard).await;
-    if !matches!(forwarded.outcome, UpstreamOutcome::Success) {
-        anyhow::bail!("re-initialize request failed");
-    }
-    apply_initialize(conn, &forwarded);
+    conn.lose_session();
+    let outcome = open_session(shared, conn, &init_msg, Delivery::Discard).await;
+    anyhow::ensure!(
+        matches!(outcome, UpstreamOutcome::Success),
+        "re-initialize request failed"
+    );
     let notif = shared
         .cached_initialized
         .lock()
@@ -744,7 +796,7 @@ async fn reinitialize_session(shared: &Shared, conn: &mut Conn) -> Result<()> {
     conn.cfg.log_debug(
         "mcp_proxy",
         "reinitialized_session",
-        json!({ "has_session_id": conn.session_id.is_some() }),
+        json!({ "has_session_id": conn.session_id().is_some() }),
     );
     Ok(())
 }
@@ -765,7 +817,7 @@ async fn forward_once(
         session_id: None,
         protocol_version: None,
     };
-    let had_active_session = session_header == SessionHeader::Attach && conn.session_id.is_some();
+    let had_active_session = session_header == SessionHeader::Attach && conn.session_id().is_some();
     let resp = match shared
         .http
         .post(&conn.cfg.mcp_url)
@@ -939,8 +991,7 @@ fn build_mcp_headers(conn: &Conn, session_header: SessionHeader) -> HeaderMap {
     }
     if session_header == SessionHeader::Attach {
         if let Some(hv) = conn
-            .session_id
-            .as_deref()
+            .session_id()
             .and_then(|sid| HeaderValue::from_str(sid).ok())
         {
             headers.insert(HeaderName::from_static("mcp-session-id"), hv);
@@ -949,12 +1000,12 @@ fn build_mcp_headers(conn: &Conn, session_header: SessionHeader) -> HeaderMap {
     headers
 }
 
-async fn delete_mcp_session(shared: &Shared, conn: &mut Conn) {
-    let Some(sid) = conn.session_id.take() else {
+async fn delete_mcp_session(shared: &Shared, conn: &Conn) {
+    let Some(sid) = conn.session_id() else {
         return;
     };
     let mut headers = client::build_ov_headers(&conn.cfg, ActorPeer::ActorScopeOnly);
-    if let Ok(hv) = HeaderValue::from_str(&sid) {
+    if let Ok(hv) = HeaderValue::from_str(sid) {
         headers.insert(HeaderName::from_static("mcp-session-id"), hv);
     }
     let _ = shared
