@@ -170,6 +170,26 @@ impl Local {
         dirs.map(|dir| wal::queued_for(&dir.path, &sessions)).sum()
     }
 
+    /// How many of its messages went to a server: those captured without those still queued. To be
+    /// counted before the server is asked, because a replay can send the queue at any time.
+    #[must_use]
+    pub fn sent(&self) -> usize {
+        let own = self.own.iter();
+        own.map(|found| {
+            found
+                .state
+                .total_captured_turns
+                .saturating_sub(self.unsent(&found.dir))
+        })
+        .sum()
+    }
+
+    /// The entries of its own session in the queues of a data directory.
+    #[must_use]
+    pub fn unsent(&self, dir: &DataDir) -> usize {
+        wal::queued_for(&dir.path, &[format!("agy-{}", self.id)])
+    }
+
     /// Reads the sessions from the server, or says why that is not possible.
     pub async fn ask(&self, base: &ResolvedConfig) -> Result<Vec<Session>, String> {
         let names = self.sessions();
@@ -445,6 +465,25 @@ pub async fn messages_sha256(
 pub fn unanswered(base: &ResolvedConfig, session: &str, err: &ClientError) -> String {
     let url = &base.base_url;
     format!("{url} could not be asked about {session}: {}", reason(err))
+}
+
+/// Says that the server does not have what this machine has sent, and how that can be; `None` when
+/// nothing was sent or it has one of `sessions`, of which the first is the conversation's own.
+#[must_use]
+pub fn missing(sessions: &[Session], sent: usize) -> Option<String> {
+    if sent == 0 || sessions.iter().any(Session::exists) {
+        return None;
+    }
+    let own = &sessions[0];
+    Some(format!(
+        "this machine has sent {}, but {} has no session {}.\n\
+         It was deleted there, by hand or by the server's cleanup of old sessions \
+         (`directory_expire`, OpenViking 0.6.0+), or it is on another server: run this again with \
+         the settings of that one.",
+        plural(sent, "message", "messages"),
+        own.client.config().base_url,
+        own.name,
+    ))
 }
 
 /// A server error in one line, whatever the server put into it.
