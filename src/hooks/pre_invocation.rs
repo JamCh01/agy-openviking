@@ -113,7 +113,9 @@ async fn after_compaction(
             s.last_checkpoint_step = Some(newest);
         },
     );
-    let captured = cfg.auto_capture && !(subagent && cfg.skip_subagent_sessions);
+    let captured = cfg.auto_capture
+        && state.capture_off.is_none()
+        && !(subagent && cfg.skip_subagent_sessions);
     if captured && cfg.auto_commit_on_compact {
         spawn_finalize(
             cfg,
@@ -148,11 +150,17 @@ async fn after_compaction(
                 None
             }
         },
-        client.health(startup::PER_REQUEST_TIMEOUT),
+        async {
+            if captured {
+                client.health(startup::PER_REQUEST_TIMEOUT).await.ok()
+            } else {
+                None
+            }
+        },
     );
-    // `session_history` arrived in server 0.5.7; an older server's tool list lacks it.
+    // `session_history` arrived in server 0.5.7; an older server's tool list lacks it. A
+    // conversation that is not captured has no record to look anything up in.
     let history_note = health
-        .ok()
         .and_then(|probe| probe.response.version)
         .is_some_and(|version| server_at_least(&version, (0, 5, 7)))
         .then(|| session_history_note(&ov_session_id));

@@ -76,7 +76,8 @@ pub async fn run(args: SweepArgs) -> Result<()> {
             .or_else(|| modified_ms(&path))
             .unwrap_or(now);
         let idle_ms = now.saturating_sub(updated);
-        let pending = state.uncommitted_turns > 0 || has_unread_tail(&state);
+        let pending =
+            state.capture_off.is_none() && (state.uncommitted_turns > 0 || has_unread_tail(&state));
         if pending && idle_ms >= cfg.idle_commit_ms {
             if finalized >= MAX_FINALIZED_PER_SWEEP {
                 continue;
@@ -100,7 +101,7 @@ pub async fn run(args: SweepArgs) -> Result<()> {
                     "error": outcome.err().map(|e| e.to_string()),
                 }),
             );
-        } else if !pending && idle_ms >= RETIRE_AFTER_MS {
+        } else if !pending && idle_ms >= RETIRE_AFTER_MS && !guards_a_transcript(&state) {
             let _ = fs::remove_file(&path);
             for name in [
                 state.conversation_id.clone(),
@@ -137,6 +138,16 @@ fn list_states(state_dir: &Path) -> Vec<(PathBuf, ConversationState)> {
             (!state.conversation_id.is_empty()).then_some((path, state))
         })
         .collect()
+}
+
+/// Whether this state still keeps an uncaptured conversation from being captured: agy can
+/// resume it as long as the transcript exists.
+fn guards_a_transcript(state: &ConversationState) -> bool {
+    state.capture_off.is_some()
+        && state
+            .transcript_path
+            .as_deref()
+            .is_none_or(|path| transcript::preferred_transcript(Path::new(path)).exists())
 }
 
 /// Only states written by this version record their transcript; older cursors may refer to

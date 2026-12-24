@@ -16,6 +16,7 @@ use serde_json::{json, Value};
 use crate::cli::DoctorArgs;
 use crate::client::{build_ov_headers, ActorPeer};
 use crate::config::{self, ResolvedConfig};
+use crate::data_dirs::{self, DataDir};
 use crate::wal::{self, WalStore};
 use crate::wire::{
     DataDirReport, DoctorFinding, DoctorLevel, DoctorReport, DoctorSection, LastCaptureSnapshot,
@@ -139,10 +140,10 @@ async fn build_report(args: &DoctorArgs) -> DoctorReport {
 
     let wal = WalStore::new(&cfg);
     let wal_stats = wal.stats();
-    let data_dirs: Vec<DataDirReport> = candidate_data_dirs(&cfg)
+    let data_dirs: Vec<DataDirReport> = data_dirs::find(&cfg)
         .into_iter()
-        .filter(|(dir, active)| *active || dir.is_dir())
-        .map(|(dir, active)| survey_data_dir(&dir, active, wal.scope()))
+        .filter(|dir| dir.active || dir.path.is_dir())
+        .map(|dir| survey_data_dir(&dir, wal.scope()))
         .collect();
     check_activity(&mut f, &cfg, &data_dirs, wal_stats.entry_count);
 
@@ -2001,9 +2002,12 @@ fn check_activity(f: &mut Findings, cfg: &ResolvedConfig, dirs: &[DataDirReport]
         let queued: usize = dir.wal_scopes.iter().map(|q| q.entries).sum();
         f.info(
             format!(
-                "{} {}: {} conversation(s), last activity {}, {queued} queued",
+                "{} {}{}: {} conversation(s), last activity {}, {queued} queued",
                 if dir.active { "*" } else { "-" },
                 dir.path,
+                dir.host
+                    .as_ref()
+                    .map_or_else(String::new, |host| format!(" ({host})")),
                 dir.conversations,
                 dir.last_activity_ms
                     .map_or_else(|| "never".to_string(), describe_age),
@@ -2077,72 +2081,17 @@ fn scan_debug_log(f: &mut Findings, cfg: &ResolvedConfig) {
     }
 }
 
-// ── Data directories (moved from `main.rs`) ────────────────────────────────
+// ── Data directories ───────────────────────────────────────────────────────
 
-/// Plugin data directories worth reporting: the one this process uses, the default used
-/// outside agy, and every agy product directory that holds this plugin's files.
-pub fn candidate_data_dirs(cfg: &ResolvedConfig) -> Vec<(PathBuf, bool)> {
-    let mut found = vec![
-        (cfg.state_dir.clone(), true),
-        (cfg.ov_home_dir.join("agy-plugin"), false),
-    ];
-    if let Some(home) = dirs::home_dir() {
-        let products = fs::read_dir(home.join(".gemini")).into_iter().flatten();
-        for product in products.filter_map(Result::ok) {
-            let plugins = fs::read_dir(product.path().join("plugin_data"))
-                .into_iter()
-                .flatten();
-            for plugin in plugins.filter_map(Result::ok) {
-                let dir = plugin.path();
-                if holds_ov_agy_data(&dir) {
-                    found.push((dir, false));
-                }
-            }
-        }
-    }
-    let mut seen = Vec::new();
-    found.retain(|(dir, _)| {
-        let key = fs::canonicalize(dir).unwrap_or_else(|_| dir.clone());
-        if seen.contains(&key) {
-            false
-        } else {
-            seen.push(key);
-            true
-        }
-    });
-    found
-}
-
-fn holds_ov_agy_data(dir: &Path) -> bool {
-    dir.join("wal").is_dir()
-        || dir.join("last-recall.json").is_file()
-        || dir.join("last-capture.json").is_file()
-        || fs::read_dir(dir.join("bin"))
-            .into_iter()
-            .flatten()
-            .filter_map(Result::ok)
-            .any(|entry| entry.file_name().to_string_lossy().starts_with("ov-agy-v"))
-}
-
-pub fn survey_data_dir(dir: &Path, active: bool, current_scope: &str) -> DataDirReport {
-    let state_files: Vec<fs::Metadata> = fs::read_dir(dir.join("state"))
-        .into_iter()
-        .flatten()
-        .filter_map(Result::ok)
-        .filter(|entry| entry.path().extension().is_some_and(|ext| ext == "json"))
-        .filter_map(|entry| entry.metadata().ok())
-        .collect();
-    let last_activity_ms = state_files
-        .iter()
-        .filter_map(|meta| meta.modified().ok())
-        .filter_map(|time| time.duration_since(UNIX_EPOCH).ok())
-        .map(|age| u64::try_from(age.as_millis()).unwrap_or(u64::MAX))
-        .max();
+fn survey_data_dir(found: &DataDir, current_scope: &str) -> DataDirReport {
+    let dir = found.path.as_path();
+    let (conversations, last_activity_ms) = data_dirs::conversations(dir);
     let (scopes, legacy) = wal::survey_queues(dir);
     DataDirReport {
         path: dir.display().to_string(),
-        active,
-        conversations: state_files.len(),
+        active: found.active,
+        host: found.host.map(|host| host.label().to_string()),
+        conversations,
         last_activity_ms,
         wal_scopes: scopes
             .into_iter()

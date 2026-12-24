@@ -3,6 +3,7 @@
 mod cli;
 mod client;
 mod config;
+mod data_dirs;
 mod doctor;
 mod git_peer;
 mod hooks;

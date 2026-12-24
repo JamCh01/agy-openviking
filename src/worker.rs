@@ -92,6 +92,15 @@ pub async fn run(args: WorkerArgs) -> Result<()> {
         }
     };
 
+    if let Some(reason) = initial_state.capture_off.as_deref() {
+        cfg.log_debug(
+            "worker",
+            "capture_off",
+            json!({ "conversation_id": args.conversation_id, "reason": reason }),
+        );
+        return Ok(());
+    }
+
     // 2. Read the finished turns past the cursor.
     let transcript_path = args
         .transcript_path

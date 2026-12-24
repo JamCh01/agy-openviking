@@ -11,6 +11,17 @@ that section as the GitHub release notes.
 
 ## [Unreleased]
 
+### Changed
+
+- `ov-agy doctor` names the agy product each plugin data directory belongs to (`cli`,
+  `desktop` or `ide`), also as `host` in the JSON report.
+
+### Fixed
+
+- After a compaction, the model is told that OpenViking keeps the full conversation only
+  when it does. With `autoCapture` off there was no record, and the note sent the model
+  looking for one.
+
 ## [0.4.1] - 2026-12-23
 
 ### Added
