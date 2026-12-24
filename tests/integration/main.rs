@@ -27,7 +27,9 @@ use tokio::task::{self, JoinHandle};
 use tokio::time::Instant;
 
 mod capture_off;
+mod host;
 mod mcp_workspace;
+mod statusline;
 
 fn ov_agy_bin() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_ov-agy"))
@@ -2060,6 +2062,76 @@ async fn test_8_cold_start_concurrent_fetch_and_sha256_guard() {
         "an unreachable release must not leave a binary behind"
     );
 
+    // 5d. agy asks for the status line several times a second, so a cold start prints nothing and
+    //     leaves the download to the background fetch. This release holds the archive back until
+    //     the command has returned.
+    let returned = Arc::new(tokio::sync::Semaphore::new(0));
+    let (held, held_bytes) = (Arc::clone(&returned), Arc::clone(&archive_bytes_shared));
+    let held_checksums = checksums_shared.lock().unwrap().clone();
+    let held_release = Router::new()
+        .route(
+            &archive_route,
+            get(move || async move {
+                let _permit = held.acquire().await;
+                (*held_bytes).clone()
+            }),
+        )
+        .route("/checksums.txt", get(move || async move { held_checksums }));
+    let held_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let held_url = format!("http://{}", held_listener.local_addr().unwrap());
+    let held_handle = tokio::spawn(async move {
+        let _ = axum::serve(held_listener, held_release).await;
+    });
+    let line_data = temp_dir.path().join("plugin-data-statusline");
+    let mut line_cmd = Command::new(fake_scripts_dir.join("ov-agy"));
+    line_cmd
+        .arg("statusline")
+        .env("PLUGIN_ROOT", &fake_plugin_root)
+        .env("OPENVIKING_PLUGIN_DATA", &line_data)
+        .env("OPENVIKING_RELEASE_BASE_URL", &held_url)
+        .env("NO_PROXY", "127.0.0.1,localhost")
+        .env("no_proxy", "127.0.0.1,localhost")
+        .env("HOME", &home_dir)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut status_line = move || {
+        let mut child = line_cmd.spawn().unwrap();
+        // More than a pipe holds: the write fails when the command exits without reading it.
+        let input = vec![b' '; 1 << 20];
+        let read = child.stdin.take().unwrap().write_all(&input).is_ok();
+        (read, child.wait_with_output().unwrap())
+    };
+    let (read, cold, status_line) = task::spawn_blocking(move || {
+        let (read, out) = status_line();
+        (read, out, status_line)
+    })
+    .await
+    .unwrap();
+    assert!(cold.status.success(), "a cold status line must exit 0");
+    assert!(
+        cold.stdout.is_empty() && cold.stderr.is_empty(),
+        "a cold status line must print nothing: {cold:?}"
+    );
+    assert!(read, "agy's input must be read to the end");
+    let line_bin = line_data.join("bin").join("ov-agy-v9.8.7");
+    assert!(!line_bin.exists(), "the archive is still held back");
+    returned.add_permits(1);
+    let line_lock = line_data.join("locks").join("fetch-v9.8.7.lock");
+    let install_deadline = std::time::Instant::now() + Duration::from_secs(60);
+    while (!line_bin.exists() || line_lock.exists()) && std::time::Instant::now() < install_deadline
+    {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(line_bin.exists(), "the background fetch must install it");
+    let (_, warm) = task::spawn_blocking(status_line).await.unwrap();
+    let line = String::from_utf8_lossy(&warm.stdout);
+    assert!(
+        line.starts_with("OpenViking"),
+        "the next one runs the binary: {line:?}"
+    );
+    held_handle.abort();
+
     // 6. Verify SHA-256 mismatch aborts before placing any binary.
     *checksums_shared
         .lock()
@@ -3011,6 +3083,7 @@ fn doctor_reports_agy_data_directories_and_foreign_queues() {
     .unwrap();
     let other_plugin = home.join(".gemini/antigravity-cli/plugin_data/swarm");
     fs::create_dir_all(other_plugin.join("state")).unwrap();
+    fs::create_dir_all(home.join(".openviking/agy-plugin")).unwrap();
 
     let home_str = home.display().to_string();
     let out = run_hook_cmd(
@@ -3021,22 +3094,17 @@ fn doctor_reports_agy_data_directories_and_foreign_queues() {
     assert_eq!(out.exit_code, 0, "doctor must exit 0: {}", out.stderr);
     let report: Value = serde_json::from_str(out.stdout.trim()).unwrap();
     let dirs = report["data_dirs"].as_array().unwrap();
-    let active = dirs.iter().find(|d| d["active"] == true).unwrap();
-    assert!(active["path"]
-        .as_str()
-        .unwrap()
-        .ends_with(".openviking/agy-plugin"));
-    let agy = dirs
-        .iter()
-        .find(|d| {
-            d["path"]
-                .as_str()
-                .unwrap()
-                .ends_with("antigravity-cli/plugin_data/openviking")
-        })
+    let ending = |suffix: &str| {
+        dirs.iter()
+            .find(|d| d["path"].as_str().unwrap().ends_with(suffix))
+    };
+    let agy = ending("antigravity-cli/plugin_data/openviking")
         .expect("doctor must find the agy CLI data directory");
+    assert_eq!(agy["active"], true, "agy's own directory is the one read");
     assert_eq!(agy["host"], "cli");
-    assert_eq!(active.get("host"), None, "outside agy there is no product");
+    let outside = ending(".openviking/agy-plugin").expect("it exists, so it is listed");
+    assert_eq!(outside["active"], false);
+    assert_eq!(outside.get("host"), None, "outside agy there is no product");
     assert_eq!(agy["conversations"], 1);
     assert_eq!(agy["wal_scopes"][0]["entries"], 2);
     assert_eq!(agy["wal_scopes"][0]["current_identity"], false);
@@ -3053,9 +3121,12 @@ fn doctor_reports_agy_data_directories_and_foreign_queues() {
         .filter_map(Value::as_str)
         .collect();
     assert!(warnings.iter().any(|w| w.contains("2 queued turn(s)")));
-    assert!(warnings
-        .iter()
-        .any(|w| w.contains("agy last wrote plugin state to")));
+    assert!(
+        warnings
+            .iter()
+            .any(|w| w.contains("last recall") && w.contains("failed")),
+        "the activity is that of agy's directory: {warnings:?}"
+    );
 }
 
 fn now_ms() -> u64 {

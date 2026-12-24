@@ -129,6 +129,7 @@ printf '%s\n' "$OV_KEY" | ~/.gemini/config/plugins/openviking/scripts/ov-agy set
 | :--- | :--- |
 | `ov-agy doctor` | インストール、設定、サーバー、直近のアクティビティを確認し、問題ごとに直し方を示します。同じ agy に 2 つ目の OpenViking 連携があれば、それも指摘します。 |
 | `ov-agy status` | プラグインが今何をしているかを 1 画面で表示します。 |
+| `ov-agy statusline` | agy のステータスバーに表示する 1 行を出力します（後述）。 |
 | `ov-agy setup` | 確認済みの URL とキーを `ovcli.conf` に書き込みます（前述）。 |
 | `ov-agy rule-search` | タスクに適用されるチームルール（コンパイル済み）を表示します。`/ov-rule-search` スキルが使います。 |
 
@@ -138,7 +139,10 @@ printf '%s\n' "$OV_KEY" | ~/.gemini/config/plugins/openviking/scripts/ov-agy set
 ~/.gemini/config/plugins/openviking/scripts/ov-agy doctor
 ~/.gemini/config/plugins/openviking/scripts/ov-agy doctor --json
 ~/.gemini/config/plugins/openviking/scripts/ov-agy status
+~/.gemini/config/plugins/openviking/scripts/ov-agy status --host desktop
 ```
+
+agy は CLI、デスクトップアプリ、IDE ごとに別々のプラグインデータを持ちます。`doctor` と `status` は最後に使われたデータを読みます。会話の中で実行したときは、その会話を保持しているデータを読みます。`--host cli`、`desktop`、`ide`、`all` で指定することもできます。プラグインが動いたことのない製品を指定すると、終了コードは 2 です。
 
 `doctor` は結果を ok/info/warn/fail で示し、次の 4 つに分けて報告します。
 
@@ -147,7 +151,19 @@ printf '%s\n' "$OV_KEY" | ~/.gemini/config/plugins/openviking/scripts/ov-agy set
 - **サーバー**：`/health` とキーに対応する ID、`/ready`、`/api/v1/system/status`、`viking://~/memories` の読み取り、MCP `tools/list`。このマシン上のサーバーでは、起動を妨げたりアイドル時のコミットを無効のままにしたりする `ov.conf` の設定と、そのポートで何かが待ち受けているかも確認します。
 - **直近のアクティビティ**：直近の注入、リコールとそれに応答した経路、キャプチャ、オフラインキュー、デバッグログ内のフックエラー。
 
-失敗したチェックがあると、テキストのレポートは終了コード 1 で終わります。`--json` は常に終了コード 0 で、`ok` を含みます。
+失敗したチェックがあると、テキストのレポートは終了コード 1 で終わります。`--json` は終了コード 0 で、`ok` を含みます。
+
+`statusline` は agy CLI のステータスバー用です。`OpenViking capturing · recall 4 memories, 0.8 s` のような 1 行を出力し、この会話をキャプチャしているか、直近のリコールで何が見つかったか、オフラインキューで何件が送信を待っているかを示します。読み取るのはローカルファイルだけです。有効にするには、次の内容を `~/.gemini/antigravity-cli/settings.json` に追加します。
+
+```json
+{
+  "statusLine": {
+    "type": "command",
+    "command": "sh ~/.gemini/config/plugins/openviking/scripts/ov-agy statusline",
+    "stack_with_default": true
+  }
+}
+```
 
 ### スキルとサブエージェント
 
@@ -284,7 +300,7 @@ flowchart LR
 | **`PreToolUse` フック** | `sh ./scripts/ov-agy hook pre-tool` | ファイルツールが `viking://` パスを開くのを止めます。 |
 | **`Stop` フックと worker** | `sh ./scripts/ov-agy hook stop` -> `ov-agy worker` | 完了したターンをバックグラウンドで保存します。 |
 | **アイドル掃除** | `ov-agy sweep`（`SessionStart` が起動） | オフラインキューを再送し、古い状態を削除します。 |
-| **コマンド** | `scripts/ov-agy doctor` / `status` / `setup` / `rule-search` | [コマンド](#コマンド)を参照。 |
+| **コマンド** | `scripts/ov-agy doctor` / `status` / `statusline` / `setup` / `rule-search` | [コマンド](#コマンド)を参照。 |
 | **サブエージェント** | `agents/viking-navigator.md` | `viking://` のツリーをバックグラウンドで調べます。 |
 | **スキル** | `skills/*/SKILL.md` | [スキルとサブエージェント](#スキルとサブエージェント)を参照。 |
 | **常駐ルール** | `rules/openviking-context.md` | `viking://` パスの扱い方をモデルに伝えます。 |

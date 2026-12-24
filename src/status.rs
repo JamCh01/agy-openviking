@@ -2,13 +2,15 @@
 //! plugin's `/ov` command: server, identity, toggles, and the last injection, recall and capture.
 
 use std::fs;
+use std::io::{self, Write as _};
 use std::time::{Duration, UNIX_EPOCH};
 
 use serde::Serialize;
 
-use crate::cli::StatusArgs;
+use crate::cli::{HostArg, StatusArgs};
 use crate::client::OvClient;
 use crate::config::{self, ResolvedConfig};
+use crate::data_dirs::{self, Host};
 use crate::doctor::describe_age;
 use crate::wal::WalStore;
 use crate::wire::{LastCaptureSnapshot, LastRecallSnapshot};
@@ -16,7 +18,7 @@ use crate::wire::{LastCaptureSnapshot, LastRecallSnapshot};
 /// Short enough to answer at once when the server is down.
 const STATUS_PROBE_TIMEOUT: Duration = Duration::from_millis(1500);
 
-#[derive(Debug, Default, Serialize)]
+#[derive(Debug, Clone, Default, Serialize)]
 struct ServerStatus {
     url: String,
     checked: bool,
@@ -69,15 +71,31 @@ struct StatusReport {
     idle_sweep: bool,
     pending_wal_entries: usize,
     data_dir: String,
+    /// The agy product `data_dir` belongs to: `cli`, `desktop` or `ide`.
+    host: Option<&'static str>,
     last_inject: Option<LastInject>,
     last_recall: Option<LastRecallSnapshot>,
     last_capture: Option<LastCaptureSnapshot>,
 }
 
-/// Prints the status and returns the exit code (always 0; `doctor` is the pass/fail check).
+/// What `--host all --json` prints.
+#[derive(Debug, Serialize)]
+struct AllHosts {
+    hosts: Vec<StatusReport>,
+}
+
+/// Prints the status and returns the exit code: 2 when `--host` names a product that has no
+/// plugin data, else 0 (`doctor` is the pass/fail check).
 pub async fn run(args: StatusArgs) -> i32 {
     let cwd = args.cwd.clone().or_else(|| std::env::current_dir().ok());
-    let cfg = ResolvedConfig::load(cwd.as_deref());
+    let mut cfg = ResolvedConfig::load(cwd.as_deref());
+    let dirs = match data_dirs::choose(&cfg, args.host) {
+        Ok(dirs) => dirs,
+        Err(message) => {
+            let _ = writeln!(io::stderr(), "ov-agy status: {message}");
+            return 2;
+        }
+    };
     let mut server = ServerStatus {
         url: cfg.base_url.clone(),
         ..ServerStatus::default()
@@ -85,11 +103,38 @@ pub async fn run(args: StatusArgs) -> i32 {
     if !args.offline && cfg.enabled {
         probe(&cfg, &mut server).await;
     }
-    let report = StatusReport {
+    let bypassed = cfg.is_bypassed(None, cwd.as_deref().and_then(|p| p.to_str()));
+    let mut hosts = Vec::new();
+    for dir in dirs {
+        cfg.state_dir = dir.path;
+        hosts.push(build_report(&cfg, dir.host, bypassed, server.clone()));
+    }
+    let text = if !args.json {
+        Some(hosts.iter().map(render).collect::<Vec<_>>().join("\n\n"))
+    } else if args.host == Some(HostArg::All) {
+        serde_json::to_string_pretty(&AllHosts { hosts }).ok()
+    } else {
+        let report = hosts.first();
+        report.and_then(|report| serde_json::to_string_pretty(report).ok())
+    };
+    if let Some(text) = text {
+        crate::write_stdout_raw_line(&text);
+    }
+    0
+}
+
+/// The report about `cfg.state_dir`, which belongs to `host`.
+fn build_report(
+    cfg: &ResolvedConfig,
+    host: Option<Host>,
+    bypassed: bool,
+    server: ServerStatus,
+) -> StatusReport {
+    StatusReport {
         version: env!("CARGO_PKG_VERSION").to_string(),
         enabled: cfg.enabled,
         enabled_reason: cfg.enabled_reason.clone(),
-        bypassed: cfg.is_bypassed(None, cwd.as_deref().and_then(|p| p.to_str())),
+        bypassed,
         server,
         peer: cfg.peer_id.clone(),
         peer_source: cfg.peer_origin.clone(),
@@ -101,25 +146,18 @@ pub async fn run(args: StatusArgs) -> i32 {
         capture_tool_calls: cfg.capture_tool_calls,
         redact_secrets: cfg.redact_secrets,
         commit_token_threshold: cfg.commit_token_threshold,
-        commit_rule: crate::doctor::commit_rule(&cfg),
+        commit_rule: crate::doctor::commit_rule(cfg),
         usage_view: cfg.usage_view.clone(),
         usage_output: cfg.usage_output.clone(),
         auto_commit_on_compact: cfg.auto_commit_on_compact,
         idle_sweep: cfg.idle_sweep,
-        pending_wal_entries: WalStore::new(&cfg).stats().entry_count,
+        pending_wal_entries: WalStore::new(cfg).stats().entry_count,
         data_dir: cfg.state_dir.display().to_string(),
-        last_inject: last_inject(&cfg),
+        host: host.map(Host::label),
+        last_inject: last_inject(cfg),
         last_recall: config::read_json_optional(&cfg.last_recall_path()),
         last_capture: config::read_json_optional(&cfg.last_capture_path()),
-    };
-    if args.json {
-        if let Ok(pretty) = serde_json::to_string_pretty(&report) {
-            crate::write_stdout_raw_line(&pretty);
-        }
-    } else {
-        crate::write_stdout_raw_line(&render(&report));
     }
-    0
 }
 
 async fn probe(cfg: &ResolvedConfig, server: &mut ServerStatus) {
@@ -289,8 +327,10 @@ fn render(r: &StatusReport) -> String {
     );
     lines.push(format!("  inject    {inject}"));
     lines.push(format!(
-        "  queue     {} pending · data {}",
-        r.pending_wal_entries, r.data_dir
+        "  queue     {} pending · data {}{}",
+        r.pending_wal_entries,
+        r.data_dir,
+        r.host.map_or_else(String::new, |host| format!(" ({host})"))
     ));
     lines.push(format!(
         "  toggles   usage {}/{} · commit on compaction {} · idle sweep {}",
@@ -338,6 +378,7 @@ mod tests {
             idle_sweep: true,
             pending_wal_entries: 2,
             data_dir: "/tmp/data".into(),
+            host: Some("cli"),
             last_inject: None,
             last_recall: Some(LastRecallSnapshot {
                 timestamp_ms: config::now_epoch_ms(),
@@ -373,7 +414,10 @@ mod tests {
         assert!(text.contains(
             "3 captured, 0 queued, 0 rejected, commit pending (4210/20000), policy kept"
         ));
-        assert!(text.contains("queue     2 pending"));
+        assert!(
+            text.contains("queue     2 pending · data /tmp/data (cli)\n"),
+            "{text}"
+        );
         assert!(
             text.contains("recall    on · limit 6 · 3800–15000 ms by prompt length"),
             "{text}"

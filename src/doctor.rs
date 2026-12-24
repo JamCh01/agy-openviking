@@ -1,10 +1,11 @@
 //! `ov-agy doctor`: install, configuration, server and recent-activity checks, reported as
 //! ok/info/warn/fail findings with fixes, in the shape of the Codex and Claude Code doctors.
-//! The human report exits 1 when a check fails; `--json` always exits 0 and carries `ok`.
+//! The human report exits 1 when a check fails; `--json` exits 0 and carries `ok`. Both exit 2
+//! without a report when `--host` names a product that has no plugin data.
 
 use std::fmt::Write as _;
 use std::fs;
-use std::io::{Read, Seek, SeekFrom};
+use std::io::{self, Read, Seek, SeekFrom, Write as _};
 use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, UNIX_EPOCH};
@@ -13,7 +14,7 @@ use reqwest::header::{HeaderMap, HeaderName, HeaderValue, ACCEPT, CONTENT_TYPE, 
 use reqwest::{Client, Method};
 use serde_json::{json, Value};
 
-use crate::cli::DoctorArgs;
+use crate::cli::{DoctorArgs, HostArg};
 use crate::client::{build_ov_headers, ActorPeer};
 use crate::config::{self, ResolvedConfig};
 use crate::data_dirs::{self, DataDir};
@@ -39,7 +40,13 @@ const LOG_TAIL_BYTES: u64 = 256 * 1024;
 
 /// Runs the doctor and returns the process exit code.
 pub async fn run(args: DoctorArgs) -> i32 {
-    let report = build_report(&args).await;
+    let report = match build_report(&args).await {
+        Ok(report) => report,
+        Err(message) => {
+            let _ = writeln!(io::stderr(), "ov-agy doctor: {message}");
+            return 2;
+        }
+    };
     if args.json {
         if let Ok(pretty) = serde_json::to_string_pretty(&report) {
             crate::write_stdout_raw_line(&pretty);
@@ -117,8 +124,14 @@ struct ServerFacts {
     root_key_warning: Option<String>,
 }
 
-async fn build_report(args: &DoctorArgs) -> DoctorReport {
-    let cfg = ResolvedConfig::load(args.cwd.as_deref());
+/// The report, or why there is none: `--host` names a product that has no plugin data.
+async fn build_report(args: &DoctorArgs) -> Result<DoctorReport, String> {
+    let mut cfg = ResolvedConfig::load(args.cwd.as_deref());
+    let chosen = data_dirs::choose(&cfg, args.host)?;
+    // The flat fields of the report are about one directory, with `--host all` the first.
+    if let Some(first) = chosen.first() {
+        cfg.state_dir.clone_from(&first.path);
+    }
     let mut f = Findings::default();
 
     let install = check_install(&mut f);
@@ -145,7 +158,28 @@ async fn build_report(args: &DoctorArgs) -> DoctorReport {
         .filter(|dir| dir.active || dir.path.is_dir())
         .map(|dir| survey_data_dir(&dir, wal.scope()))
         .collect();
-    check_activity(&mut f, &cfg, &data_dirs, wal_stats.entry_count);
+    let all_products = args.host == Some(HostArg::All);
+    for dir in &chosen {
+        let dir = survey_data_dir(dir, wal.scope());
+        if all_products {
+            let product = dir.host.as_ref().unwrap_or(&dir.path);
+            f.section(&format!("Recent activity ({product})"));
+        } else {
+            f.section("Recent activity");
+        }
+        check_activity(&mut f, &dir);
+    }
+    if all_products {
+        f.section("All products");
+    }
+    list_data_dirs(&mut f, &data_dirs);
+    // Only a variable can name a directory by mistake: `--host` and the conversation are meant.
+    if cfg.state_dir_from_env && args.host.is_none() {
+        if let Some(warning) = busier_dir_warning(&data_dirs) {
+            f.warn(warning, "", "");
+        }
+    }
+    scan_debug_log(&mut f, &cfg);
 
     let warnings: Vec<String> = f
         .all()
@@ -155,7 +189,7 @@ async fn build_report(args: &DoctorArgs) -> DoctorReport {
     let ok = !f.all().any(|finding| finding.level == DoctorLevel::Fail);
     let non_empty = |value: &str| (!value.is_empty()).then(|| value.to_string());
 
-    DoctorReport {
+    Ok(DoctorReport {
         plugin_version: env!("CARGO_PKG_VERSION").to_string(),
         enabled: cfg.enabled,
         enabled_reason: cfg.enabled_reason.clone(),
@@ -210,7 +244,7 @@ async fn build_report(args: &DoctorArgs) -> DoctorReport {
         ok,
         sections: f.sections,
         warnings,
-    }
+    })
 }
 
 // ── Plugin install ─────────────────────────────────────────────────────────
@@ -804,7 +838,7 @@ fn base64url_text(segment: &str) -> Option<String> {
 
 /// `OPENVIKING_*`, proxy and CA variables that change what the hooks reach.
 fn sweep_env(f: &mut Findings, cfg: &ResolvedConfig) {
-    let mut ov: Vec<String> = std::env::vars()
+    let mut ov: Vec<String> = config::env_vars()
         .filter(|(name, _)| name.starts_with("OPENVIKING_"))
         .map(|(name, value)| {
             let secret = ["KEY", "TOKEN", "SECRET", "PASSWORD", "HEADERS"]
@@ -1878,9 +1912,9 @@ fn mcp_failure(f: &mut Findings, probe: &Probe, step: &str, facts: &mut ServerFa
 
 // ── Recent activity ────────────────────────────────────────────────────────
 
-fn check_activity(f: &mut Findings, cfg: &ResolvedConfig, dirs: &[DataDirReport], pending: usize) {
-    f.section("Recent activity");
-    let inject = cfg.state_dir.join("last-inject.md");
+/// What the hooks last did in one data directory, and what waits in this identity's queue there.
+fn check_activity(f: &mut Findings, dir: &DataDirReport) {
+    let inject = Path::new(&dir.path).join("last-inject.md");
     match fs::metadata(&inject) {
         Ok(meta) => f.info(
             format!(
@@ -1903,8 +1937,7 @@ fn check_activity(f: &mut Findings, cfg: &ResolvedConfig, dirs: &[DataDirReport]
         ),
     }
 
-    let active = dirs.iter().find(|dir| dir.active);
-    match active.and_then(|dir| dir.last_recall.as_ref()) {
+    match &dir.last_recall {
         Some(recall) => {
             let fallback = recall.via.as_deref().filter(|via| *via != "context");
             let line = format!(
@@ -1942,7 +1975,7 @@ fn check_activity(f: &mut Findings, cfg: &ResolvedConfig, dirs: &[DataDirReport]
         }
         None => f.info("no recall recorded yet", ""),
     }
-    match active.and_then(|dir| dir.last_capture.as_ref()) {
+    match &dir.last_capture {
         Some(capture) => {
             let line = format!(
                 "last capture {}: {} captured, {} queued, {} rejected, commit {}{}{} (session {})",
@@ -1989,15 +2022,23 @@ fn check_activity(f: &mut Findings, cfg: &ResolvedConfig, dirs: &[DataDirReport]
         ),
     }
 
-    if pending > 0 {
+    let mut queues = dir.wal_scopes.iter();
+    if let Some(queue) = queues.find(|queue| queue.current_identity) {
         f.warn(
-            format!("{pending} operation(s) in this identity's offline queue"),
+            format!(
+                "{} operation(s) in this identity's offline queue",
+                queue.entries
+            ),
             "they replay once the server accepts writes again",
             "start a new agy session after the server is back; SessionStart replays the queue",
         );
     } else {
         f.ok("offline queue empty");
     }
+}
+
+/// Every data directory on this machine and the queues that wait for someone's attention.
+fn list_data_dirs(f: &mut Findings, dirs: &[DataDirReport]) {
     for dir in dirs {
         let queued: usize = dir.wal_scopes.iter().map(|q| q.entries).sum();
         f.info(
@@ -2018,7 +2059,6 @@ fn check_activity(f: &mut Findings, cfg: &ResolvedConfig, dirs: &[DataDirReport]
     for warning in data_dir_warnings(dirs) {
         f.warn(warning, "", "");
     }
-    scan_debug_log(f, cfg);
 }
 
 fn scan_debug_log(f: &mut Findings, cfg: &ResolvedConfig) {
@@ -2133,23 +2173,29 @@ fn data_dir_warnings(dirs: &[DataDirReport]) -> Vec<String> {
             ));
         }
     }
+    warnings
+}
+
+/// For a run whose directory a variable names: agy writes to another one.
+fn busier_dir_warning(dirs: &[DataDirReport]) -> Option<String> {
     let active_activity = dirs
         .iter()
         .find(|dir| dir.active)
         .and_then(|dir| dir.last_activity_ms)
         .unwrap_or(0);
-    if let Some(busiest) = dirs
+    let busiest = dirs
         .iter()
         .filter(|dir| !dir.active)
         .filter(|dir| dir.last_activity_ms.unwrap_or(0) > active_activity)
-        .max_by_key(|dir| dir.last_activity_ms)
-    {
-        warnings.push(format!(
-            "agy last wrote plugin state to {}, not to the directory this run uses. Run doctor with OPENVIKING_PLUGIN_DATA={} to inspect that queue as the hooks see it.",
-            busiest.path, busiest.path
-        ));
-    }
-    warnings
+        .max_by_key(|dir| dir.last_activity_ms)?;
+    let how = busiest.host.as_ref().map_or_else(
+        || format!("OPENVIKING_PLUGIN_DATA={}", busiest.path),
+        |host| format!("--host {host}"),
+    );
+    Some(format!(
+        "agy last wrote plugin state to {}, not to the directory this run uses. Run doctor with {how} to inspect that queue as the hooks see it.",
+        busiest.path
+    ))
 }
 
 pub fn describe_age(timestamp_ms: u64) -> String {

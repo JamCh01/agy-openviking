@@ -2,7 +2,7 @@
 
 use std::path::PathBuf;
 
-use clap::{Args, Parser, Subcommand};
+use clap::{Args, Parser, Subcommand, ValueEnum};
 
 /// Top-level CLI entrypoint for `ov-agy`.
 #[derive(Parser, Debug)]
@@ -45,6 +45,9 @@ pub enum Command {
     /// Exits 1 when the search did not run and 2 for input the server would refuse.
     #[command(name = "rule-search")]
     RuleSearch(RuleSearchArgs),
+    /// Prints one line for the status bar of agy's CLI: whether the conversation is captured,
+    /// its last recall and the offline queue. Reads agy's JSON on stdin and local files only.
+    Statusline,
 }
 
 /// Lifecycle hook events invoked by `agy`.
@@ -122,6 +125,12 @@ pub struct DoctorArgs {
     /// Workspace directory to evaluate (defaults to the current working directory).
     #[arg(long)]
     pub cwd: Option<PathBuf>,
+
+    /// The agy product whose data directory to read, or `all`. By default the directory an
+    /// environment variable names, else the one with this conversation, else that of the product
+    /// that was active last.
+    #[arg(long, value_enum)]
+    pub host: Option<HostArg>,
 }
 
 /// Arguments for `ov-agy status`.
@@ -138,6 +147,12 @@ pub struct StatusArgs {
     /// Workspace directory to evaluate (defaults to the current working directory).
     #[arg(long)]
     pub cwd: Option<PathBuf>,
+
+    /// The agy product whose data directory to read, or `all`. By default the directory an
+    /// environment variable names, else the one with this conversation, else that of the product
+    /// that was active last.
+    #[arg(long, value_enum)]
+    pub host: Option<HostArg>,
 }
 
 /// Arguments for `ov-agy setup`. Without flags on a terminal it asks for each value.
@@ -195,4 +210,14 @@ pub struct RuleSearchArgs {
     /// Workspace directory to evaluate (defaults to the current working directory).
     #[arg(long)]
     pub cwd: Option<PathBuf>,
+}
+
+/// Whose data directory `status` and `doctor` read.
+#[derive(ValueEnum, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HostArg {
+    Cli,
+    Desktop,
+    Ide,
+    /// Every product's.
+    All,
 }

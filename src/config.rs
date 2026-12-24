@@ -95,6 +95,9 @@ pub struct ResolvedConfig {
     pub pending_max_retries: u32,
     pub ov_home_dir: PathBuf,
     pub state_dir: PathBuf,
+    /// An environment variable names `state_dir`, as in agy's hooks. A command run by hand has
+    /// none and looks for the directory (`data_dirs::choose`).
+    pub state_dir_from_env: bool,
     pub debug: bool,
     pub debug_log_path: PathBuf,
     pub timeout_ms: u64,
@@ -186,7 +189,7 @@ impl ResolvedConfig {
     /// Resolves configuration from process environment variables and standard config files.
     #[must_use]
     pub fn load(workspace_dir: Option<&Path>) -> Self {
-        let env_map: HashMap<String, String> = std::env::vars().collect();
+        let env_map: HashMap<String, String> = env_vars().collect();
         Self::load_with_env(workspace_dir, &env_map)
     }
 
@@ -203,13 +206,14 @@ impl ResolvedConfig {
             |p| expand_tilde(&p, &home_dir),
         );
 
-        let state_dir = env_non_empty(env, "OPENVIKING_PLUGIN_DATA")
+        let named_state_dir = env_non_empty(env, "OPENVIKING_PLUGIN_DATA")
             .or_else(|| env_non_empty(env, "PLUGIN_DATA"))
-            .or_else(|| env_non_empty(env, "OPENVIKING_STATE_DIR"))
-            .map_or_else(
-                || ov_home_dir.join("agy-plugin"),
-                |p| expand_tilde(&p, &home_dir),
-            );
+            .or_else(|| env_non_empty(env, "OPENVIKING_STATE_DIR"));
+        let state_dir_from_env = named_state_dir.is_some();
+        let state_dir = named_state_dir.map_or_else(
+            || ov_home_dir.join("agy-plugin"),
+            |p| expand_tilde(&p, &home_dir),
+        );
 
         let cred_mode = match env_non_empty(env, "OPENVIKING_CREDENTIAL_SOURCE")
             .or_else(|| env_non_empty(env, "OPENVIKING_CREDENTIALS_SOURCE"))
@@ -914,6 +918,7 @@ impl ResolvedConfig {
             pending_max_retries,
             ov_home_dir,
             state_dir,
+            state_dir_from_env,
             debug,
             debug_log_path,
             timeout_ms,
@@ -1837,6 +1842,13 @@ fn expand_tilde(raw: &str, home_dir: &Path) -> PathBuf {
     } else {
         PathBuf::from(trimmed)
     }
+}
+
+/// The variables that are UTF-8. `std::env::vars` panics on one that is not, and any program can
+/// have set that one.
+pub fn env_vars() -> impl Iterator<Item = (String, String)> {
+    std::env::vars_os()
+        .filter_map(|(name, value)| Some((name.into_string().ok()?, value.into_string().ok()?)))
 }
 
 fn env_non_empty(env: &HashMap<String, String>, key: &str) -> Option<String> {

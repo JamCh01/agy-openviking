@@ -29,15 +29,16 @@ If the plugin is installed elsewhere, take the `path` of the plugin named `openv
 - `--json` prints the machine-readable report: `ok`, every finding under `sections`, and flat fields such as `health_ok`, `server_user`, `mcp_tool_count`, `data_dirs`.
 - `--offline` skips the server checks; `--timeout-ms` sets the per-request timeout (default 3000).
 - `--cwd <workspace>` evaluates the peer and workspace files of that workspace.
+- `--host cli|desktop|ide` looks at another agy product, and `--host all` at every one. Each product has its own data directory, with its own last recall, capture and queue. Without the option the doctor reads the directory of the conversation you run it in, or else of the product that was active last, so pass it when the problem is in the other product. Exit 2 means the plugin has not run there.
 
-The human report exits 1 when a check fails; `--json` always exits 0. It has four sections:
+The human report exits 1 when a check fails; `--json` exits 0. It has four sections:
 
 1. **Plugin install**: binary and manifest versions, enablement in agy, the five hooks, the launcher, the MCP server entry.
 2. **Configuration**: enablement and its reason, which files or variables supplied the connection, url lint (an `/api/v1` or `/mcp` suffix, whitespace, a missing scheme), the masked key (a v2 key also shows the account and user it names), the root-key guard, the peer and its source, the recall and capture toggles, bypass patterns, `OPENVIKING_*` variables (secrets masked), proxy variables, the TLS roots (bundled, system store, `OPENVIKING_CA_CERTS`), the debug log.
 3. **Server**: `/health` with and without the key (reachability, version, `auth_mode`, the identity the key resolves to, a root key), `/ready` (storage, vector index, embedder), `/api/v1/system/status`, a read of `viking://~/memories`, and an MCP `initialize` plus `tools/list` with the tool count.
-4. **Recent activity**: the last context injection, recall and capture, the offline queue, every agy data directory with its conversations and queues, and recent errors from the debug log.
+4. **Recent activity**: the last context injection, recall and capture, the offline queue, every agy data directory with its conversations and queues, and recent errors from the debug log. `--host all` repeats the first part for each product and puts the directories and the log under **All products**.
 
-For a quick look instead, run `.../scripts/ov-agy status` (add `--offline` to skip the one `/health` request).
+For a quick look instead, run `.../scripts/ov-agy status` (add `--offline` to skip the one `/health` request; `--host` works as above). Its `queue` line ends with the data directory it read and the product that directory belongs to.
 
 ## Step 2: Symptom, cause, fix
 
@@ -54,7 +55,7 @@ For a quick look instead, run `.../scripts/ov-agy status` (add `--offline` to sk
 | A file tool call on a `viking://` path is denied | The plugin's guard: those are database URIs | The deny reason names the OpenViking MCP tool to use, with an example call; files inside a skill go through `add_skill`. |
 | Every OpenViking tool appears twice, or each turn is captured twice | A second OpenViking integration: the official `openviking-memory` plugin, another copy of this one, or an OpenViking server in `~/.gemini/config/mcp_config.json` | The Plugin install section names it. Keep one: `agy plugin uninstall openviking` removes this plugin, `curl -fsSL https://openviking.ai/install \| bash -s -- --uninstall --yes --harness antigravity` the official one. |
 | Server on this machine: nothing listens on its port, or `ov.conf` warnings | `openviking-server` is not running, or its `ov.conf` holds what it rejects at startup (a top-level `antigravity` block, `server.url`) | Server section. Start the server; move plugin settings to `plugin.antigravity` in `ovcli.conf`. |
-| "agy last wrote plugin state to …" | The doctor ran with a different data directory than the hooks | Run it again with `OPENVIKING_PLUGIN_DATA=<that directory>` to see the queue as the hooks do. |
+| "agy last wrote plugin state to …" | `OPENVIKING_PLUGIN_DATA`, `PLUGIN_DATA` or `OPENVIKING_STATE_DIR` names a different data directory than the hooks use | Run it again with the option the warning names, or without the variable, to see the queue as the hooks do. |
 | Proxy warning for the server host | `HTTPS_PROXY`/`ALL_PROXY` set without a `NO_PROXY` entry | Add the host (for a local server `127.0.0.1,localhost`) to `NO_PROXY` in the environment that starts agy. |
 | TLS error against a self-hosted server | The certificate does not chain to a trusted root: ov-agy trusts the bundled Mozilla roots, the system store (or what `SSL_CERT_FILE` / `SSL_CERT_DIR` name instead) and `OPENVIKING_CA_CERTS` | The Configuration section's `TLS roots` line shows what is loaded. Add the CA to the system store, or set `OPENVIKING_CA_CERTS=/path/to/ca.pem` in the environment that starts agy. |
 | "Ignoring … in workspace config.json" | A personal setting in a repository file | Move it into the `plugin.antigravity` block of `~/.openviking/ovcli.conf`. |

@@ -323,7 +323,7 @@ Desktop app 2.43.0 starts rolling out workspace trust: in a folder the user has 
   - Verified against agy 1.5.16: `{}` and `{"decision": ""}` deny the tool call, and a hook that times out fails it. `ask` is neutral for file tools: with `always-proceed` and in interactive Auto mode the call proceeds without a prompt, exactly as without the hook. `allow` auto-approves and would bypass the user's own `ask` rules, so it is never emitted.
   - Observed on agy 1.5.30 (`ov-bench live`, 2026-12-14): in headless stream-json runs (`-p` with no `--mode`), a `read_file` of a file inside the workspace proceeded after `ask`, and agy logged no hook failure. A read outside the workspace, interactive sessions and the other permission modes were not tried.
   - Hook-side tool names come from agy step types, not from the model-facing tool list. The agy CLI toolset reports `read_file {Path}`, `write_file {Path, Content}` and `edit_file {Path, Target, Replacement}`, while listing and search go through `run_command`, which the guard does not match. The Antigravity app's `view_file`, `write_to_file`, `replace_file_content`, `multi_replace_file_content`, `list_dir`, `grep_search` and `find_by_name` stay in the matcher. Tools without a local path, such as `search_web`, `read_url_content`, `view_content_chunk` and `read_terminal`, are left out, as is any name without `file`, `dir`, `grep`, `glob` or `notebook` other than the three listed in the matcher.
-  - Cold start: until the release binary is cached, `scripts/ov-agy` answers hooks immediately (`ask` for `PreToolUse`, `{}` otherwise) and starts one background download; only `mcp-proxy` and other commands wait for it.
+  - Cold start: until the release binary is cached, `scripts/ov-agy` answers hooks immediately (`ask` for `PreToolUse`, `{}` otherwise) and starts one background download. `statusline` (§5.5) does the same and prints nothing; only `mcp-proxy` and other commands wait for the download.
 
 ### 5.3 `PostInvocation` (`hook post-invocation`)
 - **`stdin`**: the `PreInvocation` fields.
@@ -347,6 +347,32 @@ Desktop app 2.43.0 starts rolling out workspace trust: in a folder the user has 
   ```
 - **Behavior**: When `terminationReason` is not `"error"` / `"ERROR"`, whatever `fullyIdle` says, spawns `ov-agy worker` detached with `Stdio::null()` streams and immediately writes `{}\n` to `stdout`, as the upstream plugin captures on every Stop. A Stop that leaves background work running loses nothing: results still running stay behind the cursor until a later Stop. In a subagent the worker gets `--root-conversation-id`; with `skipSubagentSessions` the Stop is skipped.
 
+### 5.5 Status Line (`statusline`)
+- agy's CLI can show the output of a command in its status bar. This is no hook, and the plugin edits no settings: the user adds the command to the CLI's `settings.json`.
+  ```json
+  {"statusLine":{"type":"command","command":"sh ~/.gemini/config/plugins/openviking/scripts/ov-agy statusline","stack_with_default":true}}
+  ```
+- From agy's documentation, not checked live: agy runs the command with `sh -c` at most once per 300 ms, kills it after 5 s, and switches it off after 30 failures in a row. ANSI colours are allowed.
+- **`stdin`** (`snake_case`, unlike the hooks):
+  ```json
+  {
+    "conversation_id": "ec33ebf9-0cba-4100-8142-c61503f6c587",
+    "cwd": "/path/to/workspace",
+    "workspace": { "current_dir": "/path/to/workspace" },
+    "terminal_width": 120,
+    "agent_state": "...",
+    "email": "someone@example.com"
+  }
+  ```
+  `ov-agy` uses the conversation, the workspace (`workspace.current_dir`, else `cwd`, else its own working directory) and the width. It reads at most 1 MiB, never reads a terminal, and prints, logs and stores nothing of the input, in debug mode either.
+- **`stdout`**: one line with exit code 0 for any input, such as `OpenViking capturing · recall 4 memories, 0.8 s · queue 12`. It comes from local files and the environment alone: no request, no other process. The parts:
+  1. `OpenViking` and the first state that applies: `off` (the plugin is disabled) or `bypassed`, both of which end the line, `not captured (<reason>)` (`capture_off` in the conversation's state), `capture off` (`autoCapture`), else `capturing`.
+  2. The recall: `recall off` (`autoRecall`), or how the last recall of this conversation ended (`last_recall` in its state): `recall 4 memories, 0.8 s`, `nothing relevant` or `recall failed`. The count is that of `recalled_uris` in the same state, and is left out when the recalled text named no source.
+  3. `queue <n>`: the entries in the offline queues of the data directory, over all scopes.
+- Without a conversation id, `capturing`, `not captured` and the last recall are left out, since they are about a conversation.
+- The data directory is the one a variable names (rule 2 in §6), else the one that has state for the conversation, else the CLI's. Without any, the line shows the settings only.
+- `not captured`, `recall failed` and `queue <n>` are yellow unless `NO_COLOR` is set and not empty. A line wider than `terminal_width`, in characters without colour codes, loses the recall first; then its end is cut with `…`.
+
 ---
 
 ## 6. Local State and Commands
@@ -363,8 +389,19 @@ Files in the plugin data directory (`OPENVIKING_PLUGIN_DATA`, by default `~/.gem
 
 Commands that read them:
 
-- `ov-agy doctor [--json] [--offline] [--timeout-ms N] [--cwd DIR]`: sections of `ok`/`info`/`warn`/`fail` findings, each problem with a `fix`. The human report exits 1 when any finding fails; `--json` exits 0 and carries `ok`, `sections`, and the flat fields (`health_ok`, `server_user`, `server_role`, `server_ready`, `mcp_status_code`, `mcp_tool_count`, `data_dirs`, `warnings`, ...). An entry of `data_dirs` names the agy product it belongs to in `host` (`cli`, `desktop` or `ide`).
-- `ov-agy status [--json] [--offline] [--cwd DIR]`: one screen with the server, identity, toggles, and the last injection, recall and capture. Always exits 0.
+- `ov-agy doctor [--json] [--offline] [--timeout-ms N] [--cwd DIR] [--host cli|desktop|ide|all]`: sections of `ok`/`info`/`warn`/`fail` findings, each problem with a `fix`. The human report exits 1 when any finding fails; `--json` exits 0 and carries `ok`, `sections`, and the flat fields (`health_ok`, `server_user`, `server_role`, `server_ready`, `mcp_status_code`, `mcp_tool_count`, `data_dirs`, `warnings`, ...). An entry of `data_dirs` names the agy product it belongs to in `host` (`cli`, `desktop` or `ide`); the `active` one is the directory that `state_dir`, the `pending_wal_*` fields and the recent activity are about. `--host all` gives each directory an activity section of its own, titled with the product, and closes with one on all of them; the flat fields are about the first.
+- `ov-agy status [--json] [--offline] [--cwd DIR] [--host cli|desktop|ide|all]`: one screen with the server, identity, toggles, and the last injection, recall and capture. JSON names the product of `data_dir` in `host`, `null` outside agy. `--host all` prints one block per directory after a single server check, as JSON `{"hosts": [...]}`. Exits 0.
+- `ov-agy statusline`: one line for agy's status bar (§5.5).
 - `ov-agy setup [--url URL] [--api-key-stdin | --api-key-env VAR] [--account A --user U] [--no-verify] [--yes] [--dry-run]`: checks the values with `GET /health` (key accepted, not `role=root`) and `GET /api/v1/system/status`, then merges `url`, `api_key`, `account` and `user` into `ovcli.conf` (`OPENVIKING_CLI_CONFIG_FILE`), keeping every other key, after copying the old file to `ovcli.conf.bak-<epoch ms>`. Both files are mode 0600; a file that is not a JSON object is never overwritten.
+
+Hooks and the MCP server learn their data directory from `PLUGIN_DATA`, which a terminal and the agent's shell do not have. `doctor` and `status` read the directory of the first rule that applies:
+
+1. `--host <product>`: that product's. Of several, the one whose conversation state changed last. When there is none, the command prints one line on stderr and nothing on stdout, and exits 2. `all` takes every product's, the one whose state changed last first, or that of rule 5 when there is none.
+2. `OPENVIKING_PLUGIN_DATA`, `PLUGIN_DATA` or `OPENVIKING_STATE_DIR`, the first that is set and not blank: the directory it names.
+3. `ANTIGRAVITY_CONVERSATION_ID`: the directory that has state for that conversation; of several, the one where it changed last.
+4. The product's directory whose conversation state changed last.
+5. `~/.openviking/agy-plugin`.
+
+Hooks, the worker, the sweep, `mcp-proxy` and `setup` know rules 2 and 5 only. The debug log is one file for every product (`OPENVIKING_DEBUG_LOG`, by default `~/.openviking/logs/agy.jsonl`), whichever directory is read.
 
 `ov-agy rule-search [--task-context TEXT] [--threshold P] [--json] [--cwd DIR]` reads none of these files and writes none. It takes the task from `--task-context` or stdin, searches the Rules (§2.5) and exits 0 when the server answered, also when no Rule matched, 1 when the search did not run, and 2 for input the server would refuse.

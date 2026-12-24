@@ -1,10 +1,12 @@
 //! The plugin's data directories. agy gives each product its own
 //! (`~/.gemini/<product>/plugin_data/<plugin>`); a run outside agy uses `~/.openviking/agy-plugin`.
 
+use std::cmp::Reverse;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
+use crate::cli::HostArg;
 use crate::config::{self, ResolvedConfig};
 use crate::wire::ConversationState;
 
@@ -58,34 +60,121 @@ pub fn find(cfg: &ResolvedConfig) -> Vec<DataDir> {
     )
 }
 
+/// The data directories that have state for the conversation, the most recently written first.
+#[must_use]
+pub fn holding(cfg: &ResolvedConfig, conversation_id: &str) -> Vec<DataDir> {
+    let state_file = cfg.state_file_path(conversation_id);
+    let Ok(in_data_dir) = state_file.strip_prefix(&cfg.state_dir) else {
+        return Vec::new();
+    };
+    let mut held: Vec<_> = find(cfg)
+        .into_iter()
+        .filter_map(|dir| {
+            let written = fs::metadata(dir.path.join(in_data_dir)).ok()?.modified();
+            Some((written.ok()?, dir))
+        })
+        .collect();
+    held.sort_by_key(|(written, _)| Reverse(*written));
+    held.into_iter().map(|(_, dir)| dir).collect()
+}
+
+/// The data directories that `status` and `doctor` read, by the first rule that applies. Only
+/// `--host all` yields more than one, the product that was active last first. The error is for a
+/// `--host` whose product has no data.
+pub fn choose(cfg: &ResolvedConfig, host: Option<HostArg>) -> Result<Vec<DataDir>, String> {
+    let outside_agy = || {
+        let path = cfg.ov_home_dir.join("agy-plugin");
+        DataDir {
+            active: path == cfg.state_dir,
+            path,
+            host: None,
+        }
+    };
+    // 1. `--host`.
+    if let Some(host) = host {
+        let mut dirs = products(cfg);
+        let product = match host {
+            HostArg::Cli => Host::Cli,
+            HostArg::Desktop => Host::Desktop,
+            HostArg::Ide => Host::Ide,
+            HostArg::All => {
+                if dirs.is_empty() {
+                    dirs.push(outside_agy());
+                }
+                return Ok(dirs);
+            }
+        };
+        let dir = dirs.into_iter().find(|dir| dir.host == Some(product));
+        return dir.map(|dir| vec![dir]).ok_or_else(|| {
+            format!(
+                "no plugin data for --host {}: the plugin has not run in that agy product",
+                product.label()
+            )
+        });
+    }
+    // 2. A variable that names the directory.
+    if cfg.state_dir_from_env {
+        return Ok(find(cfg).into_iter().filter(|dir| dir.active).collect());
+    }
+    // 3. The conversation whose agent runs this command in its shell.
+    let conversation = std::env::var("ANTIGRAVITY_CONVERSATION_ID").unwrap_or_default();
+    let of_conversation = match conversation.trim() {
+        "" => None,
+        id => holding(cfg, id).into_iter().next(),
+    };
+    let dir = of_conversation
+        // 4. The product with the newest conversation state.
+        .or_else(|| {
+            let mut dirs = products(cfg).into_iter();
+            dirs.find(|dir| conversations(&dir.path).0 > 0)
+        })
+        // 5. The directory of runs outside agy.
+        .unwrap_or_else(outside_agy);
+    Ok(vec![dir])
+}
+
+/// The directories of agy's products, the one with the newest conversation state first.
+fn products(cfg: &ResolvedConfig) -> Vec<DataDir> {
+    let mut dirs = unique(products_in(&cfg.state_dir, dirs::home_dir().as_deref()));
+    dirs.sort_by_cached_key(|dir| (Reverse(conversations(&dir.path).1), dir.path.clone()));
+    dirs
+}
+
 fn find_in(state_dir: &Path, ov_home: &Path, home: Option<&Path>) -> Vec<DataDir> {
     let outside_agy = |path: PathBuf, active: bool| DataDir {
         path,
         active,
         host: None,
     };
-    let active = canonical(state_dir);
     let mut found = vec![
         outside_agy(state_dir.to_path_buf(), true),
         outside_agy(ov_home.join("agy-plugin"), false),
     ];
+    // Inside agy the active directory is also its product's, so it is found twice.
+    found.extend(products_in(state_dir, home));
+    unique(found)
+}
+
+/// Every agy product directory that holds this plugin's files or is the active one.
+fn products_in(state_dir: &Path, home: Option<&Path>) -> Vec<DataDir> {
+    let active_dir = canonical(state_dir);
+    let mut found = Vec::new();
     for product in home.map(|h| list(&h.join(".gemini"))).unwrap_or_default() {
         let host = product
             .file_name()
             .and_then(|name| Host::from_product_dir(&name.to_string_lossy()));
-        found.extend(
-            list(&product.join("plugin_data"))
-                .into_iter()
-                .filter(|dir| canonical(dir) == active || holds_ov_agy_data(dir))
-                .map(|path| DataDir {
-                    path,
-                    active: false,
-                    host,
-                }),
-        );
+        for path in list(&product.join("plugin_data")) {
+            let active = canonical(&path) == active_dir;
+            if active || holds_ov_agy_data(&path) {
+                found.push(DataDir { path, active, host });
+            }
+        }
     }
+    found
+}
 
-    // Inside agy the active directory is also its product's, so it is found twice.
+/// Keeps the first entry of each directory, with the product another entry knows.
+fn unique(found: Vec<DataDir>) -> Vec<DataDir> {
     let mut unique: Vec<(PathBuf, DataDir)> = Vec::new();
     for dir in found {
         let key = canonical(&dir.path);
@@ -131,7 +220,10 @@ fn list(dir: &Path) -> Vec<PathBuf> {
 }
 
 fn holds_ov_agy_data(dir: &Path) -> bool {
-    dir.join("wal").is_dir()
+    dir.join("wal/pending.jsonl").is_file()
+        || list(&dir.join("wal"))
+            .iter()
+            .any(|scope| scope.join("pending.jsonl").is_file())
         || dir.join("last-recall.json").is_file()
         || dir.join("last-capture.json").is_file()
         || list(&dir.join("bin")).iter().any(|path| {
@@ -155,7 +247,8 @@ mod tests {
             .join(product)
             .join("plugin_data")
             .join(plugin);
-        fs::create_dir_all(dir.join("wal")).unwrap();
+        fs::create_dir_all(dir.join("wal/0123abcd")).unwrap();
+        fs::write(dir.join("wal/0123abcd/pending.jsonl"), "").unwrap();
         dir
     }
 
@@ -168,6 +261,8 @@ mod tests {
         let unknown = data_dir(home.path(), "antigravity-next", "openviking");
         let other_plugin = home.path().join(".gemini/antigravity/plugin_data/swarm");
         fs::create_dir_all(other_plugin.join("state")).unwrap();
+        fs::create_dir_all(other_plugin.join("wal")).unwrap();
+        fs::write(other_plugin.join("wal/log"), "").unwrap();
 
         // Inside agy: the active directory is the CLI's own.
         let mut found: Vec<(PathBuf, bool, Option<Host>)> =

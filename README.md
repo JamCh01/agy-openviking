@@ -129,6 +129,7 @@ printf '%s\n' "$OV_KEY" | ~/.gemini/config/plugins/openviking/scripts/ov-agy set
 | :--- | :--- |
 | `ov-agy doctor` | Checks the install, configuration, server and recent activity, and gives a fix for each problem. It also flags a second OpenViking integration in the same agy. |
 | `ov-agy status` | Shows on one screen what the plugin is doing right now. |
+| `ov-agy statusline` | Prints one line for agy's status bar (see below). |
 | `ov-agy setup` | Writes a verified url and key to `ovcli.conf` (see above). |
 | `ov-agy rule-search` | Prints the compiled team Rules that apply to a task, for the `/ov-rule-search` skill. |
 
@@ -138,7 +139,10 @@ From a terminal, use the launcher's full path:
 ~/.gemini/config/plugins/openviking/scripts/ov-agy doctor
 ~/.gemini/config/plugins/openviking/scripts/ov-agy doctor --json
 ~/.gemini/config/plugins/openviking/scripts/ov-agy status
+~/.gemini/config/plugins/openviking/scripts/ov-agy status --host desktop
 ```
+
+agy keeps separate plugin data for its CLI, desktop app and IDE. `doctor` and `status` read the data used last or, inside a conversation, the data that holds it. `--host cli`, `desktop`, `ide` or `all` chooses; for a product the plugin has not run in, the command exits 2.
 
 `doctor` reports ok/info/warn/fail findings in four sections:
 
@@ -147,7 +151,19 @@ From a terminal, use the launcher's full path:
 - **Server**: `/health` with the identity the key resolves to, `/ready`, `/api/v1/system/status`, a read of `viking://~/memories`, and MCP `tools/list`. For a server on this machine, also `ov.conf` settings that stop it from starting or leave idle commits off, and whether anything listens on its port.
 - **Recent activity**: last injection, recall and the path that answered it, capture, offline queues, and hook errors in the debug log.
 
-The text report exits 1 when a check fails. `--json` always exits 0 and carries `ok`.
+The text report exits 1 when a check fails. `--json` exits 0 and carries `ok`.
+
+`statusline` is for the status bar of the agy CLI. It prints a line such as `OpenViking capturing · recall 4 memories, 0.8 s`: whether this conversation is being captured, what the last recall found, and how many entries wait in the offline queue. It reads local files only. To turn it on, add this to `~/.gemini/antigravity-cli/settings.json`:
+
+```json
+{
+  "statusLine": {
+    "type": "command",
+    "command": "sh ~/.gemini/config/plugins/openviking/scripts/ov-agy statusline",
+    "stack_with_default": true
+  }
+}
+```
 
 ### Skills and Subagent
 
@@ -284,7 +300,7 @@ flowchart LR
 | **`PreToolUse` Hook** | `sh ./scripts/ov-agy hook pre-tool` | Stops file tools from opening `viking://` paths. |
 | **`Stop` Hook & Worker** | `sh ./scripts/ov-agy hook stop` -> `ov-agy worker` | Saves finished turns in the background. |
 | **Idle Sweep** | `ov-agy sweep` (started by `SessionStart`) | Replays offline queues and retires old state. |
-| **Commands** | `scripts/ov-agy doctor` / `status` / `setup` / `rule-search` | See [Commands](#commands). |
+| **Commands** | `scripts/ov-agy doctor` / `status` / `statusline` / `setup` / `rule-search` | See [Commands](#commands). |
 | **Subagent** | `agents/viking-navigator.md` | Explores `viking://` trees in the background. |
 | **Skills** | `skills/*/SKILL.md` | See [Skills and Subagent](#skills-and-subagent). |
 | **Always-On Rule** | `rules/openviking-context.md` | Tells the model how to work with `viking://` paths. |
