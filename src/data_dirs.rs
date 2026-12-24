@@ -5,7 +5,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
-use crate::config::ResolvedConfig;
+use crate::config::{self, ResolvedConfig};
+use crate::wire::ConversationState;
 
 /// The agy product a data directory belongs to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -63,6 +64,7 @@ fn find_in(state_dir: &Path, ov_home: &Path, home: Option<&Path>) -> Vec<DataDir
         active,
         host: None,
     };
+    let active = canonical(state_dir);
     let mut found = vec![
         outside_agy(state_dir.to_path_buf(), true),
         outside_agy(ov_home.join("agy-plugin"), false),
@@ -74,7 +76,7 @@ fn find_in(state_dir: &Path, ov_home: &Path, home: Option<&Path>) -> Vec<DataDir
         found.extend(
             list(&product.join("plugin_data"))
                 .into_iter()
-                .filter(|dir| holds_ov_agy_data(dir))
+                .filter(|dir| canonical(dir) == active || holds_ov_agy_data(dir))
                 .map(|path| DataDir {
                     path,
                     active: false,
@@ -86,7 +88,7 @@ fn find_in(state_dir: &Path, ov_home: &Path, home: Option<&Path>) -> Vec<DataDir
     // Inside agy the active directory is also its product's, so it is found twice.
     let mut unique: Vec<(PathBuf, DataDir)> = Vec::new();
     for dir in found {
-        let key = fs::canonicalize(&dir.path).unwrap_or_else(|_| dir.path.clone());
+        let key = canonical(&dir.path);
         match unique.iter_mut().find(|(seen, _)| *seen == key) {
             Some((_, kept)) => kept.host = kept.host.or(dir.host),
             None => unique.push((key, dir)),
@@ -98,10 +100,7 @@ fn find_in(state_dir: &Path, ov_home: &Path, home: Option<&Path>) -> Vec<DataDir
 /// How many conversations `dir` has state for, and when one of them last changed.
 #[must_use]
 pub fn conversations(dir: &Path) -> (usize, Option<u64>) {
-    let states: Vec<PathBuf> = list(&dir.join("state"))
-        .into_iter()
-        .filter(|path| path.extension().is_some_and(|ext| ext == "json"))
-        .collect();
+    let states = state_files(dir);
     let last_activity_ms = states
         .iter()
         .filter_map(|path| fs::metadata(path).ok()?.modified().ok())
@@ -109,6 +108,17 @@ pub fn conversations(dir: &Path) -> (usize, Option<u64>) {
         .map(|since| u64::try_from(since.as_millis()).unwrap_or(u64::MAX))
         .max();
     (states.len(), last_activity_ms)
+}
+
+fn state_files(dir: &Path) -> Vec<PathBuf> {
+    list(&dir.join("state"))
+        .into_iter()
+        .filter(|path| path.extension().is_some_and(|ext| ext == "json"))
+        .collect()
+}
+
+fn canonical(path: &Path) -> PathBuf {
+    fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
 }
 
 fn list(dir: &Path) -> Vec<PathBuf> {
@@ -127,6 +137,11 @@ fn holds_ov_agy_data(dir: &Path) -> bool {
         || list(&dir.join("bin")).iter().any(|path| {
             path.file_name()
                 .is_some_and(|name| name.to_string_lossy().starts_with("ov-agy-v"))
+        })
+        // Other plugins keep a `state` directory too, so a few files are read to tell.
+        || state_files(dir).iter().take(5).any(|path| {
+            config::read_json_optional::<ConversationState>(path)
+                .is_some_and(|state| state.ov_session_id.starts_with("agy-"))
         })
 }
 
@@ -169,6 +184,47 @@ mod tests {
         ];
         expected.sort_by(|a, b| a.0.cmp(&b.0));
         assert_eq!(found, expected);
+    }
+
+    /// A first conversation whose recall and capture had nothing to do leaves only its state, and
+    /// the directory of a fresh install not even that.
+    #[test]
+    fn a_directory_is_known_by_its_conversation_state_and_the_active_one_by_its_path() {
+        let home = tempfile::TempDir::new().unwrap();
+        let ov_home = home.path().join(".openviking");
+        let plugin_data = |product: &str, plugin: &str| {
+            let dir = home
+                .path()
+                .join(".gemini")
+                .join(product)
+                .join("plugin_data")
+                .join(plugin);
+            fs::create_dir_all(dir.join("state")).unwrap();
+            dir
+        };
+        let fresh_cli = plugin_data("antigravity-cli", "openviking");
+        let desktop = plugin_data("antigravity", "openviking");
+        let state = crate::wire::ConversationState::new("c");
+        fs::write(
+            desktop.join("state/c.json"),
+            serde_json::to_string(&state).unwrap(),
+        )
+        .unwrap();
+        let other_plugin = plugin_data("antigravity", "swarm");
+        fs::write(other_plugin.join("state/c.json"), r#"{"agents":3}"#).unwrap();
+
+        let found: Vec<(PathBuf, Option<Host>)> = find_in(&fresh_cli, &ov_home, Some(home.path()))
+            .into_iter()
+            .map(|dir| (dir.path, dir.host))
+            .collect();
+        assert_eq!(
+            found,
+            [
+                (fresh_cli, Some(Host::Cli)),
+                (ov_home.join("agy-plugin"), None),
+                (desktop, Some(Host::Desktop)),
+            ]
+        );
     }
 
     #[test]

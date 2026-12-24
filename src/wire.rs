@@ -630,9 +630,11 @@ pub struct ConversationState {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub root_conversation_id: Option<String>,
     /// Why this conversation must not be captured; `None` for one that is. The worker and the
-    /// sweep send and commit nothing of it, and its state outlives the usual 30 days while agy
-    /// keeps the transcript, because resuming it without the mark would capture it from the
-    /// start.
+    /// sweep send and commit nothing of it, a queue replay drops what it had queued, and its
+    /// recall names no session. The state outlives the usual 30 days while agy keeps the
+    /// transcript, because resuming it without the mark would capture it from the start.
+    /// Whoever sets this holds the conversation's lock, so that no worker is halfway through
+    /// sending its turns.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub capture_off: Option<String>,
 }

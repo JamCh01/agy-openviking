@@ -381,8 +381,15 @@ async fn recall(
     }
     let request_timeout = cfg.recall_deadline(&query).min(left);
 
+    // The server creates the session a search names, to remember what it already returned, so a
+    // conversation that must not be captured names none.
+    let search_session = if existing_state.capture_off.is_some() {
+        ""
+    } else {
+        ov_session_id.as_str()
+    };
     let started = Instant::now();
-    let searched = client.recall(&query, &ov_session_id, request_timeout).await;
+    let searched = client.recall(&query, search_session, request_timeout).await;
     let latency_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
     let mut snapshot = LastRecallSnapshot {
         timestamp_ms: config::now_epoch_ms(),

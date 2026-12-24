@@ -1,5 +1,6 @@
 //! Bounded offline Write-Ahead Log (`wal/<scope>/pending.jsonl`) for failed capture requests.
 
+use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
@@ -143,6 +144,15 @@ pub fn survey_queues(data_dir: &Path) -> (Vec<ScopeQueue>, WalStats) {
     (scopes, legacy)
 }
 
+/// Whether the conversation behind an `agy-<id>` session must not be captured.
+fn capture_is_off(cfg: &ResolvedConfig, session_id: &str) -> bool {
+    session_id.strip_prefix("agy-").is_some_and(|id| {
+        config::load_conversation_state(cfg, id)
+            .capture_off
+            .is_some()
+    })
+}
+
 fn oldest_entry_ms(path: &Path) -> Option<u64> {
     let file = File::open(path).ok()?;
     BufReader::new(file)
@@ -261,6 +271,15 @@ impl WalStore {
                 Err(_) => dropped += 1,
             }
         }
+        // A conversation can be marked while its turns wait here; they must not go out any more.
+        let mut marked: HashMap<String, bool> = HashMap::new();
+        parsed_entries.retain(|entry| {
+            let off = *marked
+                .entry(entry.session_id.clone())
+                .or_insert_with(|| capture_is_off(client.config(), &entry.session_id));
+            dropped += usize::from(off);
+            !off
+        });
 
         let mut replayed = 0usize;
         let mut first_unsent_idx: Option<usize> = None;

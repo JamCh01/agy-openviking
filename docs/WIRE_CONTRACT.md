@@ -355,7 +355,7 @@ Files in the plugin data directory (`OPENVIKING_PLUGIN_DATA`, by default `~/.gem
 
 | File | Writer | Content |
 | :--- | :--- | :--- |
-| `state/<conversation>.json` | worker, hooks | Transcript cursor, uncommitted turns and bytes, pinned peer, last checkpoint, recall and usage bookkeeping. `capture_off`, when set, says why the conversation is not captured: the worker and the sweep send and commit nothing of it, and the sweep, which retires other states after 30 idle days, keeps this one while the transcript exists. |
+| `state/<conversation>.json` | worker, hooks | Transcript cursor, uncommitted turns and bytes, pinned peer, last checkpoint, recall and usage bookkeeping. `capture_off`, when set, says why the conversation is not captured: the worker and the sweep send and commit nothing of it, a queue replay drops what it had queued, recall searches without a `session_id` (the server creates the session a search names), and the sweep, which retires other states after 30 idle days, keeps this one while the transcript exists. |
 | `wal/<scope>/pending.jsonl` | worker | Offline queue for one URL/account/user/key/peer scope; entries expire after `pendingTtlDays` or `pendingMaxRetries`. |
 | `last-recall.json` | `PreInvocation` | `outcome` (`injected`, `no_relevant`, `failed`), `via` (`context`, `recall`, `find`), latency, the deadline it had (`deadline_ms`), query and injected sizes in characters, error. |
 | `last-capture.json` | worker | `turns_captured`, `turns_queued`, `turns_failed` (rejected for good), `batches`, `pending_tokens`, `commit_threshold`, `commit` (`committed`, `queued`, `failed`, `pending`), error. |
