@@ -28,14 +28,23 @@ const BATCH_LIMIT: usize = 100;
 
 /// Executes a single locked capture + WAL replay pass for `args.conversation_id`.
 pub async fn run(args: WorkerArgs) -> Result<()> {
-    let mut cfg = ResolvedConfig::load(args.cwd.as_deref());
+    let cfg = ResolvedConfig::load(args.cwd.as_deref());
+    capture(cfg, args).await.map(drop)
+}
+
+/// The same with a configuration that is already loaded. Returns what was sent, `None` when there
+/// was nothing to do.
+pub async fn capture(
+    mut cfg: ResolvedConfig,
+    args: WorkerArgs,
+) -> Result<Option<LastCaptureSnapshot>> {
     if !cfg.enabled || !cfg.auto_capture {
         cfg.log_debug(
             "worker",
             "disabled",
             json!({ "enabled": cfg.enabled, "autoCapture": cfg.auto_capture }),
         );
-        return Ok(());
+        return Ok(None);
     }
 
     let lock_path = cfg.lock_file_path(&args.conversation_id);
@@ -55,7 +64,7 @@ pub async fn run(args: WorkerArgs) -> Result<()> {
             "lock_busy",
             json!({ "conversation_id": args.conversation_id, "finalize": args.finalize }),
         );
-        return Ok(());
+        return Ok(None);
     };
 
     let initial_state = config::load_conversation_state(&cfg, &args.conversation_id);
@@ -109,7 +118,7 @@ pub async fn run(args: WorkerArgs) -> Result<()> {
             "capture_off",
             json!({ "conversation_id": args.conversation_id, "reason": reason }),
         );
-        return Ok(());
+        return Ok(None);
     }
 
     // 2. Read the finished turns past the cursor.
@@ -159,7 +168,7 @@ pub async fn run(args: WorkerArgs) -> Result<()> {
                 |state| cursor.store(state),
             )?;
         }
-        return Ok(());
+        return Ok(None);
     }
 
     // 4. Send, queueing whatever cannot be delivered now.
@@ -345,7 +354,17 @@ pub async fn run(args: WorkerArgs) -> Result<()> {
         }),
     );
 
-    Ok(())
+    Ok(Some(snapshot))
+}
+
+/// The messages a first capture of a finished conversation would send.
+pub fn first_capture(cfg: &ResolvedConfig, transcript: &Path) -> Result<Vec<OvAddMessageRequest>> {
+    let state = ConversationState::default();
+    let Some((mut delta, _)) = read_delta(transcript, &state, Some(0))? else {
+        return Ok(Vec::new());
+    };
+    mark_private(&mut delta, false, cfg.private_marker.as_deref(), &[]);
+    Ok(build_payloads(cfg, &[], &delta.turns, None))
 }
 
 /// What the redactor of a batch learns from besides the batch: the turns before `offset`, and for
@@ -720,7 +739,7 @@ async fn pending_tokens_estimate(
     pending
 }
 
-fn payload_bytes(payload: &OvAddMessageRequest) -> usize {
+pub fn payload_bytes(payload: &OvAddMessageRequest) -> usize {
     payload
         .parts
         .iter()

@@ -135,6 +135,7 @@ printf '%s\n' "$OV_KEY" | ~/.gemini/config/plugins/openviking/scripts/ov-agy set
 | `ov-agy learned [id]` | 会話の各コミットがどのメモリを追加、変更、削除したかを表示します（[リコールと抽出の確認](#リコールと抽出の確認)を参照）。 |
 | `ov-agy retry [id]` | メモリを抽出できなかったコミットを一覧表示します。`--yes` を付けると、サーバーに抽出をやり直させます。 |
 | `ov-agy forget [id]` | ある会話について OpenViking が保持している内容を表示します。`--yes` を付けると削除します（[保存済みの会話の削除](#保存済みの会話の削除)を参照）。 |
+| `ov-agy import [id]` | プラグインが一度もキャプチャしていない agy の会話を一覧表示します。`--yes` を付けると OpenViking に送ります（[以前の会話の取り込み](#以前の会話の取り込み)を参照）。 |
 | `ov-agy redact <ファイル>` | テキストを、認証情報をマスクした後の形で出力します。 |
 | `ov-agy rule-search` | タスクに適用されるチームルール（コンパイル済み）を表示します。`/ov-rule-search` スキルが使います。 |
 
@@ -178,6 +179,19 @@ agy は CLI、デスクトップアプリ、IDE ごとに別々のプラグイ�
 コミットのたびに、OpenViking は新しいメッセージからバックグラウンドでメモリを抽出します。`ov-agy learned <id>` は、会話のコミットごとに、追加、変更、削除されたメモリを示します。`--diff` を付けると、変更された行も表示します。id を省くと実行中の会話を対象にし、なければ最近の会話を一覧表示します。
 
 抽出は、サーバーが使う言語モデルが上限に達したときなどに失敗することがあります。サーバーは自分からはやり直さず、後のコミットは自分のメッセージしか処理しません。`ov-agy doctor` は直近 7 日間の失敗の件数を、`ov-agy retry` は失敗したコミットとその理由を示します。`--yes` を付けると、サーバーは古い失敗から順に 1 つずつ抽出し直します（OpenViking 0.5.4 以降）。1 つのコミットにつきモデルを数回呼び出し、数分かかります。レート制限、使い切ったクォータ、拒否されたキーのように次のコミットでも起きる失敗に当たるか、2 回続けて失敗すると、コマンドは止まります。
+
+### 以前の会話の取り込み
+
+`ov-agy import` は、プラグインを入れる前のものなど、まだ一度もキャプチャしていない agy の会話を対象にします。
+
+```bash
+~/.gemini/config/plugins/openviking/scripts/ov-agy import         # 取り込める会話を一覧表示（何も送信しない）
+~/.gemini/config/plugins/openviking/scripts/ov-agy import --yes   # 古い順に 5 件を OpenViking に送る
+```
+
+件数は `--limit N` で変えられます。`--folder DIR` を付けると、そのディレクトリとその下で行った会話だけ、`import <id> --yes` なら指定した会話だけを対象にします。会話を 1 つ送るたびに、OpenViking がメモリを抽出し終えるのを待ってから次を送ります。1 回の抽出には、モデルの呼び出しが数回と、数分の時間がかかります。抽出に失敗したときにコマンドが止まる条件は `ov-agy retry` と同じです。取り込んだ会話を後で続けると、新しい分を通常どおりキャプチャします。
+
+取り込みには、通常のキャプチャと同じく現在の設定を使います。非公開のターンは送らず、キャプチャを無効にしたディレクトリの会話は飛ばし、`redactSecrets` が有効なら先に認証情報を取り除きます。`{branch}` を含むイベントタグは付けません。当時のブランチがわからないためです。ディレクトリがもう存在しない会話（どのプロジェクトのものか判断できません）、サブエージェントの会話、直近 30 分以内に変更された会話、OpenViking にすでにある会話は取り込みません。一覧には、それぞれの件数を示します。
 
 ### スキルとサブエージェント
 
@@ -350,7 +364,7 @@ flowchart LR
 | **`PreToolUse` フック** | `sh ./scripts/ov-agy hook pre-tool` | ファイルツールが `viking://` パスを開くのを止めます。 |
 | **`Stop` フックと worker** | `sh ./scripts/ov-agy hook stop` -> `ov-agy worker` | 完了したターンをバックグラウンドで保存します。 |
 | **アイドル掃除** | `ov-agy sweep`（`SessionStart` が起動） | オフラインキューを再送し、古い状態を削除します。 |
-| **コマンド** | `scripts/ov-agy doctor` / `status` / `statusline` / `setup` / `recall` / `learned` / `retry` / `forget` / `redact` / `rule-search` | [コマンド](#コマンド)を参照。 |
+| **コマンド** | `scripts/ov-agy doctor` / `status` / `statusline` / `setup` / `recall` / `learned` / `retry` / `forget` / `import` / `redact` / `rule-search` | [コマンド](#コマンド)を参照。 |
 | **サブエージェント** | `agents/viking-navigator.md` | `viking://` のツリーをバックグラウンドで調べます。 |
 | **スキル** | `skills/*/SKILL.md` | [スキルとサブエージェント](#スキルとサブエージェント)を参照。 |
 | **常駐ルール** | `rules/openviking-context.md` | `viking://` パスの扱い方をモデルに伝えます。 |

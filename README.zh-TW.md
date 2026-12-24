@@ -135,6 +135,7 @@ printf '%s\n' "$OV_KEY" | ~/.gemini/config/plugins/openviking/scripts/ov-agy set
 | `ov-agy learned [id]` | 顯示一個對話的每次提交新增、修改、刪除了哪些記憶（見[檢查檢索與萃取](#檢查檢索與萃取)）。 |
 | `ov-agy retry [id]` | 列出沒能萃取出記憶的提交；加上 `--yes` 就讓伺服器重新萃取。 |
 | `ov-agy forget [id]` | 顯示 OpenViking 儲存了一個對話的哪些內容；加上 `--yes` 就刪除它們（見[刪除已儲存的對話](#刪除已儲存的對話)）。 |
+| `ov-agy import [id]` | 列出外掛從未擷取過的 agy 對話；加上 `--yes` 就將它們送到 OpenViking（見[匯入舊對話](#匯入舊對話)）。 |
 | `ov-agy redact <檔案>` | 輸出一段文字經過憑證遮罩後的樣子。 |
 | `ov-agy rule-search` | 列出適用於某個任務的團隊規範（編譯後的），供 `/ov-rule-search` 技能使用。 |
 
@@ -178,6 +179,19 @@ agy 的 CLI、桌面 App 和 IDE 各有一份外掛資料。`doctor` 和 `status
 每次提交之後，OpenViking 會在背景從新訊息中萃取記憶。`ov-agy learned <id>` 按提交列出一個對話新增、修改、刪除了哪些記憶；加上 `--diff` 還會顯示變更的行。不寫 id 時，它取正在進行的對話；沒有的話，就列出最近的對話。
 
 萃取可能失敗，例如伺服器使用的語言模型達到了限額。伺服器不會自己重做，之後的提交也只處理它自己的訊息。`ov-agy doctor` 統計最近 7 天的失敗次數，`ov-agy retry` 列出這些提交和失敗的原因。加上 `--yes`，伺服器就重新萃取它們，從最早失敗的開始，一次一個（需要 OpenViking 0.5.4 以上）。每個提交要呼叫幾次模型，花幾分鐘。遇到下一個提交同樣會碰到的錯誤，例如限流、額度用完或金鑰被拒絕，指令就停下；連續失敗兩次也會停下。
+
+### 匯入舊對話
+
+`ov-agy import` 處理外掛從未擷取過的 agy 對話，例如安裝外掛之前的那些：
+
+```bash
+~/.gemini/config/plugins/openviking/scripts/ov-agy import         # 列出可以匯入的對話，不送出任何內容
+~/.gemini/config/plugins/openviking/scripts/ov-agy import --yes   # 將最早的 5 個送到 OpenViking
+```
+
+`--limit N` 改變數量，`--folder DIR` 只處理在這個目錄及其子目錄中進行的對話，`import <id> --yes` 只匯入你指定的對話。每送出一個對話，指令都會等 OpenViking 萃取完它的記憶，再送出下一個。每次萃取要呼叫幾次模型，花幾分鐘；萃取失敗時，指令停下的條件與 `ov-agy retry` 相同。之後你在匯入過的對話裡繼續工作，新的內容照常擷取。
+
+匯入使用你目前的設定，與平時的擷取一樣：私密輪次不會送出，關閉擷取的目錄會略過，啟用 `redactSecrets` 時會先去除憑證。含 `{branch}` 的事件標籤不會加上，因為當時所在的分支已經無從得知。以下對話不會匯入：所在目錄已經不存在的（無法判斷屬於哪個專案）、子代理的、最近 30 分鐘內有變化的，以及 OpenViking 已經有的。清單會寫明每種各有多少個。
 
 ### 技能與子代理
 
@@ -350,7 +364,7 @@ flowchart LR
 | **`PreToolUse` 掛鉤** | `sh ./scripts/ov-agy hook pre-tool` | 阻止檔案工具開啟 `viking://` 路徑。 |
 | **`Stop` 掛鉤與 worker** | `sh ./scripts/ov-agy hook stop` -> `ov-agy worker` | 在背景儲存已完成的輪次。 |
 | **閒置補掃** | `ov-agy sweep`（由 `SessionStart` 啟動） | 重播離線佇列，清除舊狀態。 |
-| **指令** | `scripts/ov-agy doctor` / `status` / `statusline` / `setup` / `recall` / `learned` / `retry` / `forget` / `redact` / `rule-search` | 見[指令](#指令)。 |
+| **指令** | `scripts/ov-agy doctor` / `status` / `statusline` / `setup` / `recall` / `learned` / `retry` / `forget` / `import` / `redact` / `rule-search` | 見[指令](#指令)。 |
 | **子代理** | `agents/viking-navigator.md` | 在背景查閱 `viking://` 目錄樹。 |
 | **技能** | `skills/*/SKILL.md` | 見[技能與子代理](#技能與子代理)。 |
 | **常駐規則** | `rules/openviking-context.md` | 告訴模型如何使用 `viking://` 路徑。 |

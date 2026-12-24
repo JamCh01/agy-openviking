@@ -1,0 +1,13 @@
+# `ov-agy import` only reads one table of a SQLite file. Without the parts it does not need, and
+# compiled for size (see Cargo.toml), the library adds half as much to the binary.
+[env]
+LIBSQLITE3_FLAGS = """
+-USQLITE_ENABLE_API_ARMOR \
+-USQLITE_ENABLE_COLUMN_METADATA \
+-USQLITE_ENABLE_DBSTAT_VTAB \
+-USQLITE_ENABLE_FTS3 \
+-USQLITE_ENABLE_FTS3_PARENTHESIS \
+-USQLITE_ENABLE_FTS5 \
+-USQLITE_ENABLE_RTREE \
+-USQLITE_ENABLE_STAT4 \
+-USQLITE_SOUNDEX"""

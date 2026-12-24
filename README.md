@@ -135,6 +135,7 @@ printf '%s\n' "$OV_KEY" | ~/.gemini/config/plugins/openviking/scripts/ov-agy set
 | `ov-agy learned [id]` | Shows which memories each commit of a conversation added, changed or deleted (see [Checking Recall and Extraction](#checking-recall-and-extraction)). |
 | `ov-agy retry [id]` | Lists the commits whose memories could not be extracted and, with `--yes`, has the server extract them again. |
 | `ov-agy forget [id]` | Shows what OpenViking keeps of a conversation and, with `--yes`, deletes it (see [Deleting a Saved Conversation](#deleting-a-saved-conversation)). |
+| `ov-agy import [id]` | Lists the agy conversations that the plugin has never captured and, with `--yes`, sends them to OpenViking (see [Importing Old Conversations](#importing-old-conversations)). |
 | `ov-agy redact <file>` | Prints a text as credential redaction would send it. |
 | `ov-agy rule-search` | Prints the compiled team Rules that apply to a task, for the `/ov-rule-search` skill. |
 
@@ -178,6 +179,19 @@ The text report exits 1 when a check fails. `--json` exits 0 and carries `ok`.
 After each commit, OpenViking extracts memories from the new messages in the background. `ov-agy learned <id>` shows which memories each commit of a conversation added, changed and deleted; `--diff` adds the changed lines. Without an id it takes the running conversation, or lists the recent ones.
 
 An extraction can fail, for example when the language model behind the server has reached a limit. The server does not repeat it, and a later commit covers only its own messages. `ov-agy doctor` counts the failures of the last 7 days, and `ov-agy retry` lists them with the reasons. With `--yes` the server extracts those commits again, the oldest failure first and one at a time (OpenViking 0.5.4+). Each one takes several model calls and some minutes. The command stops at a failure that the next commit would run into as well, such as a rate limit, a used-up quota or a refused key, and after two failures in a row.
+
+### Importing Old Conversations
+
+`ov-agy import` is for conversations of agy that the plugin has never captured, such as those from before you installed it:
+
+```bash
+~/.gemini/config/plugins/openviking/scripts/ov-agy import         # lists what can be imported, sends nothing
+~/.gemini/config/plugins/openviking/scripts/ov-agy import --yes   # sends the five oldest to OpenViking
+```
+
+`--limit N` changes the number, `--folder DIR` takes only the conversations that ran in that directory or below it, and `import <id> --yes` takes the ones you name. After each conversation the command waits until OpenViking has extracted its memories, then sends the next one. An extraction takes several model calls and some minutes, and a failure stops the command in the same cases as `ov-agy retry`. What you do later in an imported conversation is captured as usual.
+
+Your current settings apply, as for any capture: private turns are not sent, directories where capture is off are skipped, and with `redactSecrets` on, credentials are removed first. Event tags that contain `{branch}` are left out, because the branch of that time is not known. These conversations are not imported: those whose directory no longer exists (their project cannot be determined), those of subagents, those that changed in the last 30 minutes, and those that OpenViking already has. The list says how many there are of each kind.
 
 ### Skills and Subagent
 
@@ -350,7 +364,7 @@ flowchart LR
 | **`PreToolUse` Hook** | `sh ./scripts/ov-agy hook pre-tool` | Stops file tools from opening `viking://` paths. |
 | **`Stop` Hook & Worker** | `sh ./scripts/ov-agy hook stop` -> `ov-agy worker` | Saves finished turns in the background. |
 | **Idle Sweep** | `ov-agy sweep` (started by `SessionStart`) | Replays offline queues and retires old state. |
-| **Commands** | `scripts/ov-agy doctor` / `status` / `statusline` / `setup` / `recall` / `learned` / `retry` / `forget` / `redact` / `rule-search` | See [Commands](#commands). |
+| **Commands** | `scripts/ov-agy doctor` / `status` / `statusline` / `setup` / `recall` / `learned` / `retry` / `forget` / `import` / `redact` / `rule-search` | See [Commands](#commands). |
 | **Subagent** | `agents/viking-navigator.md` | Explores `viking://` trees in the background. |
 | **Skills** | `skills/*/SKILL.md` | See [Skills and Subagent](#skills-and-subagent). |
 | **Always-On Rule** | `rules/openviking-context.md` | Tells the model how to work with `viking://` paths. |

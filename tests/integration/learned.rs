@@ -35,6 +35,20 @@ pub(super) struct Store {
     tasks: Mutex<Vec<String>>,
     /// When a retry of a session last worked. A server holds the session a moment longer.
     ended: Mutex<BTreeMap<String, Instant>>,
+    /// How the extraction of each commit of a session ends. It works for the others.
+    ends: Mutex<BTreeMap<String, Vec<End>>>,
+    /// What happens on this machine when a request starts like this.
+    meanwhile: Mutex<Vec<(String, Meanwhile)>>,
+}
+
+type Meanwhile = Box<dyn FnOnce() + Send>;
+
+/// How the extraction of a commit ends.
+#[derive(Clone, Copy)]
+pub(super) enum End {
+    Extracted,
+    Failed(&'static str),
+    Never,
 }
 
 /// What comes of the retry of an archive.
@@ -50,6 +64,10 @@ pub(super) enum Retry {
 /// A session. Its first archive is `archive_001`.
 #[derive(Clone, Default)]
 struct Session {
+    /// The messages it was sent.
+    messages: Vec<Value>,
+    /// Whether it was committed here, so that the extraction of its archives goes on.
+    is_committed: bool,
     pending_tokens: u64,
     /// Commits the server counts but has no archive for.
     lost_commits: usize,
@@ -171,20 +189,27 @@ impl Session {
 }
 
 impl Store {
-    /// The answer to a request; `None` when it gets none.
+    /// The answer to a request, which names `peer` when it is for one; `None` when it gets none.
     fn reply(
         &self,
         method: &Method,
         path: &str,
         params: &HashMap<String, String>,
         body: &str,
+        peer: Option<&str>,
     ) -> Option<Response> {
         let address = params.get("uri").map_or("", String::as_str);
         let below = address.strip_prefix("viking://~/sessions/").unwrap_or("");
         let (id, file) = below.split_once("/history").unwrap_or((below, ""));
-        let request = format!("{method} {path} {id}{file}{body}");
+        let peer = peer.map_or_else(String::new, |peer| format!(" as {peer}"));
+        let request = format!("{method} {path} {id}{file}");
+        let request = format!("{}{peer} {body}", request.trim_end());
         let request = request.trim_end().to_string();
         self.requests.lock().unwrap().push(request.clone());
+        let mut meanwhile = self.meanwhile.lock().unwrap();
+        let now = meanwhile.extract_if(.., |(start, _)| request.starts_with(start.as_str()));
+        now.for_each(|(_, happens)| happens());
+        drop(meanwhile);
 
         let unanswered = self.unanswered.lock().unwrap().clone();
         if unanswered.iter().any(|start| request.starts_with(start)) {
@@ -193,7 +218,12 @@ impl Store {
         let refused = self.refused.lock().unwrap().clone();
         if let Some((_, status)) = refused.iter().find(|(start, _)| request.starts_with(start)) {
             let message = "disk on fire\n  ov-agy forget other --yes";
-            return Some(refusal(*status, "INTERNAL", message));
+            let code = if *status == 404 {
+                "NOT_FOUND"
+            } else {
+                "INTERNAL"
+            };
+            return Some(refusal(*status, code, message));
         }
         let mut sessions = self.sessions.lock().unwrap();
         let missing = || refusal(404, "NOT_FOUND", "not found");
@@ -206,14 +236,45 @@ impl Store {
                     "pending_tokens": session.pending_tokens,
                 }))
             }),
+            ("GET", ["fs", "tree"]) if address == "viking://~/sessions" => {
+                assert_eq!(params["level_limit"], "1");
+                let entry = |name: &String| json!({"rel_path": name, "isDir": true});
+                ok(&sessions.keys().map(entry).collect())
+            }
             ("GET", ["fs", "tree"]) => {
-                let session = sessions.get(id);
+                let session = sessions.get_mut(id);
                 let committed = session.filter(|session| !session.archives.is_empty());
-                committed.map_or_else(missing, |session| ok(&json!(session.tree(params))))
+                committed.map_or_else(missing, |session| {
+                    let answer = ok(&json!(session.tree(params)));
+                    self.go_on(id, session);
+                    answer
+                })
             }
             ("GET", ["content", "read"]) => {
                 let text = sessions.get_mut(id).and_then(|session| session.file(file));
                 text.map_or_else(missing, |text| ok(&json!(text)))
+            }
+            ("POST", ["sessions", id, "messages", rest @ ..]) => {
+                let mut body: Value = serde_json::from_str(body).unwrap();
+                let messages = match rest {
+                    ["batch"] => serde_json::from_value(body["messages"].take()).unwrap(),
+                    _ => vec![body],
+                };
+                let session = sessions.entry((*id).to_string()).or_default();
+                let added = messages.len();
+                session.messages.extend(messages);
+                session.pending_tokens += 100;
+                ok(&json!({"added": added}))
+            }
+            ("PATCH", ["sessions", _, "config"]) => ok(&json!({})),
+            ("POST", ["sessions", id, "commit"]) => {
+                let session = sessions.get_mut(*id).unwrap();
+                session.is_committed = true;
+                session.pending_tokens = 0;
+                session.archives.push(Archive::running(0));
+                let name = format!("archive_{:03}", session.archives.len());
+                let archive = format!("viking://user/alice/sessions/{id}/history/{name}");
+                ok(&json!({"status": "accepted", "archived": true, "archive_uri": archive}))
             }
             ("POST", ["sessions", id, "archives", archive, "retry"]) => {
                 let found = sessions.get_mut(*id).and_then(|s| s.archive(archive));
@@ -228,6 +289,24 @@ impl Store {
             }
             _ => missing(),
         })
+    }
+
+    /// Each question about a session ends the extraction of one more commit, the last one first.
+    fn go_on(&self, id: &str, session: &mut Session) {
+        let is_running = |Archive(files): &Archive| {
+            !files.contains_key(".done") && !files.contains_key(".failed.json")
+        };
+        let running = session.archives.iter().rposition(is_running);
+        let Some(at) = running.filter(|_| session.is_committed) else {
+            return;
+        };
+        let ends = self.ends.lock().unwrap();
+        let end = ends.get(id).and_then(|ends| ends.get(at)).copied();
+        session.archives[at] = match end.unwrap_or(End::Extracted) {
+            End::Extracted => Archive::extracted(0, &two_new_memories()),
+            End::Failed(error) => Archive::failed(0, error),
+            End::Never => return,
+        };
     }
 
     /// Extracts an archive again, for whoever knows the hash of its messages.
@@ -271,8 +350,7 @@ impl Store {
             return refusal(u16::try_from(status).unwrap(), "INTERNAL", "disk on fire");
         }
         if answer == task_completed() {
-            let adds = [["events/a.md", "A."], ["events/b.md", "B."]];
-            let record = record(&adds, &[["entities/shop.md", "Rust.", "Zig."]], &[]);
+            let record = two_new_memories();
             files.remove(".failed.json");
             files.insert("memory_diff.json".into(), (record.to_string(), now_ms()));
             files.insert(".done".into(), ("{}".into(), now_ms()));
@@ -303,10 +381,42 @@ impl Store {
         retries.insert(place.to_string(), retry);
     }
 
+    /// Settles how the extraction of each commit of a session ends.
+    pub(super) fn on_commit(&self, session: &str, ends: &[End]) {
+        let mut all = self.ends.lock().unwrap();
+        all.insert(session.to_string(), ends.to_vec());
+    }
+
+    /// It answers all requests again.
+    pub(super) fn recover(&self) {
+        self.refused.lock().unwrap().clear();
+        self.unanswered.lock().unwrap().clear();
+    }
+
+    /// Settles what happens on this machine when a request that starts like this arrives.
+    pub(super) fn meanwhile(&self, start: &str, happens: impl FnOnce() + Send + 'static) {
+        let mut meanwhile = self.meanwhile.lock().unwrap();
+        meanwhile.push((start.to_string(), Box::new(happens)));
+    }
+
+    /// The messages a session was sent.
+    pub(super) fn messages(&self, session: &str) -> Vec<Value> {
+        let sessions = self.sessions.lock().unwrap();
+        sessions
+            .get(session)
+            .map_or_else(Vec::new, |session| session.messages.clone())
+    }
+
     /// The requests since the last call.
     pub(super) fn take_requests(&self) -> Vec<String> {
         std::mem::take(&mut *self.requests.lock().unwrap())
     }
+}
+
+/// The record of an extraction that added two memories and changed one.
+fn two_new_memories() -> Value {
+    let adds = [["events/a.md", "A."], ["events/b.md", "B."]];
+    record(&adds, &[["entities/shop.md", "Rust.", "Zig."]], &[])
 }
 
 /// What a server says about a task that has worked.
@@ -357,10 +467,13 @@ impl Setup {
             "/store/api/v1/{*path}",
             any(
                 move |method: Method,
+                      headers: HeaderMap,
                       AxumPath(path): AxumPath<String>,
                       Query(params): Query<HashMap<String, String>>,
                       body: String| async move {
-                    match shared.reply(&method, &path, &params, &body) {
+                    let peer = headers.get("x-openviking-actor-peer");
+                    let peer = peer.map(|value| value.to_str().unwrap());
+                    match shared.reply(&method, &path, &params, &body, peer) {
                         Some(answer) => answer,
                         None => std::future::pending().await,
                     }
@@ -418,7 +531,8 @@ impl Setup {
                 if path.is_dir() {
                     dirs.push(path);
                 } else {
-                    found.insert(path.clone(), fs::read_to_string(path).unwrap());
+                    let text = fs::read(&path).unwrap();
+                    found.insert(path, String::from_utf8_lossy(&text).into_owned());
                 }
             }
         }
@@ -470,6 +584,7 @@ async fn every_commit_is_shown_with_what_it_did() {
             // Not a record.
             Archive::without_record(ended(4)).with("memory_diff.json", "{}", ended(4)),
         ],
+        ..Session::default()
     };
     // A record can appear before the extraction ends.
     let unfinished = record(&[["events/early.md", "Early."]], &[], &[]).to_string();

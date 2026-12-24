@@ -5,7 +5,7 @@
 
 use std::collections::HashSet;
 use std::num::NonZeroUsize;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use futures_util::stream::{self, StreamExt};
 use tokio::time::sleep;
@@ -20,12 +20,6 @@ use crate::data_dirs;
 use crate::doctor::describe_age;
 use crate::learned;
 use crate::output::{self, line, plain, plural, program, MAX_ADDRESSES};
-
-/// How long it waits for the end of one extraction. They usually take minutes.
-const PATIENCE: Duration = Duration::from_mins(30);
-
-/// How long the questions about it may fail.
-const SILENCE: Duration = Duration::from_mins(2);
 
 /// What the server needs after an extraction before it takes on the next one of a session.
 const PAUSE: Duration = Duration::from_secs(1);
@@ -244,14 +238,8 @@ impl Selection {
                     row(commit, &format!("failed again: {cause}"));
                     tally.failed += 1;
                     in_a_row += 1;
-                    if !matches!(cause, Cause::OutputLimit | Cause::Other(_)) {
-                        go_on = "It stopped because the next one would fail for the same reason. \
-                                 When that is solved, go on with the rest:";
-                        break;
-                    }
-                    if in_a_row == 2 {
-                        go_on = "It stopped after two failures in a row. When that is solved, go \
-                                 on with the rest:";
+                    if let Some(why) = cause.stops(in_a_row) {
+                        go_on = why;
                         break;
                     }
                 }
@@ -307,16 +295,13 @@ impl Tally {
 
     /// `2 extracted, 1 left.`
     fn counts(&self, left: usize) -> String {
-        let counts = [
+        output::counts(&[
             (self.extracted, "extracted"),
             (self.failed, "failed again"),
             (self.unfinished, "not finished"),
             (self.skipped, "skipped"),
             (left, "left"),
-        ];
-        let counts = counts.iter().filter(|(n, _)| *n > 0);
-        let counts: Vec<String> = counts.map(|(n, what)| format!("{n} {what}")).collect();
-        format!("{}.", counts.join(", "))
+        ])
     }
 }
 
@@ -406,31 +391,19 @@ async fn attempt(client: &OvClient, commit: &Commit) -> Attempt {
 
 /// Waits for the end of the task that extracts a commit again.
 async fn wait_for(client: &OvClient, commit: &Commit, task: &str) -> Attempt {
-    let start = Instant::now();
-    let mut answered = start;
-    loop {
-        let is_new = start.elapsed() < wait(Duration::from_secs(5));
-        sleep(wait(Duration::from_secs(if is_new { 1 } else { 5 }))).await;
-        match client.task(task).await {
-            Ok(task) => match task.status.as_str() {
-                "completed" => return Attempt::Extracted(result(client, commit).await),
-                "failed" => return Attempt::Failed(Cause::of(&task.error.unwrap_or_default())),
-                "cancelled" => return Attempt::Failed(Cause::Other("cancelled".to_string())),
-                _ => answered = Instant::now(),
-            },
-            Err(err) if answered.elapsed() > wait(SILENCE) => {
-                return Attempt::Unfinished(format!(
-                    "the server has not said for 2 minutes how far it is, and may go on with it: \
-                     {}",
-                    reason(&err)
-                ));
-            }
-            Err(_) => {}
-        }
-        if start.elapsed() > wait(PATIENCE) {
-            let why = "not finished after 30 minutes; the server goes on with it";
-            return Attempt::Unfinished(why.to_string());
-        }
+    let end = archives::end_of(async || {
+        let task = client.task(task).await.map_err(|err| reason(&err))?;
+        Ok(match task.status.as_str() {
+            "completed" => Some(Ok(())),
+            "failed" => Some(Err(Cause::of(&task.error.unwrap_or_default()))),
+            "cancelled" => Some(Err(Cause::Other("cancelled".to_string()))),
+            _ => None,
+        })
+    });
+    match end.await {
+        Ok(Ok(())) => Attempt::Extracted(result(client, commit).await),
+        Ok(Err(cause)) => Attempt::Failed(cause),
+        Err(why) => Attempt::Unfinished(why),
     }
 }
 

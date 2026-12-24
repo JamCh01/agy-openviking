@@ -190,6 +190,8 @@ pub struct ResolvedConfig {
     /// `key=value` tags the server puts on the event memories it extracts from a session
     /// (`eventTags`), with `{branch}` replaced by the branch checked out in this workspace.
     pub event_tags: Vec<String>,
+    /// Those that do not name the branch, for a conversation that ran on one nobody knows.
+    pub event_tags_without_branch: Vec<String>,
     /// Search for notes on a failed command before the next model call. Off unless
     /// `recallOnError` (personal settings) or `OPENVIKING_RECALL_ON_ERROR` turns it on.
     pub recall_on_error: bool,
@@ -917,6 +919,7 @@ impl ResolvedConfig {
             .or_else(|| ws_nested_list(&ws_layers, &["capture", "event_tags"]))
             .or_else(|| layer_list(&layers, &["eventTags"]))
             .unwrap_or_default();
+        let event_tags_without_branch = resolve_event_tags(&event_tags, || None, &mut Vec::new());
         let event_tags = resolve_event_tags(
             &event_tags,
             || git_peer::current_branch(&git_peer_res.as_ref()?.git_dir),
@@ -1012,6 +1015,7 @@ impl ResolvedConfig {
             redact_secrets,
             private_marker,
             event_tags,
+            event_tags_without_branch,
             recall_on_error,
             resource_index,
             skill_experience,

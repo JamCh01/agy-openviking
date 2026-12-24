@@ -84,6 +84,14 @@ pub fn plural(n: usize, one: &str, many: &str) -> String {
     format!("{n} {}", if n == 1 { one } else { many })
 }
 
+/// `2 extracted, 1 left.`, without what there is none of.
+#[must_use]
+pub fn counts(counts: &[(usize, &str)]) -> String {
+    let counts = counts.iter().filter(|(n, _)| *n > 0);
+    let counts: Vec<String> = counts.map(|(n, what)| format!("{n} {what}")).collect();
+    format!("{}.", counts.join(", "))
+}
+
 /// Some names in one line, a long list with the number left out.
 #[must_use]
 pub fn listed(names: &[String]) -> String {
@@ -119,7 +127,9 @@ pub fn program() -> String {
     )
 }
 
-fn shell_quoted(text: &str) -> String {
+/// `text` as one word for a shell.
+#[must_use]
+pub fn shell_quoted(text: &str) -> String {
     let safe = |c: char| c.is_ascii_alphanumeric() || matches!(c, '/' | '.' | '_' | '-');
     if !text.is_empty() && text.chars().all(safe) {
         return text.to_string();

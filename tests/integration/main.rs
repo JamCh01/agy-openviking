@@ -30,6 +30,7 @@ mod capture_off;
 mod event_tags;
 mod forget;
 mod host;
+mod import;
 mod known_credentials;
 mod late_transcript;
 mod learned;
@@ -594,7 +595,8 @@ async fn handle_mcp_delete(
     StatusCode::NO_CONTENT
 }
 
-fn run_hook_cmd(args: &[&str], stdin_json: &str, envs: &[(&str, &str)]) -> CommandOutput {
+/// This binary with `envs`, and without what the environment of the test run says.
+fn ov_agy_cmd(args: &[&str], envs: &[(&str, &str)]) -> Command {
     let mut cmd = Command::new(ov_agy_bin());
     cmd.args(args)
         .stdin(Stdio::piped())
@@ -628,8 +630,13 @@ fn run_hook_cmd(args: &[&str], stdin_json: &str, envs: &[(&str, &str)]) -> Comma
     for (key, value) in envs {
         cmd.env(key, value);
     }
+    cmd
+}
 
-    let mut child = cmd.spawn().expect("ov-agy binary must spawn");
+fn run_hook_cmd(args: &[&str], stdin_json: &str, envs: &[(&str, &str)]) -> CommandOutput {
+    let mut child = ov_agy_cmd(args, envs)
+        .spawn()
+        .expect("ov-agy binary must spawn");
     if let Some(mut stdin) = child.stdin.take() {
         stdin
             .write_all(stdin_json.as_bytes())

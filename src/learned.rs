@@ -138,7 +138,8 @@ fn below(indent: usize, text: &str) {
 }
 
 /// How a commit ended, in one line.
-fn ending(archive: &Archive, cause: Option<&Cause>) -> String {
+#[must_use]
+pub fn ending(archive: &Archive, cause: Option<&Cause>) -> String {
     match archive.outcome {
         Outcome::Running => "still running".to_string(),
         Outcome::Extracted => match &archive.record {

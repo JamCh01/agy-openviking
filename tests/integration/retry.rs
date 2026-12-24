@@ -8,12 +8,13 @@ use super::learned::{
 use super::*;
 
 const TIMEOUT: &str = "Request timed out.";
-const TOO_LONG: &str = "Memory extraction aborted: Response was cut off by the output-token \
+pub(super) const TOO_LONG: &str =
+    "Memory extraction aborted: Response was cut off by the output-token \
                         budget (finish_reason='length', output cap=32768 tokens)";
 const NO_JSON: &str = "Memory extraction aborted: the answer is no JSON";
 
 /// By how much a debug build shortens every waiting time. A release build ignores it.
-const HURRY: &str = "OV_AGY_TEST_HURRY";
+pub(super) const HURRY: &str = "OV_AGY_TEST_HURRY";
 
 /// An age that stays `n` full days however long a test takes.
 fn days(n: u64) -> u64 {
@@ -21,7 +22,7 @@ fn days(n: u64) -> u64 {
 }
 
 /// Each line with single spaces, so that a test need not count those of the layout.
-fn squeezed(text: &str) -> String {
+pub(super) fn squeezed(text: &str) -> String {
     let words = |line: &str| line.split_whitespace().collect::<Vec<_>>().join(" ");
     text.lines().map(|line| words(line) + "\n").collect()
 }
