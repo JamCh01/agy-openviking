@@ -26,9 +26,16 @@ that section as the GitHub release notes.
   looking for one.
 - The README says which agy versions fail a tool call whose `PreToolUse` hook times out:
   the CLI before 1.5.25 and the desktop app before 2.39.0, not every version.
-- `OPENVIKING_RECALL_COMPRESS_MAX_BULLETS` is limited to 20, the most OpenViking accepts. The
-  plugin allowed 50, and with rewriting on, the server rejected every search that asked for
-  more than 20 bullets.
+- `OPENVIKING_RECALL_COMPRESS_MAX_BULLETS` is limited to 20, the most OpenViking accepts.
+  The plugin allowed 50, and with rewriting on, the server rejected every search that asked
+  for more than 20 bullets.
+- The MCP proxy uses the workspace that agy names even when the answer takes longer than
+  2 s. It dropped a late answer and kept the personal configuration until the next workspace
+  change.
+- With a server that keeps MCP sessions (OpenViking before 0.4.14, or a gateway), a failed
+  reconnect no longer costs the OpenViking tools. After a workspace change it ended the MCP
+  proxy, and after an expired session every later request failed. The next request now
+  tries again.
 
 ## [0.4.1] - 2026-12-23
 

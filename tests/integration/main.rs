@@ -27,6 +27,7 @@ use tokio::task::{self, JoinHandle};
 use tokio::time::Instant;
 
 mod capture_off;
+mod mcp_workspace;
 
 fn ov_agy_bin() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_ov-agy"))
