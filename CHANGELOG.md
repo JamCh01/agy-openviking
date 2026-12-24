@@ -57,6 +57,14 @@ that section as the GitHub release notes.
 - `ov-agy learned <id>` shows for each commit of a conversation which memories OpenViking
   added, changed and deleted, or why it could not extract any. `--diff` adds the changed
   lines. Without an id it takes the running conversation or lists the recent ones.
+- `ov-agy doctor` has a section on memory extraction: how many commits of the last 7 days
+  OpenViking extracted memories from, how many failed and why. `extraction` in the JSON
+  report has the same numbers.
+- `ov-agy retry` lists the commits whose memories could not be extracted. OpenViking never
+  repeats a failed extraction by itself. With `--yes` it extracts them again, the oldest
+  failure first and one at a time, and the command says what came of each (OpenViking 0.5.4
+  or later). It stops at a rate limit, a used-up quota or anything else that the next commit
+  would run into as well, and after two failures in a row.
 - `ov-bench quality` asks each plugin the questions of a file and compares which of the
   expected memories recall injects, at which place in the list and in what time. With
   `--env` it compares two sets of recall settings of one build. It searches a real server

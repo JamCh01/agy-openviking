@@ -15,6 +15,7 @@ mod output;
 mod recall_preview;
 mod redact;
 mod redact_preview;
+mod retry;
 mod rule_search;
 mod setup;
 mod startup;
@@ -93,6 +94,7 @@ fn main() {
         Command::Forget(args) => exit_with("forget", forget::run(args)),
         Command::Recall(args) => exit_with("recall", recall_preview::run(args)),
         Command::Learned(args) => exit_with("learned", learned::run(args)),
+        Command::Retry(args) => exit_with("retry", retry::run(args)),
     }
 }
 

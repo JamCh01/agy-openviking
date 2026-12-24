@@ -278,6 +278,7 @@ This document locks the verified public HTTP REST, MCP Streamable HTTP, configur
   | `.failed.json` | that it is there without a `.done`, and its time: the extraction failed. `error` says why; `stage`, `failed_at` and `skipped` are not read |
   | `messages.jsonl` | its time, for an extraction that still runs. Never its text |
   | `memory_diff.json` | what the extraction did to memories (§2.6). A commit that failed can have one too, with what was done before |
+  | `.meta.json` | only by `ov-agy retry`: `phase1.messages_sha256`, the SHA-256 of `messages.jsonl` (§2.8) |
 
 - **Times** are the `modTime` of an entry in the listing, such as `2026-12-22T08:55:34Z`. The server passes on what its storage says, so a fraction of a second and another offset are read as well. Without a time that can be read the output has `?`.
 - **Changes**: a commit in several batches lists the changes of each batch in turn, so a memory can be in a record several times. It counts once: as added when it is in `adds`, else as changed, from the first `before` to the last `after`. One that is also in `deletes` counts there as well, because a record does not say what came last. `--diff` compares the two texts line by line, without blank lines and whitespace at the end of a line, and does not show that a line has moved. When the record lacks one of the texts, as for an update that only adds links, it says so.
@@ -294,6 +295,33 @@ This document locks the verified public HTTP REST, MCP Streamable HTTP, configur
   | `no connection to the model` | `connection`, `connect error` |
 
   An HTTP code comes before the words, and of several codes the first one counts. Digits that belong to a longer number or a name are no code. Any other error is shown with its first 160 characters, with `…` for what looks like the address of a server.
+
+### 2.8 Failed Extractions (`ov-agy doctor`, `ov-agy retry`)
+When the extraction of a commit has failed, the server does not try it again by itself, and a later commit covers only its own messages. So it stays failed until somebody has it retried.
+
+- **Which commits count**: `doctor` and `retry` go by the same rule. They take the conversations whose state on this machine changed in the last 7 days (`retry --days N`), list the archives of each with one request (§2.7), and count the commits whose `.done` or `.failed.json` is from these days; one that still runs counts by its `messages.jsonl`. When the time of an ended one is missing, its conversation is one they could not look at. Conversations with a `capture_off` in any data directory, and their subagents, are left out: they are forgotten or private. A session the server does not have has no commits. After a 401, a 403 or no answer no other conversation is asked about.
+  - `doctor` takes the data directories its report is about, the 50 most recent conversations, and the errors of the 20 newest failed commits. It sends only `GET` requests, at most 8 at once, has 10 s for the listings and 15 s for everything, and says how many conversations it could look at. The errors it could not read are counted.
+  - `retry` takes every data directory, without these limits. With an id it takes that conversation and its subagents, and all of their failed commits.
+- **Request**: `POST /api/v1/sessions/{session_id}/archives/{archive_id}/retry`, without a peer:
+  ```json
+  {"expected_messages_sha256": "<64 lowercase hex digits>"}
+  ```
+  The hash is the one in the archive's `.meta.json`, and the server refuses the retry when its messages have another one. An archive without it, as older servers wrote them, is skipped. The request model also has `allow_ownerless_ready` and `allow_cancelled_failure`, for archives that somebody has looked at; they are never sent. The session, the archive and the hash are all that leaves the machine.
+- **Replies**, `status` and `reason` being those in `result`:
+
+  | Reply | What `retry` does |
+  | :--- | :--- |
+  | `accepted` with a `task_id` | waits for the end of that task |
+  | `skipped`, `already_covered` | goes on with the next commit |
+  | `skipped`, `archive_owned` or `session_busy` | the server is working on the session, so its other commits are skipped as well |
+  | 412 | shows the server's reason, such as `Archive has no messages`, and goes on |
+  | 404 with the code `NOT_FOUND` | the archive is gone; goes on |
+  | 404 with that code and the message `Not Found`, any other 404, 405 | the server has no such endpoint, which came with OpenViking 0.5.4; stops |
+  | anything else, or none | stops. The server may have started it, so the request is not sent again |
+
+- **Task**: `GET /api/v1/tasks/{task_id}` once a second for 5 s, then every 5 s, until `status` is `completed`, `failed` or `cancelled`; `error` says why (§2.7). Afterwards the archive's `memory_diff.json` tells what was added and changed. The old `.failed.json` stays until the server starts, so it says nothing about the retry. When every question has failed for 2 minutes, or the task has not ended after 30, the command stops waiting. The server goes on with it, so nothing else is started.
+- **Order**: the oldest failure first, one at a time, each at most once in a run, with 1 s between two because the server holds a session a moment longer than its task. `--limit N` counts the retries that were started. It stops at the first failure that the next commit would run into as well, which is every kind but `model output limit` and errors without a name of their own, and after two failures in a row.
+- These are the rules of the OpenViking 0.5.10 sources (`server/routers/sessions.py`, `server/routers/tasks.py`, `session/session.py`). No retry has been tried on a live server.
 
 ---
 
@@ -496,7 +524,7 @@ Files in the plugin data directory (`OPENVIKING_PLUGIN_DATA`, by default `~/.gem
 
 Commands that read them:
 
-- `ov-agy doctor [--json] [--offline] [--timeout-ms N] [--cwd DIR] [--host cli|desktop|ide|all]`: sections of `ok`/`info`/`warn`/`fail` findings, each problem with a `fix`. The human report exits 1 when any finding fails; `--json` exits 0 and carries `ok`, `sections`, and the flat fields (`health_ok`, `server_user`, `server_role`, `server_ready`, `mcp_status_code`, `mcp_tool_count`, `data_dirs`, `warnings`, ...). An entry of `data_dirs` names the agy product it belongs to in `host` (`cli`, `desktop` or `ide`); the `active` one is the directory that `state_dir`, the `pending_wal_*` fields and the recent activity are about. `--host all` gives each directory an activity section of its own, titled with the product, and closes with one on all of them; the flat fields are about the first.
+- `ov-agy doctor [--json] [--offline] [--timeout-ms N] [--cwd DIR] [--host cli|desktop|ide|all]`: sections of `ok`/`info`/`warn`/`fail` findings, each problem with a `fix`. The human report exits 1 when any finding fails; `--json` exits 0 and carries `ok`, `sections`, and the flat fields (`health_ok`, `server_user`, `server_role`, `server_ready`, `mcp_status_code`, `mcp_tool_count`, `data_dirs`, `warnings`, ...). An entry of `data_dirs` names the agy product it belongs to in `host` (`cli`, `desktop` or `ide`); the `active` one is the directory that `state_dir`, the `pending_wal_*` fields and the recent activity are about. `--host all` gives each directory an activity section of its own, titled with the product, and closes with one on all of them; the flat fields are about the first. `extraction` says what came of the commits of the last 7 days (§2.8) in `days`, `conversations`, `conversations_checked`, `extracted`, `failed`, `running`, `reasons` (`reason`, `commits`, and for `other` an `example`), `last_extracted_ms` and `failing_since_ms`; it is `null` with `--offline` and when the server cannot be used.
 - `ov-agy status [--json] [--offline] [--cwd DIR] [--host cli|desktop|ide|all]`: one screen with the server, identity, toggles, event tags (when there are any), and the last injection, recall and capture. JSON names the product of `data_dir` in `host`, `null` outside agy. `--host all` prints one block per directory after a single server check, as JSON `{"hosts": [...]}`. Exits 0.
 - `ov-agy statusline`: one line for agy's status bar (§5.5).
 - `ov-agy forget [ID] [--yes] [--memories]`: what this machine and the server keep of one conversation and its subagents, and with `--yes` its deletion (§2.6). It knows the subagents by their state on this machine. `ID` is the conversation id or `agy-<id>`; without it the command takes `ANTIGRAVITY_CONVERSATION_ID`, else it lists the 10 most recent conversations of each data directory. Without `--yes`, which needs the id on the command line, it sends only `GET` requests and writes nothing. With it, in this order:
@@ -507,6 +535,7 @@ Commands that read them:
 
   A lock that stays busy, a commit whose extraction still runs or a server without the session stops it before anything is deleted on the server. Exits 0 when every step worked, 1 when one failed or nothing was found, and 2 for a wrong id or `--yes` without one. What is done stays done, and the same command finishes the rest.
 - `ov-agy learned [ID] [--diff]`: what each commit of one conversation did to the memories, the oldest first, then the commits of its subagents (§2.7). It finds the conversation and its subagents as `forget` does. It sends only `GET` requests and writes nothing. Exits 0 when it could show them, 1 when the server did not answer or has no session of the conversation, and 2 for a wrong id.
+- `ov-agy retry [ID] [--days N] [--limit N] [--yes]`: the failed commits of the last 7 days, or of the last `N` (1 to 365), of every conversation on this machine, the oldest failure first; with `ID` all of that conversation and its subagents, and no `--days`. Without `--yes` it lists them with the reasons and sends only `GET` requests. With it the server extracts them again, one after the other and at most `--limit` of them (§2.8). It writes nothing on this machine. Exits 0 when it showed them or everything it started was extracted, 1 when one failed again or was not finished, when it had to stop or could not look at every conversation, and 2 for wrong arguments.
 - `ov-agy setup [--url URL] [--api-key-stdin | --api-key-env VAR] [--account A --user U] [--no-verify] [--yes] [--dry-run]`: checks the values with `GET /health` (key accepted, not `role=root`) and `GET /api/v1/system/status`, then merges `url`, `api_key`, `account` and `user` into `ovcli.conf` (`OPENVIKING_CLI_CONFIG_FILE`), keeping every other key, after copying the old file to `ovcli.conf.bak-<epoch ms>`. Both files are mode 0600; a file that is not a JSON object is never overwritten.
 
 Hooks and the MCP server learn their data directory from `PLUGIN_DATA`, which a terminal and the agent's shell do not have. `doctor` and `status` read the directory of the first rule that applies:

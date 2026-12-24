@@ -16,10 +16,11 @@ use url::Url;
 
 use crate::config::ResolvedConfig;
 use crate::wire::{
-    OvAddMessageRequest, OvApiError, OvBatchAddMessagesRequest, OvCommitRequest, OvContextEntry,
-    OvContextSearchRequest, OvCreateSessionRequest, OvEnvelope, OvFindRequest, OvFsEntry,
-    OvHealthResponse, OvLegacyRecallRequest, OvMatchedItem, OvRuleSearchRequest, OvSearchResult,
-    OvSessionConfigRequest, OvSessionMeta, OvSkillItem, OvSkillList, OvSystemStatusResult,
+    OvAddMessageRequest, OvApiError, OvArchiveRetry, OvArchiveRetryRequest,
+    OvBatchAddMessagesRequest, OvCommitRequest, OvContextEntry, OvContextSearchRequest,
+    OvCreateSessionRequest, OvEnvelope, OvFindRequest, OvFsEntry, OvHealthResponse,
+    OvLegacyRecallRequest, OvMatchedItem, OvRuleSearchRequest, OvSearchResult,
+    OvSessionConfigRequest, OvSessionMeta, OvSkillItem, OvSkillList, OvSystemStatusResult, OvTask,
 };
 
 /// Errors returned by `OpenViking` HTTP operations.
@@ -759,6 +760,32 @@ impl OvClient {
         let encoded_id = urlencoding_segment(session_id);
         let url = format!("{}/api/v1/sessions/{encoded_id}", self.cfg.base_url);
         self.enveloped(self.http.delete(url)).await.map(drop)
+    }
+
+    /// Extracts the memories of a failed commit again with
+    /// `POST /api/v1/sessions/{session_id}/archives/{archive_id}/retry`. The reply names the task
+    /// that does it.
+    pub async fn retry_archive(
+        &self,
+        session_id: &str,
+        archive_id: &str,
+        messages_sha256: &str,
+    ) -> Result<OvArchiveRetry, ClientError> {
+        let session = urlencoding_segment(session_id);
+        let archive = urlencoding_segment(archive_id);
+        let base_url = &self.cfg.base_url;
+        let url = format!("{base_url}/api/v1/sessions/{session}/archives/{archive}/retry");
+        let body = OvArchiveRetryRequest {
+            expected_messages_sha256: messages_sha256,
+        };
+        self.result_of(self.http.post(url).json(&body)).await
+    }
+
+    /// Reads how far a background task is with `GET /api/v1/tasks/{task_id}`.
+    pub async fn task(&self, task_id: &str) -> Result<OvTask, ClientError> {
+        let encoded_id = urlencoding_segment(task_id);
+        let url = format!("{}/api/v1/tasks/{encoded_id}", self.cfg.base_url);
+        self.result_of(self.http.get(url)).await
     }
 
     /// Sends `request` and returns the `result` in the reply.

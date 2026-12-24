@@ -2,21 +2,27 @@
 //! server its sessions with an archive for each commit. An archive holds the messages of the
 //! commit, how the extraction of memories from them ended and what it did.
 
+use std::cell::Cell;
 use std::cmp::Reverse;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt;
+use std::num::NonZeroU32;
 use std::sync::LazyLock;
+use std::time::Duration;
 
 use futures_util::stream::{self, StreamExt, TryStreamExt};
 use regex::Regex;
+use tokio::time::{timeout_at, Instant};
 
 use crate::client::{ClientError, OvClient};
-use crate::config::ResolvedConfig;
+use crate::config::{now_epoch_ms, ResolvedConfig};
 use crate::data_dirs::{self, DataDir};
 use crate::doctor;
 use crate::output::{line, plain, plural, program, short_path};
 use crate::wal;
-use crate::wire::{ConversationState, OvExtractionFailure, OvFsEntry, OvMemoryDiff, OvSessionMeta};
+use crate::wire::{
+    ConversationState, OvArchiveMeta, OvExtractionFailure, OvFsEntry, OvMemoryDiff, OvSessionMeta,
+};
 
 /// Reading or deleting a session with its archives can take longer than the request timeout that
 /// suits hooks.
@@ -34,6 +40,9 @@ const RECORD: &str = "memory_diff.json";
 
 /// Why the extraction of a commit failed, in its archive.
 const FAILURE: &str = ".failed.json";
+
+/// How many days `doctor` looks back, and `retry` when it is not told.
+pub const DAYS: u64 = 7;
 
 /// Conversations listed per data directory.
 const MAX_LISTED: usize = 10;
@@ -412,6 +421,19 @@ pub async fn cause(client: &OvClient, session: &str, archive: &str) -> Result<Ca
     Ok(Cause::of(&error.unwrap_or_default()))
 }
 
+/// The hash of a commit's messages, as the server noted it; `None` when it did not.
+pub async fn messages_sha256(
+    client: &OvClient,
+    session: &str,
+    archive: &str,
+) -> Result<Option<String>, ClientError> {
+    let text = file(client, session, archive, ".meta.json").await?;
+    let meta: Option<OvArchiveMeta> = text.and_then(|text| serde_json::from_str(&text).ok());
+    let hash = meta.and_then(|meta| meta.phase1?.messages_sha256);
+    let is_digit = |byte: u8| matches!(byte, b'0'..=b'9' | b'a'..=b'f');
+    Ok(hash.filter(|hash| hash.len() == 64 && hash.bytes().all(is_digit)))
+}
+
 /// Says that the server could not be asked about a session, and why.
 #[must_use]
 pub fn unanswered(base: &ResolvedConfig, session: &str, err: &ClientError) -> String {
@@ -463,6 +485,147 @@ fn epoch_ms(time: &str) -> Option<u64> {
     let offset = number(7) * 60 + sign * number(8);
     let minutes = (days * 24 + number(4)) * 60 + number(5) - offset;
     u64::try_from((minutes * 60 + number(6)) * 1000).ok()
+}
+
+// ── The commits of many conversations ─────────────────────────────────────
+
+/// The time that many days ago.
+#[must_use]
+pub fn days_ago(days: u64) -> u64 {
+    now_epoch_ms().saturating_sub(days * 24 * 60 * 60 * 1000)
+}
+
+/// The sessions of the conversations on this machine that are forgotten or private, and of their
+/// subagents. Their messages must not go to a model again.
+#[must_use]
+pub fn switched_off(base: &ResolvedConfig) -> HashSet<String> {
+    let dirs = data_dirs::find(base);
+    let all: Vec<Stored> = dirs.iter().flat_map(Stored::all_in).collect();
+    let marked = all
+        .iter()
+        .filter(|found| found.state.capture_off.is_some())
+        .map(|found| found.state.conversation_id.as_str());
+    let marked: HashSet<&str> = marked.collect();
+    all.iter()
+        .filter(|found| {
+            let id = found.state.conversation_id.as_str();
+            marked.contains(id) || found.root().is_some_and(|root| marked.contains(root))
+        })
+        .map(|found| format!("agy-{}", found.state.conversation_id))
+        .collect()
+}
+
+/// The sessions of the conversations in `dirs` that were active since then, the most recent first,
+/// without those that are [`switched_off`].
+#[must_use]
+pub fn active_since(base: &ResolvedConfig, dirs: &[DataDir], since_ms: u64) -> Vec<String> {
+    let mut active: HashMap<String, u64> = HashMap::new();
+    for found in dirs.iter().flat_map(Stored::all_in) {
+        let session = format!("agy-{}", found.state.conversation_id);
+        let newest = active.entry(session).or_default();
+        *newest = found.active_ms.max(*newest);
+    }
+    let off = switched_off(base);
+    active.retain(|session, active_ms| *active_ms >= since_ms && !off.contains(session));
+    let mut active: Vec<(Reverse<u64>, String)> = active
+        .into_iter()
+        .map(|(session, active_ms)| (Reverse(active_ms), session))
+        .collect();
+    active.sort_unstable();
+    active.into_iter().map(|(_, session)| session).collect()
+}
+
+/// A commit of one of several sessions.
+pub struct Commit {
+    pub session: String,
+    pub archive: Archive,
+}
+
+/// What the server told about the commits of several sessions.
+#[derive(Default)]
+pub struct Survey {
+    /// How many of the sessions it told about.
+    pub seen: usize,
+    /// The first reason why it did not tell about another one.
+    pub problem: Option<String>,
+    /// The commits, the oldest first.
+    pub commits: Vec<Commit>,
+}
+
+/// Asks the server for the commits of these sessions. One counts when its extraction has ended
+/// since then, or when it runs and was committed since then. After `until` nothing more is asked.
+pub async fn survey(
+    client: &OvClient,
+    sessions: &[String],
+    since_ms: u64,
+    until: Option<Instant>,
+) -> Survey {
+    let mut survey = Survey::default();
+    let is_refused = &Cell::new(false);
+    let answers = sessions.iter().map(|session| async move {
+        if is_refused.get() {
+            return None;
+        }
+        let answer = archives(client, session).await;
+        // The others would fail as well, each after as long a time.
+        if answer.as_ref().is_err_and(|err| {
+            matches!(err, ClientError::Transport(_)) || matches!(err.status_code(), Some(401 | 403))
+        }) {
+            is_refused.set(true);
+        }
+        Some((session, answer))
+    });
+    let mut answers = stream::iter(answers).buffer_unordered(READS_AT_ONCE);
+    let collected = async {
+        while let Some(answer) = answers.next().await {
+            if let Some((session, answer)) = answer {
+                survey.add(session, answer, since_ms);
+            }
+        }
+    };
+    match until {
+        Some(until) => drop(timeout_at(until, collected).await),
+        None => collected.await,
+    }
+    let commits = &mut survey.commits;
+    commits.sort_by(|a, b| (a.archive.at_ms, &a.session).cmp(&(b.archive.at_ms, &b.session)));
+    survey
+}
+
+impl Survey {
+    fn add(&mut self, session: &str, answer: Result<Vec<Archive>, ClientError>, since_ms: u64) {
+        let archives = match answer {
+            Ok(archives) => archives,
+            Err(err) => {
+                self.problem.get_or_insert_with(|| reason(&err));
+                return;
+            }
+        };
+        let mut ended = archives.iter().filter(|a| a.outcome != Outcome::Running);
+        if since_ms > 0 && ended.any(|archive| archive.at_ms.is_none()) {
+            let why = "the server does not tell when its extractions ended";
+            self.problem.get_or_insert_with(|| why.to_string());
+            return;
+        }
+        self.seen += 1;
+        let counts = |archive: &Archive| archive.at_ms.unwrap_or(0) >= since_ms;
+        let commits = archives.into_iter().filter(counts).map(|archive| Commit {
+            session: session.to_string(),
+            archive,
+        });
+        self.commits.extend(commits);
+    }
+}
+
+/// How long to wait. A debug build divides that by `OV_AGY_TEST_HURRY`, so that a test does not
+/// take minutes.
+#[must_use]
+pub fn wait(time: Duration) -> Duration {
+    let hurry = std::env::var("OV_AGY_TEST_HURRY")
+        .ok()
+        .filter(|_| cfg!(debug_assertions))
+        .and_then(|hurry| hurry.parse::<NonZeroU32>().ok());
+    hurry.map_or(time, |hurry| time / hurry.get())
 }
 
 // ── Why an extraction failed ──────────────────────────────────────────────
@@ -682,6 +845,32 @@ mod tests {
             "2026-12-22T08:55:34Z\n",
         ] {
             assert_eq!(epoch_ms(time), None, "{time:?}");
+        }
+    }
+
+    /// Without the time of an ended extraction nothing tells whether it counts, and what it did
+    /// not count must not look like nothing.
+    #[test]
+    fn a_session_whose_times_are_unknown_is_not_seen() {
+        let archive = |(outcome, at_ms)| Archive {
+            name: "archive_001".to_string(),
+            outcome,
+            at_ms,
+            record: None,
+            has_record: false,
+        };
+        let (failed, running) = (Outcome::Failed, Outcome::Running);
+        for (archives, since_ms, seen, commits) in [
+            ([(failed, Some(9)), (failed, None)], 5, 0, 0),
+            ([(failed, Some(9)), (running, None)], 5, 1, 1),
+            ([(failed, Some(5)), (failed, Some(4))], 5, 1, 1),
+            // Every time counts, so none is needed.
+            ([(failed, None), (running, None)], 0, 1, 2),
+        ] {
+            let mut survey = Survey::default();
+            survey.add("agy-c1", Ok(archives.map(archive).to_vec()), since_ms);
+            assert_eq!((survey.seen, survey.commits.len()), (seen, commits));
+            assert_eq!(survey.problem.is_some(), seen == 0);
         }
     }
 

@@ -47,7 +47,7 @@ Windows is untested: the hooks and the MCP server start `sh ./scripts/ov-agy`, w
 | :--- | :--- | :--- |
 | **Skill** | `openviking-memory` | Choose between context search, `find`, list search and `grep`; read `viking://` URIs; decide when (not) to write |
 | **Skill** | `openviking-skills` | Find, use, create, share and migrate skills stored in OpenViking |
-| **Skill** | `/ov-doctor` | Check the install, configuration, server (`/health`, `/ready`, `/mcp` tools) and recent activity, with a fix for each problem |
+| **Skill** | `/ov-doctor` | Check the install, configuration, server (`/health`, `/ready`, `/mcp` tools), memory extraction and recent activity, with a fix for each problem |
 | **Skill** | `/ov-ingest` | Import documentation, URLs, Git repositories (`add_resource`), and skills (`add_skill`) into `viking://` |
 | **Skill** | `/ov-experience` | Recall operational troubleshooting procedures from `viking://~/memories/experiences` via `find`/`search` and `read` |
 | **Skill** | `/ov-rule-search` | Check compiled team architectural rules with `ov-agy rule-search` before modifying unfamiliar modules |

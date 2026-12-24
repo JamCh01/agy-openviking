@@ -593,6 +593,52 @@ pub struct OvExtractionFailure {
     pub error: Option<String>,
 }
 
+/// The `.meta.json` of an archive; only what a retry needs.
+#[derive(Debug, Clone, Deserialize)]
+pub struct OvArchiveMeta {
+    #[serde(default)]
+    pub phase1: Option<OvArchivePhase1>,
+}
+
+/// What the server noted when it archived the messages of a commit.
+#[derive(Debug, Clone, Deserialize)]
+pub struct OvArchivePhase1 {
+    /// The SHA-256 of `messages.jsonl`; absent in archives of older servers.
+    #[serde(default)]
+    pub messages_sha256: Option<String>,
+}
+
+/// Body of `POST /api/v1/sessions/{session_id}/archives/{archive_id}/retry`. The two `allow_…`
+/// flags of the request model are for archives somebody has looked at, and are never sent.
+#[derive(Debug, Clone, Serialize)]
+pub struct OvArchiveRetryRequest<'a> {
+    /// The server refuses the retry when the archive has other messages by now.
+    pub expected_messages_sha256: &'a str,
+}
+
+/// Its reply.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct OvArchiveRetry {
+    /// `accepted` or `skipped`.
+    #[serde(default)]
+    pub status: String,
+    /// Why it was skipped: `already_covered`, `archive_owned` or `session_busy`.
+    #[serde(default)]
+    pub reason: Option<String>,
+    #[serde(default)]
+    pub task_id: Option<String>,
+}
+
+/// A background task of the server from `GET /api/v1/tasks/{task_id}`.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct OvTask {
+    /// `pending`, `running`, `cancelling`, `completed`, `failed` or `cancelled`.
+    #[serde(default)]
+    pub status: String,
+    #[serde(default)]
+    pub error: Option<String>,
+}
+
 /// The JSON in the comment `MEMORY_FIELDS` that ends a stored memory; only what tells who wrote
 /// it.
 #[derive(Debug, Clone, Deserialize)]
@@ -854,6 +900,36 @@ pub struct DataDirReport {
     pub last_capture: Option<LastCaptureSnapshot>,
 }
 
+/// What the server made of the commits of the last days, in the report of `doctor`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ExtractionReport {
+    /// How many days it looks back.
+    pub days: u64,
+    /// The conversations that were active in these days.
+    pub conversations: usize,
+    /// How many of them could be looked at, at most the 50 most recent. The numbers below are
+    /// about these.
+    pub conversations_checked: usize,
+    pub extracted: usize,
+    pub failed: usize,
+    pub running: usize,
+    /// Why the newest of the failed commits failed, the most frequent reason first.
+    pub reasons: Vec<ExtractionReason>,
+    pub last_extracted_ms: Option<u64>,
+    /// When the first commit failed since the last one that worked; `None` when the newest worked.
+    pub failing_since_ms: Option<u64>,
+}
+
+/// One kind of failure.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ExtractionReason {
+    pub reason: String,
+    pub commits: usize,
+    /// For the reason `other`, the start of the newest error.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub example: Option<String>,
+}
+
 /// Severity of one `doctor` finding; any `fail` makes the human report exit 1.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -946,6 +1022,9 @@ pub struct DoctorReport {
     pub server_role: Option<String>,
     /// `/ready`: `None` when the server has no readiness endpoint or was not probed.
     pub server_ready: Option<bool>,
+    /// What came of the recent commits; `None` when that was not checked.
+    #[serde(default)]
+    pub extraction: Option<ExtractionReport>,
     /// Version in the installed plugin manifest, when an installation was found.
     pub installed_plugin_version: Option<String>,
     pub installed_plugin_path: Option<String>,
