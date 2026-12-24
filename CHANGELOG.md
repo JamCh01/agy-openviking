@@ -87,6 +87,8 @@ that section as the GitHub release notes.
 - The README is rewritten in plainer language, in all four languages. Installing comes
   before the architecture, commands and credential redaction have sections of their own, and
   what each hook does is a list instead of one long table cell.
+- `OPENVIKING_RESUME_ARCHIVE_TOKEN_BUDGET` has no effect any more.
+  `OPENVIKING_RESUME_ARCHIVE_MAX_CHARS` limits the size of the summary.
 
 ### Fixed
 
@@ -134,6 +136,11 @@ that section as the GitHub release notes.
 - A conversation that goes on after more than 30 idle days is captured from where the capture
   had stopped. The idle sweep used to remove its state after that time, and the next turn sent
   the whole conversation again. The state now stays as long as agy keeps the transcript.
+- `OPENVIKING_RESUME_ARCHIVE_INJECT` works with OpenViking 0.5.0 and later. Such a server
+  writes a summary only when a commit asks for one, so nothing was injected. With the setting
+  on, the commit after a compaction now asks for it, and the model gets the summary once it
+  is written, up to 10 minutes later. The setting stays off by default: the summary costs the
+  server one more model call, and when it fails, the whole commit fails.
 
 ## [0.4.1] - 2026-12-23
 

@@ -113,6 +113,10 @@ pub struct WorkerArgs {
     /// The top-level conversation when this one is an agy subagent.
     #[arg(long = "root-conversation-id")]
     pub root_conversation_id: Option<String>,
+
+    /// Asks the server for a summary with the commit, for the model calls after a compaction.
+    #[arg(long = "with-summary", hide = true)]
+    pub with_summary: bool,
 }
 
 /// Arguments for `ov-agy sweep`.

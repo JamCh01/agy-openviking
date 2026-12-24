@@ -13,11 +13,12 @@ use sha2::Sha256;
 
 use crate::client::OvClient;
 use crate::config::{self, ResolvedConfig};
-use crate::hooks::error_recall;
 use crate::hooks::transcript::{self, LatestUserTurn, NewestStep};
+use crate::hooks::{error_recall, resume};
 use crate::startup;
 use crate::wire::{
-    CommonHookInput, InjectOutput, LastRecallSnapshot, PreInvocationInput, RecallEnd,
+    CommonHookInput, ConversationState, InjectOutput, LastRecallSnapshot, PreInvocationInput,
+    RecallEnd,
 };
 
 /// Hard cap below the 30 s hook timeout in `hooks.json`; the recall request itself is bounded
@@ -131,6 +132,11 @@ async fn run_inner(raw_stdin: &str, budget_end: Instant) -> InjectOutput {
     // agy compacts without a hook; the startup context is gone from the summary that replaced
     // the history, so it is injected again on the next model call.
     let compaction = Box::pin(after_compaction(&cfg, &parsed, conversation_id, subagent)).await;
+    let summary = if cfg.resume_archive_inject && !private && !subagent {
+        Box::pin(resume::summary(&cfg, conversation_id)).await
+    } else {
+        None
+    };
     let found = match message {
         Some(message) if private => message.unanswered().map(|_| PRIVATE_TURN_NOTE.to_string()),
         Some(message) if cfg.auto_recall => {
@@ -143,7 +149,7 @@ async fn run_inner(raw_stdin: &str, budget_end: Instant) -> InjectOutput {
         }
         _ => None,
     };
-    let blocks: Vec<String> = [compaction, found].into_iter().flatten().collect();
+    let blocks: Vec<String> = [compaction, summary, found].into_iter().flatten().collect();
     if blocks.is_empty() {
         InjectOutput::empty()
     } else {
@@ -346,9 +352,7 @@ async fn after_compaction(
         cfg,
         conversation_id,
         STATE_LOCK_BUDGET,
-        |s| {
-            s.last_checkpoint_step = Some(newest);
-        },
+        |s| record_compaction(s, newest),
     );
     let captured = cfg.auto_capture
         && state.capture_off.is_none()
@@ -372,21 +376,8 @@ async fn after_compaction(
     }
     let client = OvClient::try_new(cfg.clone()).ok()?;
     let ov_session_id = format!("agy-{conversation_id}");
-    let (startup, archive, health) = tokio::join!(
+    let (startup, health) = tokio::join!(
         startup::build(&client, cfg, startup::PER_REQUEST_TIMEOUT),
-        async {
-            if cfg.resume_archive_inject {
-                client
-                    .latest_archive(
-                        &ov_session_id,
-                        cfg.resume_archive_token_budget,
-                        startup::PER_REQUEST_TIMEOUT,
-                    )
-                    .await
-            } else {
-                None
-            }
-        },
         async {
             if captured {
                 client.health(startup::PER_REQUEST_TIMEOUT).await.ok()
@@ -401,27 +392,7 @@ async fn after_compaction(
         .and_then(|probe| probe.response.version)
         .is_some_and(|version| server_at_least(&version, (0, 5, 7)))
         .then(|| session_history_note(&ov_session_id));
-    let mut body = startup.map(|block| block.text).unwrap_or_default();
-    if let Some(overview) = archive
-        .map(|a| a.trim().to_string())
-        .filter(|a| !a.is_empty())
-    {
-        let cut: String = overview
-            .chars()
-            .take(cfg.resume_archive_max_chars)
-            .collect();
-        let more = if cut.len() < overview.len() {
-            format!("\n… full history: viking://~/sessions/{ov_session_id}/history/")
-        } else {
-            String::new()
-        };
-        body.push_str("\n<session-archive session=\"");
-        body.push_str(&ov_session_id);
-        body.push_str("\">\n");
-        body.push_str(&cut);
-        body.push_str(&more);
-        body.push_str("\n</session-archive>");
-    }
+    let body = startup.map(|block| block.text).unwrap_or_default();
     cfg.log_debug(
         "hook.pre_invocation",
         "compaction_reinjected",
@@ -438,6 +409,16 @@ async fn after_compaction(
     let message = blocks.join("\n\n");
     super::session_start::record_injection(cfg, "compaction", &message);
     Some(message)
+}
+
+/// Records the compaction at `step`. A summary of an earlier one lacks what this one replaced, so
+/// nobody waits for it any longer; but another hook can have recorded the compaction first, and
+/// what is pending then can be its own summary.
+fn record_compaction(state: &mut ConversationState, step: u64) {
+    if state.last_checkpoint_step.is_none_or(|seen| seen < step) {
+        state.last_checkpoint_step = Some(step);
+        state.pending_summary = None;
+    }
 }
 
 /// Whether a server version such as `v0.5.8` or `0.5.7.dev44` is at least `min`; only the
@@ -500,6 +481,8 @@ fn spawn_finalize(
     }
     if let Some(root) = root_conversation_id {
         cmd.arg("--root-conversation-id").arg(root);
+    } else if cfg.resume_archive_inject {
+        cmd.arg("--with-summary");
     }
     cmd.stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
@@ -879,7 +862,26 @@ fn is_bare_slash_command(text: &str) -> bool {
 
 #[cfg(test)]
 mod command_tests {
-    use super::{injected_uris, is_bare_slash_command, server_at_least, session_history_note};
+    use super::{
+        injected_uris, is_bare_slash_command, record_compaction, server_at_least,
+        session_history_note,
+    };
+    use crate::wire::{ConversationState, PendingSummary};
+
+    #[test]
+    fn a_compaction_ends_the_wait_for_an_earlier_summary() {
+        let mut state = ConversationState::new("c");
+        for step in [5, 9] {
+            state.pending_summary = Some(PendingSummary::default());
+            record_compaction(&mut state, step);
+            assert_eq!(state.last_checkpoint_step, Some(step));
+            assert_eq!(state.pending_summary, None);
+        }
+        // Another hook was first, and its worker has asked for the summary of this compaction.
+        state.pending_summary = Some(PendingSummary::default());
+        record_compaction(&mut state, 9);
+        assert!(state.pending_summary.is_some());
+    }
 
     #[test]
     fn recalled_uris_leave_punctuation_and_clipped_text_out() {

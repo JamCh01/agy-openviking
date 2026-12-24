@@ -6,7 +6,7 @@ use super::*;
 /// One installation of the plugin in a temporary home.
 pub(super) struct Plugin {
     pub(super) temp: TempDir,
-    paths: TestConfigPaths,
+    pub(super) paths: TestConfigPaths,
 }
 
 impl Plugin {
@@ -16,7 +16,7 @@ impl Plugin {
         Self { temp, paths }
     }
 
-    fn envs(&self, extra: &[(&str, &str)]) -> Vec<(String, String)> {
+    pub(super) fn envs(&self, extra: &[(&str, &str)]) -> Vec<(String, String)> {
         let mut envs = worker_envs(self.temp.path(), &self.paths);
         envs.extend(
             extra

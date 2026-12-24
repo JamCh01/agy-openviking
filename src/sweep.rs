@@ -91,6 +91,7 @@ pub async fn run(args: SweepArgs) -> Result<()> {
                 finalize: true,
                 from_sweep: true,
                 root_conversation_id: state.root_conversation_id.clone(),
+                with_summary: false,
             })
             .await;
             cfg.log_debug(

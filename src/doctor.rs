@@ -639,6 +639,25 @@ fn check_config(f: &mut Findings, cfg: &ResolvedConfig, args: &DoctorArgs) {
     };
     f.info(format!("peer {peer} (source={})", cfg.peer_origin), "");
     f.info(toggles(cfg), "");
+    let needed = [
+        ("autoCapture", cfg.auto_capture),
+        ("autoCommitOnCompact", cfg.auto_commit_on_compact),
+    ];
+    let off: Vec<&str> = needed
+        .iter()
+        .filter_map(|(name, on)| (!on).then_some(*name))
+        .collect();
+    if cfg.resume_archive_inject && !off.is_empty() {
+        f.warn(
+            format!(
+                "resumeArchiveInject has no effect while {} {} off",
+                off.join(" and "),
+                if off.len() == 1 { "is" } else { "are" }
+            ),
+            "the server writes the summary with the commit that a compaction starts",
+            "turn on what is off, or turn resumeArchiveInject off",
+        );
+    }
     if !cfg.event_tags.is_empty() {
         f.info(format!("event tags: {}", cfg.event_tags.join(", ")), "");
     }
