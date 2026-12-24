@@ -701,6 +701,13 @@ static SIGNS: [(Cause, &[&str], &[&str]); 5] = [
     (Cause::NoConnection, &[], &["connection", "connect error"]),
 ];
 
+/// What to change on the server when the answers of its model are cut off ([`Cause::OutputLimit`]).
+/// A retry runs into the same limit, and nothing in the request for it can change that.
+pub const OUTPUT_LIMIT_FIX: &str = "raise `max_tokens` in the `vlm` section of the server's \
+     ov.conf (32768 when unset) or switch off the model's reasoning, which counts as output, for \
+     example with `\"extra_request_body\": {\"thinking\": {\"type\": \"disabled\"}}`, and \
+     restart the server";
+
 impl Cause {
     /// Reads the error of a model provider or of the server.
     #[must_use]

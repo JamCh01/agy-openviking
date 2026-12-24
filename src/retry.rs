@@ -11,7 +11,8 @@ use futures_util::stream::{self, StreamExt};
 use tokio::time::sleep;
 
 use crate::archives::{
-    self, conversation_id, reason, wait, Cause, Commit, Local, Outcome, DAYS, READS_AT_ONCE,
+    self, conversation_id, reason, wait, Cause, Commit, Local, Outcome, DAYS, OUTPUT_LIMIT_FIX,
+    READS_AT_ONCE,
 };
 use crate::cli::RetryArgs;
 use crate::client::{ClientError, OvClient};
@@ -176,13 +177,16 @@ impl Selection {
             _ => ", the oldest first".to_string(),
         };
         line(&format!("{}{order}:", self.count()));
-        for (commit, cause) in shown.iter().zip(causes) {
+        for (commit, cause) in shown.iter().zip(&causes) {
             let age = commit.archive.at_ms;
             let age = age.map_or_else(|| "?".to_string(), describe_age);
             row(commit, &format!("{age:<10}{cause}"));
         }
         if self.chosen > shown.len() {
             line(&format!("  … and {} more", self.chosen - shown.len()));
+        }
+        if causes.contains(&Cause::OutputLimit.to_string()) {
+            advise_on_output_limit();
         }
         line("");
         line(
@@ -211,6 +215,7 @@ impl Selection {
         let mut tally = Tally::default();
         let mut busy: HashSet<&str> = HashSet::new();
         let mut in_a_row = 0;
+        let mut is_cut_off = false;
         let mut go_on = "Go on with the rest:";
         for commit in &self.commits {
             if tally.started() == self.chosen {
@@ -236,6 +241,7 @@ impl Selection {
                 }
                 Attempt::Failed(cause) => {
                     row(commit, &format!("failed again: {cause}"));
+                    is_cut_off |= cause == Cause::OutputLimit;
                     tally.failed += 1;
                     in_a_row += 1;
                     if let Some(why) = cause.stops(in_a_row) {
@@ -265,6 +271,9 @@ impl Selection {
                     break;
                 }
             }
+        }
+        if is_cut_off {
+            advise_on_output_limit();
         }
         let left = self.commits.len() - tally.started() - tally.skipped;
         line("");
@@ -310,6 +319,15 @@ fn row(commit: &Commit, text: &str) {
     let id = commit.session.strip_prefix("agy-");
     let id = id.unwrap_or(&commit.session);
     line(&format!("  {id:<36}  {:<13}{text}", commit.archive.name));
+}
+
+/// The other causes say by their names what to look at. This one does not.
+fn advise_on_output_limit() {
+    line("");
+    line(&format!(
+        "For the model output limit, {OUTPUT_LIMIT_FIX}. Without that, a retry can only hope for \
+         a shorter answer."
+    ));
 }
 
 fn failed(message: &str) -> i32 {

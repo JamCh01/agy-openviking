@@ -132,6 +132,44 @@ async fn a_long_list_of_failed_commits_is_cut() {
     assert_eq!(errors.count(), 20);
 }
 
+/// What helps against [`TOO_LONG`], which no retry can change.
+const SETTINGS: &str = "raise `max_tokens` in the `vlm` section of the server's ov.conf (32768 \
+                        when unset) or switch off the model's reasoning, which counts as output, \
+                        for example with `\"extra_request_body\": {\"thinking\": {\"type\": \
+                        \"disabled\"}}`, and restart the server";
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_output_limit_comes_with_the_settings_of_the_server() {
+    let t = Setup::new().await;
+    t.failed_in_order(2);
+    let out = t.retry(&[]);
+    assert!(!out.stdout.contains("max_tokens"), "{}", out.stdout);
+
+    let too_long = vec![Archive::failed(days(1), TOO_LONG)];
+    t.store.session("agy-c2", too_long);
+    let advice = format!(
+        "\n\nFor the model output limit, {SETTINGS}. Without that, a retry can only hope for a \
+         shorter answer.\n\n"
+    );
+    let out = t.retry(&[]);
+    let list = format!("c2 archive_001 1d ago model output limit{advice}Nothing has been retried.");
+    let shown = squeezed(&out.stdout);
+    assert!(shown.contains(&list), "{shown}");
+
+    t.store.on_retry("agy-c2/archive_001", fails(TOO_LONG));
+    let out = t.retry(&["--yes"]);
+    let end = format!(
+        "c2 archive_001 failed again: model output limit{advice}1 extracted, 1 failed again.\n"
+    );
+    let shown = squeezed(&out.stdout);
+    assert!(shown.ends_with(&end), "{shown}");
+
+    t.store.on_retry("agy-c2/archive_001", fails(TIMEOUT));
+    let out = t.retry(&["--yes"]);
+    assert!(out.stdout.contains("failed again: timeout"));
+    assert!(!out.stdout.contains("max_tokens"), "{}", out.stdout);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn nothing_failed_is_a_success() {
     let t = Setup::new().await;
@@ -938,6 +976,43 @@ HTTP 500: disk on fire ov-agy forget other --yes
 ";
     assert_eq!(said, expected);
     assert_eq!(report["conversations_checked"], 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn doctor_names_the_settings_for_an_output_limit() {
+    let t = Setup::new().await;
+    t.captured("c1", &json!({}));
+    let failed = |n: u64, error: &str| Archive::failed(days(n), error);
+    let worked = |n: u64| Archive::without_record(days(n));
+    let retry = "`ov-agy retry` lists the failed commits and can have the server extract them \
+                 again";
+    let model = "check the model settings of the server (`vlm` in its ov.conf) and the account \
+                 they use";
+    for (archives, fix) in [
+        (
+            vec![failed(2, TOO_LONG), worked(1)],
+            format!("for the model output limit, {SETTINGS}; {retry}"),
+        ),
+        (
+            vec![worked(2), failed(1, TOO_LONG)],
+            format!("{SETTINGS}; once that works, {retry}"),
+        ),
+        (
+            vec![failed(2, TIMEOUT), failed(1, TOO_LONG)],
+            format!(
+                "for the model output limit, {SETTINGS}; for the others, {model}; once that \
+                 works, {retry}"
+            ),
+        ),
+        (
+            vec![failed(1, TIMEOUT)],
+            format!("{model}; once that works, {retry}"),
+        ),
+    ] {
+        t.store.session("agy-c1", archives);
+        let (said, _) = check(&t, &[]);
+        assert!(said.ends_with(&format!("\nfix: {fix}\n")), "{said}");
+    }
 }
 
 /// The check has 15 s, and for each of its two parts some time of its own.
