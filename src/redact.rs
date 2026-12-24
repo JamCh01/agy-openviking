@@ -442,9 +442,31 @@ impl Redactor {
         }
     }
 
-    /// Records the secrets in captured message parts, also what was typed at a password prompt.
-    /// `prompt_open` says whether the output before the parts ends with one, and then whether
-    /// the last output here does.
+    /// Records the secrets in a tool call and its output, also what it typed at a password prompt.
+    /// `prompt_open` says whether the output before it ends with one, and then whether its own
+    /// does. Returns whether the call typed a password.
+    pub fn learn_tool(
+        &mut self,
+        name: &str,
+        input: Option<&Value>,
+        output: &str,
+        prompt_open: &mut bool,
+    ) -> bool {
+        let typed = input
+            .and_then(|input| typed_input(name, input))
+            .filter(|_| *prompt_open);
+        if let Some(typed) = typed {
+            self.learn_secret(typed, "password");
+        }
+        if let Some(input) = input {
+            self.learn_value(input);
+        }
+        self.learn(output);
+        *prompt_open = ends_with_password_prompt(output);
+        typed.is_some()
+    }
+
+    /// Records the secrets in captured message parts. `prompt_open` is that of `learn_tool`.
     pub fn learn_parts(&mut self, parts: &[OvMessagePart], prompt_open: &mut bool) {
         if !self.enabled {
             return;
@@ -458,16 +480,8 @@ impl Redactor {
                     tool_output,
                     ..
                 } => {
-                    if let Some(input) = tool_input {
-                        if let Some(typed) = typed_input(tool_name, input).filter(|_| *prompt_open)
-                        {
-                            self.learn_secret(typed, "password");
-                        }
-                        self.learn_value(input);
-                    }
                     let output = tool_output.as_deref().unwrap_or_default();
-                    self.learn(output);
-                    *prompt_open = ends_with_password_prompt(output);
+                    self.learn_tool(tool_name, tool_input.as_ref(), output, prompt_open);
                 }
             }
         }

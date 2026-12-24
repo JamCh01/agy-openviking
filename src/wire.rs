@@ -692,13 +692,15 @@ impl ConversationState {
     }
 }
 
-/// How a recall ended and how long it took.
+/// How the recall for a message ended and how long it took.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct RecallEnd {
     /// `injected`, `no_relevant` or `failed`.
     pub outcome: String,
     pub latency_ms: u64,
+    /// The sources it named. `recalled_uris` also gets those found after a failed command.
+    pub memories: usize,
 }
 
 /// Outcome of the latest recall attempt, written to `<plugin data>/last-recall.json`.
@@ -733,6 +735,7 @@ impl LastRecallSnapshot {
         RecallEnd {
             outcome: self.outcome.clone(),
             latency_ms: self.latency_ms,
+            memories: 0,
         }
     }
 }

@@ -29,6 +29,8 @@ use tokio::time::Instant;
 mod capture_off;
 mod event_tags;
 mod host;
+mod known_credentials;
+mod late_transcript;
 mod mcp_workspace;
 mod private_turns;
 mod recall_on_error;

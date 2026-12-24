@@ -188,13 +188,15 @@ Every finished turn is captured by default. To keep something out:
 This is off by default. Turn it on with `OPENVIKING_REDACT_SECRETS=true` or with `redactSecrets` in your personal settings; repository files cannot set it. These credentials are then removed from captured messages, tool calls and results, the offline queue (also entries queued earlier), recall queries and rule searches, before anything is written or sent:
 
 - passwords on command lines (`-p`, `--password`, `sshpass`, `mysql -p…`, `curl -u`, `openssl pass:`);
-- what you type at a password prompt, and the same value anywhere else in the batch;
+- what is typed at a password prompt, also a password that you gave the model in a message for it;
 - secret environment and setting assignments, and `user:pass@host`;
 - `Authorization`/Bearer/API-key headers;
 - known token formats (GitHub, GitLab, Slack, OpenAI and Anthropic, AWS, Google, Stripe, npm, PyPI, Hugging Face, JWT);
 - private key blocks;
 - "password is …"/"密码是 …" statements;
 - the configured OpenViking key and secret extra headers.
+
+A value found once is also removed where nothing marks it as a secret: elsewhere in the same batch, in later messages, and in subagents of the conversation. Short values and plain words stay there, because ordinary text has them too. For this, `ov-agy` reads at most the last 2 MiB of the conversation; a password from before that goes only where one of the rules above applies.
 
 Code, placeholders such as `$DB_PASSWORD` or `<password>`, hashes, ids and test output stay as they are.
 

@@ -137,26 +137,27 @@ fn the_workspace_in_the_input_supplies_the_repository_settings() {
 fn each_conversation_shows_its_own_last_recall() {
     let home = Home::new("http://127.0.0.1:9");
     let cli = home.data_dir("antigravity-cli", "openviking");
-    let uris: Vec<String> = (0..4)
-        .map(|n| format!("viking://~/memories/{n}.md"))
-        .collect();
+    let found =
+        |memories: usize| json!({"outcome": "injected", "latency_ms": 812, "memories": memories});
+    // Also holds what a search after a failed command found, which is no part of the recall.
+    let uris = json!(["viking://~/memories/a.md", "viking://~/memories/b.md"]);
     // The product's last recall, which `status` reports, is another conversation's.
     write_last_recall(&cli, "elsewhere", "failed");
     let cases = [
         (
             "injected",
-            json!({"recalled_uris": uris, "last_recall": ended("injected")}),
+            json!({"recalled_uris": uris, "last_recall": found(4)}),
             " · recall 4 memories, 0.8 s".to_string(),
         ),
         (
             "single",
-            json!({"recalled_uris": uris[..1], "last_recall": ended("injected")}),
+            json!({"recalled_uris": uris, "last_recall": found(1)}),
             " · recall 1 memory, 0.8 s".to_string(),
         ),
         (
             // Text that names no source is no recall of 0 memories.
             "unnamed",
-            json!({"last_recall": ended("injected")}),
+            json!({"recalled_uris": uris, "last_recall": found(0)}),
             " · recall 0.8 s".to_string(),
         ),
         (

@@ -214,7 +214,7 @@ pub async fn run() -> Result<()> {
             // The answer to the newest question still counts after our deadline, once.
             if overdue_roots.as_deref() == msg["id"].as_str() {
                 overdue_roots = None;
-                switch_workspace(&shared, first_local_root(&msg)).await;
+                apply_roots(&shared, &msg).await;
             }
             continue;
         }
@@ -240,8 +240,10 @@ pub async fn run() -> Result<()> {
             roots_seq += 1;
             let id = format!("{ROOTS_ID_PREFIX}{roots_seq}");
             let answer = request_roots(&mut lines, &shared, &mut pending, &id).await?;
+            if let Some(answer) = &answer {
+                apply_roots(&shared, answer).await;
+            }
             overdue_roots = answer.is_none().then_some(id);
-            switch_workspace(&shared, answer.as_ref().and_then(first_local_root)).await;
             refresh_roots = false;
         }
 
@@ -356,18 +358,20 @@ async fn emit(shared: &Shared, val: &Value) -> Result<()> {
     Ok(())
 }
 
-/// The first local folder in the host's answer to `roots/list`.
-fn first_local_root(answer: &Value) -> Option<PathBuf> {
-    answer["result"]["roots"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .find_map(|root| {
-            url::Url::parse(root["uri"].as_str()?)
-                .ok()?
-                .to_file_path()
-                .ok()
-        })
+/// Applies the first local folder in the host's answer to `roots/list`, or none when it lists
+/// none. An answer without a list, such as an error, says nothing about the folders and changes
+/// nothing, as no answer does.
+async fn apply_roots(shared: &Shared, answer: &Value) {
+    let Some(roots) = answer["result"]["roots"].as_array() else {
+        return;
+    };
+    let folder = roots.iter().find_map(|root| {
+        url::Url::parse(root["uri"].as_str()?)
+            .ok()?
+            .to_file_path()
+            .ok()
+    });
+    switch_workspace(shared, folder).await;
 }
 
 /// Asks the host for its workspace folders. `None` when no answer came within 2 s; it then

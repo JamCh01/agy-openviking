@@ -85,6 +85,17 @@ that section as the GitHub release notes.
   of different secrets in it.
 - After a message was taken back and sent again, the capture worker could start reading in the
   middle of the new message and lose it. It reads the whole record.
+- With `redactSecrets` on, a credential that an earlier message revealed also goes from later
+  messages, recall queries and subagents, where nothing marks it as one. Each batch, usually
+  one turn, knew only its own, so a question like "Does Zx81-Qwerty still work?" went out as
+  typed. What is typed at a password prompt is recognized also when the prompt came in an
+  earlier batch, or when the model first asked you for the password. Your message with it is
+  not searched for.
+- The MCP proxy keeps the workspace when agy answers the question for its folders with an
+  error or not at all. It fell back to the personal configuration.
+- When agy starts the hook before your message is in the transcript, the hook waits for it, at
+  most 300 ms. A message that repeated the one before got no recall in that case, and the
+  source line after the answer was missing.
 
 ## [0.4.1] - 2026-12-23
 
