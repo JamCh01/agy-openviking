@@ -1026,6 +1026,9 @@ pub struct DoctorReport {
     /// Whether a failed command starts a search of its own.
     #[serde(default)]
     pub recall_on_error: bool,
+    /// Whether the startup block lists documents and repositories.
+    #[serde(default)]
+    pub resource_index: bool,
     pub commit_token_threshold: u64,
     pub capture_tool_calls: bool,
     pub idle_sweep: bool,

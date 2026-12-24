@@ -286,6 +286,7 @@ agy は CLI、デスクトップアプリ、IDE ごとに別々のプラグイ�
 | `OPENVIKING_PROFILE_TOKEN_BUDGET` | `10000` | 起動時のプロフィールとメモリ索引に使うトークン数（`500`–`50000`）。 |
 | `OPENVIKING_SKILL_CATALOG` | `true` | 起動時ブロックに `<available-skills>` のスキル一覧を含めます。 |
 | `OPENVIKING_SKILL_CATALOG_TOKEN_BUDGET` | `1200` | スキル一覧に使うトークン数。説明が収まらない場合は名前のみにします。 |
+| `OPENVIKING_RESOURCE_INDEX` | `false` | OpenViking がインデックス済みのドキュメントとリポジトリを起動時ブロックに載せます（個人の設定の `resourceIndex`。リポジトリ内の設定ファイルからは指定できません）。現在のリポジトリと同じ名前のもの、続いて新しい順に、最大 20 件・1500 文字です。入りきらないときはメモリ索引が場所を空けます（`OPENVIKING_SESSION_START_MAX_BYTES` の 4 分の 1 まで）。 |
 | `OPENVIKING_SESSION_START_TIMEOUT_MS` | `10000` | フックの 30 秒の制限内で起動時ブロックを組み立てるための時間予算（`1000`–`28000`）。サーバーが遅く、そのままではプロフィールが省かれてしまう場合に増やしてください。 |
 | `OPENVIKING_SESSION_START_MAX_BYTES` | `9500` | 起動時ブロックの UTF-8 バイト数の上限。プロフィール、メモリ索引、スキル一覧のトークン予算を約 4 バイト/トークンで上限内に収まるよう縮めるため、メモリが多いと索引は「+N more」付きで短くなります。プロフィールだけで空きがなくなる場合に限り、メモリ索引、スキル一覧の順に省かれます。 |
 | `OPENVIKING_RECALL_DEDUP_TURNS` | `5` | サーバーが同じメモリを繰り返し返さないターン数（`0`–`20`）。 |
@@ -365,7 +366,7 @@ agy 1.5.16 の ACP `session/load` は会話履歴を復元しますが、`Sessio
 
 ### `SessionStart`
 
-- 接続を確認し、`<openviking-session>` のステータスブロックと `<openviking-context source="startup">`（ユーザーとプロジェクトのプロフィール、メモリ索引、スキル一覧）を、`sessionStartMaxBytes` の範囲内で注入します。
+- 接続を確認し、`<openviking-session>` のステータスブロックと `<openviking-context source="startup">`（ユーザーとプロジェクトのプロフィール、メモリ索引、スキル一覧）を、`sessionStartMaxBytes` の範囲内で注入します。`OPENVIKING_RESOURCE_INDEX` を有効にすると、インデックス済みのドキュメントとリポジトリの一覧が続きます。
 - アイドル掃除も開始します。
 - agy はサブエージェントの中でもフックを実行し、そのときの `rootConversationId` はトップレベルの会話を指します。サブエージェントには起動時ブロックを注入しません。
 

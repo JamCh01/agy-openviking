@@ -28,6 +28,8 @@ pub(super) struct Recorder {
     replies: Mutex<Vec<(String, u16, Value)>>,
     /// The text of each file by its address.
     files: Mutex<HashMap<String, String>>,
+    /// The entries of each folder by its address.
+    folders: Mutex<HashMap<String, Vec<Value>>>,
     /// What a request finds changed when its reply arrives.
     before_reply: Mutex<Option<BeforeReply>>,
     /// Requests that start like this wait this many milliseconds for their reply.
@@ -39,7 +41,7 @@ impl Recorder {
     pub(super) async fn start() -> (Arc<Self>, String, SpawnedServer) {
         let recorder = Arc::new(Self::default());
         let shared = Arc::clone(&recorder);
-        let routes = Router::new().route(
+        let routes = Router::new().route("/ov/health", get(handle_health)).route(
             "/ov/api/v1/{*path}",
             any(
                 move |method: Method,
@@ -98,6 +100,10 @@ impl Recorder {
                 let text = self.files.lock().unwrap().get(&address).cloned();
                 text.map_or_else(not_found, |text| ok(json!(text)))
             }
+            ("GET", ["fs", "ls"]) => {
+                let entries = self.folders.lock().unwrap().get(&address).cloned();
+                entries.map_or_else(not_found, |entries| ok(json!(entries)))
+            }
             _ => not_found(),
         }
     }
@@ -126,6 +132,12 @@ impl Recorder {
     /// Lets the requests that start with `start` wait for their reply.
     pub(super) fn delay(&self, start: &str, ms: u64) {
         *self.slow.lock().unwrap() = Some((start.to_string(), ms));
+    }
+
+    /// Fills a folder for the requests that list it.
+    pub(super) fn folder(&self, uri: &str, entries: &[Value]) {
+        let mut folders = self.folders.lock().unwrap();
+        folders.insert(uri.to_string(), entries.to_vec());
     }
 
     /// Stores a file for the requests that read it.

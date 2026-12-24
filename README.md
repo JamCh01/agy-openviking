@@ -286,6 +286,7 @@ Filters, debug logging, timeouts and other behavior come from your personal conf
 | `OPENVIKING_PROFILE_TOKEN_BUDGET` | `10000` | Tokens for the startup profiles and memory index (`500`–`50000`). |
 | `OPENVIKING_SKILL_CATALOG` | `true` | Include the `<available-skills>` catalog in the startup block. |
 | `OPENVIKING_SKILL_CATALOG_TOKEN_BUDGET` | `1200` | Tokens for the skill catalog; names only when descriptions do not fit. |
+| `OPENVIKING_RESOURCE_INDEX` | `false` | Lists the documents and repositories that OpenViking has indexed in the startup block (`resourceIndex` in your personal settings; repository files cannot set it): first what is named like the current repository, then the newest, at most 20 entries and 1,500 characters. The memory index makes room for the list, up to a quarter of `OPENVIKING_SESSION_START_MAX_BYTES`. |
 | `OPENVIKING_SESSION_START_TIMEOUT_MS` | `10000` | Budget for building the startup block (`1000`–`28000`), inside the hook's 30 s limit. Raise it for a slow server whose profile would otherwise be skipped. |
 | `OPENVIKING_SESSION_START_MAX_BYTES` | `9500` | UTF-8 cap on the startup block. The profile, index and catalog budgets shrink to fit under it (about 4 bytes per token), so a large memory index is trimmed with "+N more" lines. Only when the profiles leave no room for it is the index left out, then the catalog. |
 | `OPENVIKING_RECALL_DEDUP_TURNS` | `5` | For how many turns the server does not repeat a memory (`0`–`20`). |
@@ -365,7 +366,7 @@ With agy 1.5.16, ACP `session/load` restores conversation history without a seco
 
 ### `SessionStart`
 
-- It checks connectivity and injects an `<openviking-session>` status block plus `<openviking-context source="startup">`: the user and project profiles, the memory index and the skill catalog, within `sessionStartMaxBytes`.
+- It checks connectivity and injects an `<openviking-session>` status block plus `<openviking-context source="startup">`: the user and project profiles, the memory index and the skill catalog, within `sessionStartMaxBytes`. With `OPENVIKING_RESOURCE_INDEX` on, a list of the indexed documents and repositories follows.
 - It also starts the idle sweep.
 - agy runs hooks inside subagents too, with a `rootConversationId` that names the top-level conversation. A subagent gets no startup block.
 

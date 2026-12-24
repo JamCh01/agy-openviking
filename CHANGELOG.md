@@ -65,6 +65,9 @@ that section as the GitHub release notes.
   failure first and one at a time, and the command says what came of each (OpenViking 0.5.4
   or later). It stops at a rate limit, a used-up quota or anything else that the next commit
   would run into as well, and after two failures in a row.
+- With `resourceIndex: true` in your personal settings or `OPENVIKING_RESOURCE_INDEX=1`, the
+  startup block lists the documents and repositories that OpenViking has indexed: first what
+  is named like the current repository, then the newest, at most 20. Off by default.
 - `ov-bench quality` asks each plugin the questions of a file and compares which of the
   expected memories recall injects, at which place in the list and in what time. With
   `--env` it compares two sets of recall settings of one build. It searches a real server

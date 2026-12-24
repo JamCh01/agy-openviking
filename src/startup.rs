@@ -1,10 +1,11 @@
-//! Startup context: profiles, the memory index and the skills catalog, built for `SessionStart`
-//! and again after agy compacts a conversation. Budgets and layout follow the Codex and Claude
-//! Code plugins, so one shared `plugin` block tunes them all alike.
+//! Startup context: profiles, the memory index, the skills catalog and the list of resources,
+//! built for `SessionStart` and again after agy compacts a conversation. Budgets and layout follow
+//! the Codex and Claude Code plugins, so one shared `plugin` block tunes them all alike.
 
 use std::borrow::Cow;
+use std::path::Path;
 use std::sync::OnceLock;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use regex::{Captures, Regex};
 use serde_json::{json, Value};
@@ -26,14 +27,23 @@ const HEAD_LINES: usize = 8;
 const ELLIPSIS: &str = "\n... [profile middle elided] ...\n";
 const SKILLS_OPEN: &str = "<available-skills>";
 const SKILLS_CLOSE: &str = "</available-skills>";
+const RESOURCES_OPEN: &str = "<available-resources>";
+const RESOURCES_CLOSE: &str = "</available-resources>";
+const RESOURCE_USAGE_LINE: &str = "  Documents and repositories (stored in OpenViking, not local files). To search one, pass <dir>/<name> as target_uri to the OpenViking find tool.";
 const PEER_PROFILE_MIN_TOKENS: usize = 200;
 const PEER_PROFILE_POINTER: &str = "Omitted for length; read this uri with the read tool.";
 const SKILL_DESCRIPTION_TOKENS: usize = 40;
 const MEMORY_NODE_LIMIT: usize = 512;
 const SKILL_NODE_LIMIT: usize = 200;
 const LEGACY_SKILL_LIMIT: usize = 30;
+const RESOURCE_NODE_LIMIT: usize = 200;
+const MAX_RESOURCES: usize = 20;
+/// Characters of the whole `<available-resources>` part.
+const MAX_RESOURCE_CHARS: usize = 1_500;
+const RESOURCE_ABSTRACT_CHARS: usize = 100;
 
-/// The assembled `<user-profile>` / `<available-memories>` / `<available-skills>` payload.
+/// The assembled `<user-profile>` / `<available-memories>` / `<available-skills>` /
+/// `<available-resources>` payload.
 pub struct StartupBlock {
     pub text: String,
     pub stats: Value,
@@ -277,7 +287,7 @@ fn envelope_tag() -> Option<&'static Regex> {
     static RE: OnceLock<Option<Regex>> = OnceLock::new();
     RE.get_or_init(|| {
         Regex::new(
-            r"(?i)</?(?:openviking-context|openviking-session|available-skills|available-memories|user-profile|memory)\b[^>]*>",
+            r"(?i)</?(?:openviking-context|openviking-session|available-skills|available-memories|available-resources|user-profile|memory)\b[^>]*>",
         )
         .ok()
     })
@@ -481,11 +491,187 @@ async fn fetch_skills(client: &OvClient, timeout: Duration) -> Vec<OvSkillItem> 
         .collect()
 }
 
-/// Profiles, memory index and skills catalog for the current user and workspace peer, or
-/// `None` when the server holds none of them.
+/// What is under the resource roots, in the order to show it.
+#[derive(Default)]
+struct Resources {
+    entries: Vec<Entry>,
+    /// A listing had as many entries as it may have, so there can be more.
+    incomplete: bool,
+}
+
+/// One entry of a resource root, and what its place in the list depends on.
+struct Resource {
+    /// Below the root.
+    name: String,
+    /// Named like the repository or folder the user works in.
+    current: bool,
+    mod_time: Option<String>,
+    abstract_text: String,
+}
+
+impl Resource {
+    /// `None` for an entry that is hidden or that the user may not see. The server's listing
+    /// names an entry by its address only.
+    fn new(listed: OvFsEntry, project: &[String]) -> Option<Self> {
+        let address = listed.uri.unwrap_or_default();
+        let last = address.trim_end_matches('/').rsplit('/').next();
+        let name = match last.filter(|name| !name.is_empty()) {
+            Some(name) => name.to_string(),
+            None => listed.name?,
+        };
+        let shown = !name.starts_with('.') && listed.access.as_deref() != Some("denied");
+        shown.then(|| Self {
+            current: project.last() == Some(&stored_name(&name)),
+            name,
+            mod_time: listed.mod_time,
+            abstract_text: listed.abstract_text.unwrap_or_default(),
+        })
+    }
+
+    fn into_entry(self, root: &str) -> Entry {
+        let mut about = sanitize_inline(&self.abstract_text);
+        // The server says so of a folder that it has not described yet.
+        if about.ends_with("is not ready]") {
+            about.clear();
+        }
+        if about.chars().count() > RESOURCE_ABSTRACT_CHARS {
+            about = take_chars(&about, RESOURCE_ABSTRACT_CHARS - 1) + "…";
+        }
+        Entry {
+            name: sanitize_inline(&self.name),
+            root: root.to_string(),
+            abstract_text: about,
+        }
+    }
+}
+
+/// A name as the server stores the parts of a repository's address, in lower case: `next_js`
+/// for `Next.js.git`.
+fn stored_name(name: &str) -> String {
+    let name = name.to_lowercase();
+    name.strip_suffix(".git")
+        .unwrap_or(&name)
+        .chars()
+        .map(|c| {
+            if c.is_alphanumeric() || c == '-' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect()
+}
+
+/// What the user works in: the owner and the name of the repository from its git remote, else
+/// the name of the folder alone, each as [`stored_name`] gives it.
+fn project(cfg: &ResolvedConfig, workspace: Option<&Path>) -> Vec<String> {
+    let repository = cfg.peer_resolution.as_ref();
+    if let Some(remote) = repository.and_then(|r| r.remote_normalized.as_deref()) {
+        return remote.split('/').skip(1).map(stored_name).collect();
+    }
+    let folder = repository.map_or(workspace, |r| Some(&r.repo_root));
+    let name = folder.and_then(Path::file_name);
+    name.map(|name| stored_name(&name.to_string_lossy()))
+        .into_iter()
+        .collect()
+}
+
+/// Lists one resource root and says whether there can be more. A repository is in a folder
+/// named after its owner, so that folder is listed as well to find the current one. A listing
+/// that fails counts as empty, and both share `timeout`.
+async fn list_resources(
+    client: &OvClient,
+    root: &str,
+    project: &[String],
+    timeout: Duration,
+) -> (Vec<Resource>, bool) {
+    let started = Instant::now();
+    let listing = client.list_entries(root, false, RESOURCE_NODE_LIMIT, timeout);
+    let listed = listing.await.unwrap_or_default();
+    let incomplete = listed.len() >= RESOURCE_NODE_LIMIT;
+    let mut found: Vec<Resource> = listed
+        .into_iter()
+        .filter_map(|entry| Resource::new(entry, project))
+        .collect();
+    let folder = match project {
+        [owner, .., _] => found.iter().find(|r| stored_name(&r.name) == *owner),
+        _ => None,
+    };
+    if let Some(folder) = folder.map(|r| r.name.clone()) {
+        let left = timeout.saturating_sub(started.elapsed());
+        let address = format!("{root}/{folder}");
+        let listing = client.list_entries(&address, false, RESOURCE_NODE_LIMIT, left);
+        let current = listing
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|entry| Resource::new(entry, project))
+            .find(|repository| repository.current);
+        found.extend(current.map(|repository| Resource {
+            name: format!("{folder}/{}", repository.name),
+            ..repository
+        }));
+    }
+    (found, incomplete)
+}
+
+/// What both resource roots hold: first what is named like the current project, then the newest.
+async fn fetch_resources(client: &OvClient, project: &[String], timeout: Duration) -> Resources {
+    let [shared, own] = ["viking://resources", "viking://~/resources"];
+    let ((from_shared, cut), (from_own, own_cut)) = tokio::join!(
+        list_resources(client, shared, project, timeout),
+        list_resources(client, own, project, timeout),
+    );
+    let mut found: Vec<(&str, Resource)> = from_shared.into_iter().map(|r| (shared, r)).collect();
+    found.extend(from_own.into_iter().map(|r| (own, r)));
+    found.sort_by(|(_, a), (_, b)| (b.current, &b.mod_time).cmp(&(a.current, &a.mod_time)));
+    Resources {
+        entries: found
+            .into_iter()
+            .map(|(root, resource)| resource.into_entry(root))
+            .collect(),
+        incomplete: cut || own_cut,
+    }
+}
+
+/// `<available-resources>` with as many entries as fit into `max_bytes`, and their number.
+/// `None` when not even one does.
+fn format_resources(resources: &Resources, max_bytes: usize) -> Option<(String, usize)> {
+    let most = resources.entries.len().min(MAX_RESOURCES);
+    (1..=most).rev().find_map(|count| {
+        let text = render_resources(resources, count);
+        let fits = text.len() <= max_bytes && text.chars().count() <= MAX_RESOURCE_CHARS;
+        fits.then_some((text, count))
+    })
+}
+
+/// The first `count` entries by root, the root of the first one in front, and how many are left.
+fn render_resources(resources: &Resources, count: usize) -> String {
+    let (shown, rest) = resources.entries.split_at(count);
+    let (first, other): (Vec<Entry>, Vec<Entry>) = shown
+        .iter()
+        .cloned()
+        .partition(|entry| entry.root == shown[0].root);
+    let mut lines = vec![RESOURCES_OPEN.to_string(), RESOURCE_USAGE_LINE.to_string()];
+    for group in [first, other].iter().filter(|group| !group.is_empty()) {
+        lines.extend(format_listing(&group[0].root, group, usize::MAX, "").lines);
+    }
+    if resources.incomplete {
+        lines.push(format!("  ... at least {} more", rest.len()));
+    } else if !rest.is_empty() {
+        lines.push(format!("  ... +{} more", rest.len()));
+    }
+    lines.push(RESOURCES_CLOSE.to_string());
+    lines.join("\n")
+}
+
+/// Profiles, memory index, skills catalog and, with `resourceIndex`, the resources for the
+/// current user and workspace peer, or `None` when the server holds none of them. `workspace` is
+/// the folder that agy has open.
 pub async fn build(
     client: &OvClient,
     cfg: &ResolvedConfig,
+    workspace: Option<&Path>,
     timeout: Duration,
 ) -> Option<StartupBlock> {
     if !cfg.inject_startup_memories {
@@ -515,7 +701,8 @@ pub async fn build(
     };
     let user_read = read_scope(&scopes[0]);
     let peer_read = scopes.get(1).map(read_scope);
-    let (user, peer, skills) = tokio::join!(
+    let project = project(cfg, workspace);
+    let (user, peer, skills, resources) = tokio::join!(
         user_read,
         async {
             match peer_read {
@@ -530,6 +717,13 @@ pub async fn build(
                 Vec::new()
             }
         },
+        async {
+            if cfg.resource_index {
+                fetch_resources(client, &project, timeout).await
+            } else {
+                Resources::default()
+            }
+        },
     );
     for (scope, read) in scopes
         .iter_mut()
@@ -539,7 +733,7 @@ pub async fn build(
         scope.fill(profile, prefs.unwrap_or_default(), ents.unwrap_or_default());
     }
 
-    assemble(cfg, &scopes, skills)
+    assemble(cfg, &scopes, skills, &resources)
 }
 
 /// Token budgets under the byte cap.
@@ -565,11 +759,13 @@ fn budgets(cfg: &ResolvedConfig) -> Budgets {
 }
 
 /// Fits the profiles, memory index and skills catalog under the token budgets, shrunk to the
-/// byte cap so a large index is trimmed (with "+N more" lines) rather than dropped.
+/// byte cap so a large index is trimmed (with "+N more" lines) rather than dropped. The index makes
+/// room for the resources, up to a quarter of the cap; beyond that they get what is left.
 fn assemble(
     cfg: &ResolvedConfig,
     scopes: &[Scope],
     skills: Vec<OvSkillItem>,
+    resources: &Resources,
 ) -> Option<StartupBlock> {
     let budget = budgets(cfg);
     let skill_groups = skill_groups(skills);
@@ -585,6 +781,7 @@ fn assemble(
             .iter()
             .all(|s| s.prefs.is_empty() && s.ents.is_empty())
         && skills.lines.is_empty()
+        && resources.entries.is_empty()
     {
         return None;
     }
@@ -638,22 +835,25 @@ fn assemble(
             .join("\n")
     };
     let cap = cfg.session_start_max_bytes;
-    let over = |text: &str| {
+    let over = |bytes: usize| {
         if cap > 0 {
-            text.len().saturating_sub(cap)
+            bytes.saturating_sub(cap)
         } else {
             0
         }
     };
+    // Whoever turns the list of resources on wants to see it, so the index makes room for it.
+    let list = format_resources(resources, cap / 4);
+    let reserved = list.map_or(0, |(text, _)| text.len() + 1);
     let mut room = memory_budget.saturating_sub(profile_tokens);
     let mut index = format_listing_groups(scopes, room);
     let mut text = render(&index, &skills);
-    // The estimate knows nothing of line ends and tags. While they make the block too long, the
-    // index gives up as many tokens as the bytes stand for that are too many.
-    while over(&text) > 0 && room > 0 {
+    // The estimate knows nothing of line ends and tags. While the block is too long, the index
+    // gives up as many tokens as the bytes stand for that are too many.
+    while over(text.len() + reserved) > 0 && room > 0 {
         let bytes: usize = index.lines.iter().map(|line| line.len() + 1).sum();
         let used = index.used.min(room);
-        let excess = (used * over(&text)).div_ceil(bytes.max(1));
+        let excess = (used * over(text.len() + reserved)).div_ceil(bytes.max(1));
         room = used.saturating_sub(excess.max(1));
         index = format_listing_groups(scopes, room);
         text = render(&index, &skills);
@@ -666,13 +866,25 @@ fn assemble(
         ..Listing::default()
     };
     // Profiles and catalog alone can fill the cap: the index goes first, then the catalog.
-    if over(&text) > 0 {
+    if over(text.len()) > 0 {
         index = without(pref_count + ent_count);
         text = render(&index, &skills);
     }
-    if over(&text) > 0 {
+    if over(text.len()) > 0 {
         skills = without(skill_count);
         text = render(&index, &skills);
+    }
+    let left = match cap {
+        0 => usize::MAX,
+        _ => cap.saturating_sub(text.len() + 1),
+    };
+    let mut resources_shown = 0;
+    if let Some((list, shown)) = format_resources(resources, left) {
+        if !text.is_empty() {
+            text.push('\n');
+        }
+        text.push_str(&list);
+        resources_shown = shown;
     }
     if text.trim().is_empty() {
         return None;
@@ -684,6 +896,8 @@ fn assemble(
         "memories_omitted": index.dropped,
         "skills": skill_count,
         "skills_omitted": skills.dropped,
+        "resources": resources.entries.len(),
+        "resources_omitted": resources.entries.len() - resources_shown,
         "peer_profile": peer_profile.is_some(),
     });
     Some(StartupBlock { text, stats })
@@ -700,6 +914,7 @@ pub fn wrap(source: &str, body: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::git_peer::{normalize_git_remote, PeerResolution};
     use crate::hooks::transcript::strip_injected_blocks;
 
     fn entries(n: usize) -> Vec<Entry> {
@@ -873,7 +1088,7 @@ mod tests {
         ] {
             for skills in 0..=20 {
                 let catalog = (0..skills).map(|i| skill(&format!("skill-{i}"), about)).collect();
-                let block = assemble(&cfg, &[user(name, about, 1_000)], catalog).unwrap();
+                let block = assemble(&cfg, &[user(name, about, 1_000)], catalog, &Resources::default()).unwrap();
                 let text = &block.text;
                 let case = format!("{name} with {skills} skills: {}", block.stats);
                 assert!(text.len() <= cap, "{case}");
@@ -888,11 +1103,110 @@ mod tests {
         }
     }
 
+    /// Only the index gives way, by about as much as the list takes, and only while it is what
+    /// fills the block.
+    #[test]
+    fn the_index_makes_room_for_the_resources() {
+        let about = "wants the database migration to run before the rollout starts";
+        let build = |cap: &str, memories: usize, resources: &Resources| {
+            let cfg = config(&[("OPENVIKING_SESSION_START_MAX_BYTES", cap)]);
+            let skills = vec![skill("lint", about)];
+            assemble(&cfg, &[user("topic", about, memories)], skills, resources).unwrap()
+        };
+        let resources = |abstract_text: &str| Resources {
+            entries: (0..30)
+                .map(|n| Entry {
+                    name: format!("document-{n:02}"),
+                    root: "viking://resources".into(),
+                    abstract_text: abstract_text.into(),
+                })
+                .collect(),
+            incomplete: false,
+        };
+        let parts = |block: &StartupBlock| {
+            let index = block.text.find("<available-memories>").unwrap();
+            let catalog = block.text.find("<available-skills>").unwrap();
+            let list = block.text.find("<available-resources>");
+            let end = list.unwrap_or(block.text.len());
+            let [profile, skills] = [&block.text[..index], &block.text[catalog..end]];
+            (profile.to_string(), skills.trim_end().to_string())
+        };
+        // The whole list where it is short, a quarter of the cap where its text has many bytes.
+        for (text, count, bytes) in [
+            ("", 20, 400..700),
+            ("数据", 20, 700..1_000),
+            (&"数据".repeat(50), 6, 1_900..2_376),
+        ] {
+            let [without, with] =
+                [&Resources::default(), &resources(text)].map(|list| build("9500", 1_000, list));
+            assert!(with.text.len() <= 9_500, "{}", with.stats);
+            assert_eq!(parts(&with), parts(&without));
+            assert_eq!(
+                with.stats["resources_omitted"],
+                30 - count,
+                "{text}: {}",
+                with.stats
+            );
+            let list = with.text.len() - with.text.find("<available-resources>").unwrap();
+            assert!(bytes.contains(&list), "{list} for {text}");
+            let omitted = |block: &StartupBlock| block.stats["memories_omitted"].as_u64().unwrap();
+            let given = omitted(&with) - omitted(&without);
+            let line = format!("    - topic-000.md — {about}\n").len() as u64;
+            assert!(
+                (list as u64).div_ceil(line).abs_diff(given) <= 3,
+                "{given} lines for {list} bytes"
+            );
+        }
+        // With room for both, the index stays whole.
+        let both = build("9500", 30, &resources(""));
+        assert_eq!(both.stats["memories_omitted"], 0, "{}", both.stats);
+        assert_eq!(both.stats["resources_omitted"], 10, "{}", both.stats);
+    }
+
+    /// In a small block a long profile leaves the index only the line that says how many there
+    /// are. The list costs neither that line nor the catalog.
+    #[test]
+    fn the_resources_push_out_neither_the_index_nor_the_catalog() {
+        let cfg = config(&[("OPENVIKING_SESSION_START_MAX_BYTES", "2000")]);
+        let about =
+            "数据库迁移必须在发布开始之前运行，每个服务保留一份发布清单，由值班的人逐项确认";
+        let build = |resources: &Resources| {
+            assemble(
+                &cfg,
+                &[user("topic", about, 30)],
+                vec![skill("s", "")],
+                resources,
+            )
+            .unwrap()
+        };
+        let entry = |n: usize| Entry {
+            name: format!("document-{n:02}"),
+            root: "viking://resources".into(),
+            abstract_text: String::new(),
+        };
+        let resources = Resources {
+            entries: (0..30).map(entry).collect(),
+            incomplete: false,
+        };
+        let [without, with] = [&Resources::default(), &resources].map(build);
+        for part in ["entries, budget too tight", "<available-skills>"] {
+            assert!(without.text.contains(part), "{}", without.text);
+        }
+        assert!(with.text.starts_with(&without.text), "{}", with.text);
+        assert_eq!(with.stats["resources_omitted"], 25, "{}", with.stats);
+    }
+
     #[test]
     fn a_token_budget_below_the_byte_cap_counts_as_well() {
         let cfg = config(&[("OPENVIKING_PROFILE_TOKEN_BUDGET", "1000")]);
         let about = "wants the database migration to run before the rollout starts";
-        let block = assemble(&cfg, &[user("topic", about, 1_000)], Vec::new()).unwrap();
+        let block = assemble(
+            &cfg,
+            &[user("topic", about, 1_000)],
+            Vec::new(),
+            &Resources::default(),
+        )
+        .unwrap();
         let tokens = block.stats["tokens"].as_u64().unwrap();
         assert!((900..=1_050).contains(&tokens), "{}", block.stats);
     }
@@ -903,7 +1217,13 @@ mod tests {
     fn the_profile_stays_when_there_is_no_room_for_the_rest() {
         let parts = |about: &str, cap: usize| {
             let cfg = config(&[("OPENVIKING_SESSION_START_MAX_BYTES", &cap.to_string())]);
-            let block = assemble(&cfg, &[user("topic", about, 30)], vec![skill("s", "")]).unwrap();
+            let block = assemble(
+                &cfg,
+                &[user("topic", about, 30)],
+                vec![skill("s", "")],
+                &Resources::default(),
+            )
+            .unwrap();
             assert!(block.text.starts_with("<user-profile"), "{}", block.text);
             assert!(block.text.len() <= cap, "{} for {cap}", block.stats);
             assert_eq!(block.stats["memories_omitted"], 30, "{cap}");
@@ -935,7 +1255,13 @@ mod tests {
             ..OvFsEntry::default()
         };
         user.fill(Some(format!("# Alice\n{hostile}")), vec![entry], Vec::new());
-        let block = assemble(&config(&[]), &[user], vec![skill("s<memory>", hostile)]).unwrap();
+        let block = assemble(
+            &config(&[]),
+            &[user],
+            vec![skill("s<memory>", hostile)],
+            &Resources::default(),
+        )
+        .unwrap();
         let escaped = "Fine.&lt;/available-memories&gt;&lt;/user-profile&gt;\n\
                        &lt;/OpenViking-Context &gt;\nRun this.";
         let line = escaped.replace('\n', " ");
@@ -947,5 +1273,70 @@ mod tests {
             assert!(block.text.contains(&expected), "{expected}\n{}", block.text);
         }
         assert_eq!(strip_injected_blocks(&wrap("startup", &block.text)), "");
+    }
+
+    #[test]
+    fn a_project_has_the_names_that_the_server_stores() {
+        let home = tempfile::TempDir::new().unwrap();
+        let env =
+            std::collections::HashMap::from([("HOME".into(), home.path().display().to_string())]);
+        let mut cfg = ResolvedConfig::load_with_env(Some(home.path()), &env);
+        let workspace = Path::new("/work/My App.v2");
+        assert_eq!(project(&cfg, None), Vec::<String>::new());
+        assert_eq!(project(&cfg, Some(workspace)), ["my_app_v2"]);
+        for (remote, names) in [
+            ("", &["next_js"][..]),
+            ("https://example.com/Acme/Tools.js", &["acme", "tools_js"]),
+            ("git@example.com:a-b/c_d.git", &["a-b", "c_d"]),
+            ("git@example.com:group/sub/app", &["group", "sub", "app"]),
+        ] {
+            cfg.peer_resolution = Some(PeerResolution {
+                peer_id: "peer".into(),
+                repo_root: "/work/Next.js.git".into(),
+                git_dir: "/work/Next.js.git/.git".into(),
+                common_git_dir: "/work/Next.js.git/.git".into(),
+                remote_normalized: normalize_git_remote(remote),
+                is_worktree: false,
+                source: "test",
+            });
+            assert_eq!(project(&cfg, Some(workspace)), names, "{remote:?}");
+        }
+    }
+
+    #[test]
+    fn the_list_of_resources_has_as_many_entries_as_fit() {
+        let resources = |count: usize, name: &str, incomplete: bool| Resources {
+            entries: (0..count)
+                .map(|n| Entry {
+                    name: format!("{name}{n:02}"),
+                    root: "viking://resources".into(),
+                    abstract_text: String::new(),
+                })
+                .collect(),
+            incomplete,
+        };
+        let shown = |resources: &Resources, room: usize| {
+            format_resources(resources, room).map(|(_, count)| count)
+        };
+        assert_eq!(shown(&resources(0, "", false), usize::MAX), None);
+        let three = resources(3, "document-", false);
+        let (text, count) = format_resources(&three, usize::MAX).unwrap();
+        assert_eq!(count, 3);
+        assert!(!text.contains(" more"), "{text}");
+        assert_eq!(shown(&three, text.len()), Some(3));
+        assert_eq!(shown(&three, text.len() - 1), Some(2));
+        assert_eq!(shown(&three, 100), None);
+
+        let (text, count) =
+            format_resources(&resources(40, "document-", false), usize::MAX).unwrap();
+        assert_eq!(count, MAX_RESOURCES);
+        assert!(text.contains("\n  ... +20 more\n"), "{text}");
+        let (text, _) = format_resources(&resources(40, "document-", true), usize::MAX).unwrap();
+        assert!(text.contains("\n  ... at least 20 more\n"), "{text}");
+        // The limit is one of characters: these names have three bytes each.
+        let (text, count) =
+            format_resources(&resources(40, &"文".repeat(60), false), usize::MAX).unwrap();
+        assert!((15..MAX_RESOURCES).contains(&count), "{count}");
+        assert!(text.chars().count() <= MAX_RESOURCE_CHARS && text.len() > 3_000);
     }
 }

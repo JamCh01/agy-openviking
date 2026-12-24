@@ -38,6 +38,7 @@ mod private_turns;
 mod recall_on_error;
 mod recall_preview;
 mod redact_preview;
+mod resource_index;
 mod resume;
 mod retry;
 mod statusline;

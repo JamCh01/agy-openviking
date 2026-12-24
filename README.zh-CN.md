@@ -286,6 +286,7 @@ agy 的 CLI、桌面 App 和 IDE 各有一份插件数据。`doctor` 和 `status
 | `OPENVIKING_PROFILE_TOKEN_BUDGET` | `10000` | 启动画像和记忆索引的 token 预算（`500`–`50000`）。 |
 | `OPENVIKING_SKILL_CATALOG` | `true` | 在启动块中包含 `<available-skills>` 技能清单。 |
 | `OPENVIKING_SKILL_CATALOG_TOKEN_BUDGET` | `1200` | 技能清单的 token 预算；描述放不下时只保留名称。 |
+| `OPENVIKING_RESOURCE_INDEX` | `false` | 在启动块中列出 OpenViking 已索引的文档和仓库（个人配置中的 `resourceIndex`；仓库内的配置文件不能设置它）：与当前仓库同名的在前，其余从新到旧，最多 20 条、1500 字符。放不下时由记忆索引让出空间，最多让出 `OPENVIKING_SESSION_START_MAX_BYTES` 的四分之一。 |
 | `OPENVIKING_SESSION_START_TIMEOUT_MS` | `10000` | 构建启动块的时间预算（`1000`–`28000`），在钩子 30 秒的时限之内。服务端较慢时可调大此值，否则画像会被跳过。 |
 | `OPENVIKING_SESSION_START_MAX_BYTES` | `9500` | 启动块的 UTF-8 字节上限。画像、记忆索引和技能清单的 token 预算会按约 4 字节/token 缩小到上限以内，记忆很多时索引会截短并附“+N more”。只有画像占满了空间，才会省去记忆索引；还不够，再省去技能清单。 |
 | `OPENVIKING_RECALL_DEDUP_TURNS` | `5` | 服务端在多少轮之内不重复给出同一条记忆（`0`–`20`）。 |
@@ -365,7 +366,7 @@ flowchart LR
 
 ### `SessionStart`
 
-- 它检查连接，注入 `<openviking-session>` 状态块和 `<openviking-context source="startup">`：用户和项目画像、记忆索引与技能清单，大小不超过 `sessionStartMaxBytes`。
+- 它检查连接，注入 `<openviking-session>` 状态块和 `<openviking-context source="startup">`：用户和项目画像、记忆索引与技能清单，大小不超过 `sessionStartMaxBytes`。开启 `OPENVIKING_RESOURCE_INDEX` 后，后面还会列出已索引的文档和仓库。
 - 它还会启动空闲补扫。
 - agy 在子 Agent 里也会运行钩子，这时输入中的 `rootConversationId` 指向顶层对话。子 Agent 不会收到启动块。
 
