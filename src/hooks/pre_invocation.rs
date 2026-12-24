@@ -7,6 +7,7 @@ use std::sync::LazyLock;
 use std::time::{Duration, Instant};
 
 use regex::{Captures, Regex};
+use serde::Serialize;
 use serde_json::json;
 use sha2::Sha256;
 
@@ -25,6 +26,8 @@ use crate::wire::{
 const PRE_INVOCATION_BUDGET: Duration = Duration::from_secs(27);
 /// Kept free after recall for the state write and the reply.
 const REPLY_MARGIN: Duration = Duration::from_secs(1);
+/// The longest a recall can take, whatever its deadline.
+pub const RECALL_BUDGET: Duration = PRE_INVOCATION_BUDGET.saturating_sub(REPLY_MARGIN);
 /// Recall does not start with less than this left of the budget.
 pub(super) const MIN_RECALL_WINDOW: Duration = Duration::from_millis(500);
 pub(super) const STATE_LOCK_BUDGET: Duration = Duration::from_millis(150);
@@ -40,7 +43,7 @@ const PRIVATE_TURN_NOTE: &str = "<openviking-context source=\"private-turn\">\nT
 
 /// Executes `PreInvocation` with turn-level SHA-256 deduplication to preserve prompt cache hits.
 pub async fn run(raw_stdin: &str) -> InjectOutput {
-    let budget_end = Instant::now() + PRE_INVOCATION_BUDGET.saturating_sub(REPLY_MARGIN);
+    let budget_end = Instant::now() + RECALL_BUDGET;
     match tokio::time::timeout(
         PRE_INVOCATION_BUDGET,
         Box::pin(run_inner(raw_stdin, budget_end)),
@@ -539,51 +542,48 @@ async fn recall(
         return None;
     }
 
-    let compiled_filters = config::compile_input_filters(&cfg.recall_query_filters);
-    let filtered = config::apply_input_filters(query, &compiled_filters, "user");
-    // `/compact` and other bare commands are not questions; recalled context would only be
-    // folded into the compaction summary.
-    let command_only = is_bare_slash_command(&filtered.text);
-    if filtered.dropped || command_only || filtered.text.chars().count() < cfg.min_query_length {
-        let _ = config::update_conversation_state_with_budget(
-            cfg,
-            conversation_id,
-            STATE_LOCK_BUDGET,
-            |state| {
-                state.last_recall_hash = Some(turn_hash.clone());
-                state.last_recall_at_ms = Some(config::now_epoch_ms());
-                if !cfg.peer_id.is_empty() {
-                    state.peer_id = Some(cfg.peer_id.clone());
-                }
-            },
-        );
-        cfg.log_debug(
-            "hook.pre_invocation",
-            "query_filtered_or_short",
-            json!({ "dropped": filtered.dropped, "len": filtered.text.len(), "command": command_only }),
-        );
-        return None;
-    }
+    let transcript_path = parsed.common.transcript_path.as_deref().map(Path::new);
+    let query = match recall_query(cfg, query, transcript_path) {
+        Ok(query) => query.text,
+        Err(unsent) if unsent.reason == SkipReason::PasswordPrompt => {
+            cfg.log_debug(
+                "hook.pre_invocation",
+                "recall_skipped_password_prompt",
+                json!({}),
+            );
+            return None;
+        }
+        Err(Unsent { reason, rest }) => {
+            let _ = config::update_conversation_state_with_budget(
+                cfg,
+                conversation_id,
+                STATE_LOCK_BUDGET,
+                |state| {
+                    state.last_recall_hash = Some(turn_hash.clone());
+                    state.last_recall_at_ms = Some(config::now_epoch_ms());
+                    if !cfg.peer_id.is_empty() {
+                        state.peer_id = Some(cfg.peer_id.clone());
+                    }
+                },
+            );
+            cfg.log_debug(
+                "hook.pre_invocation",
+                "query_filtered_or_short",
+                json!({
+                    "dropped": reason == SkipReason::Filtered,
+                    "len": rest.len(),
+                    "command": reason == SkipReason::Command,
+                }),
+            );
+            return None;
+        }
+    };
 
     let Ok(client) = OvClient::try_new(cfg.clone()) else {
         return None;
     };
 
     let ov_session_id = format!("agy-{conversation_id}");
-    // The query leaves the machine, so it loses credentials first; the full prompt is sent,
-    // since a shortened one returns different memories.
-    let transcript_path = parsed.common.transcript_path.as_deref().map(Path::new);
-    let (redactor, prompt_open) = transcript::query_redactor(cfg, transcript_path);
-    if prompt_open {
-        // The message can be the password, and nothing in it says so.
-        cfg.log_debug(
-            "hook.pre_invocation",
-            "recall_skipped_password_prompt",
-            json!({}),
-        );
-        return None;
-    }
-    let query = redactor.redact(&filtered.text).into_owned();
     let left = budget_end.saturating_duration_since(Instant::now());
     if left < MIN_RECALL_WINDOW {
         cfg.log_debug(
@@ -641,11 +641,10 @@ async fn recall(
             return None;
         }
     };
-    let recalled = recalled
-        .as_deref()
-        .map(str::trim)
-        .filter(|text| !text.is_empty());
-    snapshot.outcome = if recalled.is_some() {
+    let recalled = recalled.and_then(|text| recall_block(cfg, &text));
+    let (formatted_block, recalled_uris) = recalled.unzip();
+    let recalled_uris = recalled_uris.unwrap_or_default();
+    snapshot.outcome = if formatted_block.is_some() {
         "injected"
     } else {
         "no_relevant"
@@ -653,7 +652,6 @@ async fn recall(
     .to_string();
 
     let now_ms = snapshot.timestamp_ms;
-    let recalled_uris = recalled.map(injected_uris).unwrap_or_default();
     let _ = config::update_conversation_state_with_budget(
         cfg,
         conversation_id,
@@ -673,14 +671,6 @@ async fn recall(
         },
     );
 
-    let formatted_block = recalled.map(wrap_openviking_context).map(|block| {
-        if cfg.usage_view != "off" && cfg.usage_output == "footer" && !recalled_uris.is_empty() {
-            format!("{block}\n{}", usage_footer_request(&recalled_uris))
-        } else {
-            block
-        }
-    });
-
     snapshot.injected_chars = formatted_block
         .as_ref()
         .map_or(0, |block| block.chars().count());
@@ -694,6 +684,111 @@ async fn recall(
         );
     }
     formatted_block
+}
+
+/// The query recall sends for a message, and which setting made it differ from the message.
+pub struct RecallQuery {
+    pub text: String,
+    /// `recallQueryFilters` did.
+    pub filtered: bool,
+    /// `redactSecrets` did.
+    pub redacted: bool,
+}
+
+/// A message recall does not search for.
+pub struct Unsent {
+    pub reason: SkipReason,
+    /// What the filters left of the message.
+    pub rest: String,
+}
+
+/// Why recall does not search for a message.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SkipReason {
+    /// The user keeps the turn out of `OpenViking`.
+    Private,
+    /// A rule in `recallQueryFilters` drops the message.
+    Filtered,
+    /// `/compact` and other bare commands are not questions; recalled context would only be
+    /// folded into the compaction summary.
+    Command,
+    /// Shorter than `minQueryLength`.
+    Short,
+    /// The message can be the password, and nothing in it says so.
+    PasswordPrompt,
+}
+
+/// The steps between a message of the user and the request. The query leaves the machine, so it
+/// loses credentials, also those that only the transcript reveals. The full message is sent, since
+/// a shortened one returns different memories.
+fn recall_query(
+    cfg: &ResolvedConfig,
+    message: &str,
+    transcript_path: Option<&Path>,
+) -> Result<RecallQuery, Unsent> {
+    let compiled_filters = config::compile_input_filters(&cfg.recall_query_filters);
+    let filtered = config::apply_input_filters(message, &compiled_filters, "user");
+    let unsent = |reason| Unsent {
+        reason,
+        rest: filtered.text.clone(),
+    };
+    if filtered.dropped {
+        return Err(unsent(SkipReason::Filtered));
+    }
+    if is_bare_slash_command(&filtered.text) {
+        return Err(unsent(SkipReason::Command));
+    }
+    if filtered.text.chars().count() < cfg.min_query_length {
+        return Err(unsent(SkipReason::Short));
+    }
+    let (redactor, prompt_open) = transcript::query_redactor(cfg, transcript_path);
+    if prompt_open {
+        return Err(unsent(SkipReason::PasswordPrompt));
+    }
+    let text = redactor.redact(&filtered.text).into_owned();
+    Ok(RecallQuery {
+        filtered: filtered.text != message.trim(),
+        redacted: text != filtered.text,
+        text,
+    })
+}
+
+/// The query for a message outside any conversation (`ov-agy recall`): the same steps, without
+/// what a transcript would add.
+pub fn preview_query(cfg: &ResolvedConfig, message: String) -> Result<RecallQuery, Unsent> {
+    let message = UserMessage::read(&PreInvocationInput {
+        common: CommonHookInput {
+            last_user_input: Some(message),
+            ..CommonHookInput::default()
+        },
+        ..PreInvocationInput::default()
+    });
+    let marker = cfg.private_marker.as_deref();
+    if marker.is_some_and(|marker| message.is_private(marker)) {
+        return Err(Unsent {
+            reason: SkipReason::Private,
+            rest: String::new(),
+        });
+    }
+    let text = message.unanswered().map_or("", |(text, _)| text);
+    recall_query(cfg, text, None)
+}
+
+/// What the hook injects for a recalled text, with `usageOutput: footer` followed by the request to
+/// name the sources, and the addresses in it. `None` when the text is empty.
+pub fn recall_block(cfg: &ResolvedConfig, text: &str) -> Option<(String, Vec<String>)> {
+    let text = text.trim();
+    if text.is_empty() {
+        return None;
+    }
+    let uris = injected_uris(text);
+    let mut block = wrap_openviking_context(text);
+    if cfg.usage_view != "off" && cfg.usage_output == "footer" && !uris.is_empty() {
+        block.push('\n');
+        block.push_str(&usage_footer_request(&uris));
+    }
+    Some((block, uris))
 }
 
 /// Computes the fingerprint of the conversation, user step (or byte offset) and text.
@@ -710,13 +805,15 @@ pub fn compute_turn_dedup_hash(conversation_id: &str, turn_id: u64, text: &str) 
     hex::encode(hasher.finalize())
 }
 
-/// The `viking://` URIs a recall block made available, for the per-answer source summary. A
-/// listed hit reads `uri: summary` and prose ends sentences after a URI, so trailing punctuation
-/// is not part of it; a URI that a clipped summary cut short is no URI at all.
+/// Punctuation that follows a URI in a text and is not part of it: a listed hit reads
+/// `uri: summary`, and prose ends sentences after a URI.
+pub const AFTER_URI: [char; 12] = [
+    ':', ';', '.', '!', '?', '：', '；', '。', '！', '？', '，', '、',
+];
+
+/// The `viking://` URIs a recall block made available, for the per-answer source summary. A URI
+/// that a clipped summary cut short is no URI at all.
 fn injected_uris(text: &str) -> Vec<String> {
-    const TRAILING: [char; 12] = [
-        ':', ';', '.', '!', '?', '：', '；', '。', '！', '？', '，', '、',
-    ];
     let mut uris: Vec<String> = text
         .split(|c: char| {
             c.is_whitespace()
@@ -726,7 +823,7 @@ fn injected_uris(text: &str) -> Vec<String> {
                 )
         })
         .filter(|token| !token.ends_with('…'))
-        .map(|token| token.trim_end_matches(TRAILING))
+        .map(|token| token.trim_end_matches(AFTER_URI))
         .filter(|token| token.starts_with("viking://") && token.len() > "viking://".len())
         .map(str::to_string)
         .collect();

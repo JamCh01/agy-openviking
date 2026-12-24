@@ -10,6 +10,7 @@ mod git_peer;
 mod hooks;
 mod mcp_proxy;
 mod output;
+mod recall_preview;
 mod redact;
 mod redact_preview;
 mod rule_search;
@@ -88,6 +89,7 @@ fn main() {
         Command::Statusline => statusline::run(),
         Command::Redact(args) => std::process::exit(redact_preview::run(&args)),
         Command::Forget(args) => exit_with("forget", forget::run(args)),
+        Command::Recall(args) => exit_with("recall", recall_preview::run(args)),
     }
 }
 

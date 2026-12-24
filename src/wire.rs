@@ -368,13 +368,6 @@ pub struct OvRuleSearchRequest {
     pub rule_probability_threshold: Option<f64>,
 }
 
-/// Context assembly statistics inside `OvSearchResult`.
-#[derive(Debug, Clone, Default, Deserialize)]
-pub struct OvContextStats {
-    #[serde(default)]
-    pub rewrite: Option<String>,
-}
-
 /// Context entry returned in `mode: "context"` search responses.
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct OvContextEntry {
@@ -394,6 +387,14 @@ pub struct OvContextEntry {
     /// The deprecated `/recall` preset may carry a `summary` in place of `text`.
     #[serde(default)]
     pub summary: Option<String>,
+    /// This and the two below only describe the hit, so another type than expected in one of
+    /// them must not cost the reply.
+    #[serde(default)]
+    pub score: Option<Value>,
+    #[serde(default)]
+    pub origin: Option<Value>,
+    #[serde(default)]
+    pub detail: Option<Value>,
 }
 
 /// Body of the deprecated `POST /api/v1/search/recall` preset, sent only when the server has
@@ -438,8 +439,9 @@ pub struct OvSearchResult {
     pub digest: Option<String>,
     #[serde(default)]
     pub entries: Vec<OvContextEntry>,
+    /// How the context was put together; the keys depend on the server's version.
     #[serde(default)]
-    pub stats: Option<OvContextStats>,
+    pub stats: Option<Value>,
     #[serde(default)]
     pub memories: Vec<OvMatchedItem>,
     #[serde(default)]

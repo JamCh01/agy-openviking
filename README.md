@@ -131,6 +131,7 @@ printf '%s\n' "$OV_KEY" | ~/.gemini/config/plugins/openviking/scripts/ov-agy set
 | `ov-agy status` | Shows on one screen what the plugin is doing right now. |
 | `ov-agy statusline` | Prints one line for agy's status bar (see below). |
 | `ov-agy setup` | Writes a verified url and key to `ovcli.conf` (see above). |
+| `ov-agy recall [question]` | Searches as automatic recall does and explains the result (see [Checking Recall and Extraction](#checking-recall-and-extraction)). |
 | `ov-agy forget [id]` | Shows what OpenViking keeps of a conversation and, with `--yes`, deletes it (see [Deleting a Saved Conversation](#deleting-a-saved-conversation)). |
 | `ov-agy redact <file>` | Prints a text as credential redaction would send it. |
 | `ov-agy rule-search` | Prints the compiled team Rules that apply to a task, for the `/ov-rule-search` skill. |
@@ -166,6 +167,10 @@ The text report exits 1 when a check fails. `--json` exits 0 and carries `ok`.
   }
 }
 ```
+
+### Checking Recall and Extraction
+
+`ov-agy recall "<question>"` searches as automatic recall would for a message with this text, with the settings of the current directory. It prints the query that was sent, each hit with its score and where it comes from (this project, another one, or shared), what was left out, and the time it took. For a message that automatic recall does not search for, it says why. `--show` adds the text agy would get. The command also works while recall is switched off. The search belongs to no conversation: it leaves no session on the server and writes no file, and memories that a conversation has already been given are not left out.
 
 ### Skills and Subagent
 
@@ -336,7 +341,7 @@ flowchart LR
 | **`PreToolUse` Hook** | `sh ./scripts/ov-agy hook pre-tool` | Stops file tools from opening `viking://` paths. |
 | **`Stop` Hook & Worker** | `sh ./scripts/ov-agy hook stop` -> `ov-agy worker` | Saves finished turns in the background. |
 | **Idle Sweep** | `ov-agy sweep` (started by `SessionStart`) | Replays offline queues and retires old state. |
-| **Commands** | `scripts/ov-agy doctor` / `status` / `statusline` / `setup` / `forget` / `redact` / `rule-search` | See [Commands](#commands). |
+| **Commands** | `scripts/ov-agy doctor` / `status` / `statusline` / `setup` / `recall` / `forget` / `redact` / `rule-search` | See [Commands](#commands). |
 | **Subagent** | `agents/viking-navigator.md` | Explores `viking://` trees in the background. |
 | **Skills** | `skills/*/SKILL.md` | See [Skills and Subagent](#skills-and-subagent). |
 | **Always-On Rule** | `rules/openviking-context.md` | Tells the model how to work with `viking://` paths. |

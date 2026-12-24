@@ -35,6 +35,7 @@ mod late_transcript;
 mod mcp_workspace;
 mod private_turns;
 mod recall_on_error;
+mod recall_preview;
 mod redact_preview;
 mod statusline;
 

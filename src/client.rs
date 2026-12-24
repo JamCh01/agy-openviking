@@ -9,7 +9,7 @@ use reqwest::header::{
     HeaderMap, HeaderName, HeaderValue, AUTHORIZATION, CONTENT_TYPE, USER_AGENT,
 };
 use reqwest::{Certificate, Client, ClientBuilder, RequestBuilder, Response};
-use serde::de::DeserializeOwned;
+use serde::{de::DeserializeOwned, Serialize};
 use serde_json::{json, Value};
 use thiserror::Error;
 use url::Url;
@@ -353,12 +353,7 @@ impl OvClient {
     ) -> Result<Recalled, ClientError> {
         let deadline = Instant::now() + timeout;
         let first = match self.context_search(query, session_id, timeout).await {
-            Ok(text) => {
-                return Ok(Recalled {
-                    text,
-                    via: "context",
-                })
-            }
+            Ok(recalled) => return Ok(recalled),
             Err(miss) if miss.older_may_answer && self.cfg.recall_exclude_uris.is_empty() => {
                 miss.error
             }
@@ -374,12 +369,7 @@ impl OvClient {
             return Err(first);
         };
         match self.legacy_recall(query, left).await {
-            Ok(text) => {
-                return Ok(Recalled {
-                    text,
-                    via: "recall",
-                })
-            }
+            Ok(recalled) => return Ok(recalled),
             Err(miss) if !miss.older_may_answer => return Err(miss.error),
             Err(miss) => self.cfg.log_debug(
                 "client",
@@ -395,7 +385,7 @@ impl OvClient {
             return Err(first);
         };
         match self.fallback_find(query, left).await {
-            Ok(text) => Ok(Recalled { text, via: "find" }),
+            Ok(recalled) => Ok(recalled),
             Err(err) => {
                 self.cfg.log_debug(
                     "client",
@@ -412,7 +402,7 @@ impl OvClient {
         query: &str,
         session_id: &str,
         timeout: Duration,
-    ) -> Result<Option<String>, Miss> {
+    ) -> Result<Recalled, Miss> {
         let exclude_uris: Vec<String> = self
             .cfg
             .recall_exclude_uris
@@ -464,7 +454,8 @@ impl OvClient {
         if !(200..300).contains(&status) {
             return Err(Miss::http(status, &text));
         }
-        rendered_search(status, &text, recall_char_budget(&self.cfg)).map_err(Miss::from)
+        let budget = recall_char_budget(&self.cfg);
+        rendered_search("context", status, &text, budget).map_err(Miss::from)
     }
 
     /// Searches the experience memories for a failed command (`recallOnError`), leaving out
@@ -511,7 +502,7 @@ impl OvClient {
     /// The deprecated `/recall` preset, for servers without the context search. Its request
     /// model forbids extra fields, so only the fields it knows are sent; the character budget
     /// follows the context budget at four characters a token.
-    async fn legacy_recall(&self, query: &str, timeout: Duration) -> Result<Option<String>, Miss> {
+    async fn legacy_recall(&self, query: &str, timeout: Duration) -> Result<Recalled, Miss> {
         let body = OvLegacyRecallRequest {
             query: query.to_string(),
             quotas: legacy_quotas(self.cfg.recall_limit),
@@ -534,14 +525,11 @@ impl OvClient {
         if !(200..300).contains(&status) {
             return Err(Miss::http(status, &text));
         }
-        rendered_search(status, &text, recall_char_budget(&self.cfg)).map_err(Miss::from)
+        let budget = recall_char_budget(&self.cfg);
+        rendered_search("recall", status, &text, budget).map_err(Miss::from)
     }
 
-    async fn fallback_find(
-        &self,
-        query: &str,
-        timeout: Duration,
-    ) -> Result<Option<String>, ClientError> {
+    async fn fallback_find(&self, query: &str, timeout: Duration) -> Result<Recalled, ClientError> {
         let url = format!("{}/api/v1/search/find", self.cfg.base_url);
         let find = async |target: &str| -> Result<Vec<OvMatchedItem>, ClientError> {
             let body = OvFindRequest {
@@ -568,19 +556,25 @@ impl OvClient {
         };
         let (memories, skills) =
             tokio::join!(find("viking://~/memories"), find("viking://~/skills"));
-        let items = match (memories, skills) {
+        let (items, partial) = match (memories, skills) {
             (Err(err), Err(_)) => return Err(err),
-            (Ok(items), Err(_)) | (Err(_), Ok(items)) => items,
+            (Ok(items), Err(err)) | (Err(err), Ok(items)) => (items, Some(err.to_string())),
             (Ok(mut items), Ok(skills)) => {
                 items.extend(skills);
-                items
+                (items, None)
             }
         };
         // Memories and skills compete for the same slots. Each target was asked for the
         // whole limit, so the best hits overall are all here.
         let mut items = rank_hits(items);
         items.truncate(self.cfg.recall_limit);
-        Ok(format_matched_items(&items, recall_char_budget(&self.cfg)))
+        Ok(Recalled {
+            text: format_matched_items(&items, recall_char_budget(&self.cfg)),
+            via: "find",
+            hits: items.iter().map(RecallHit::from).collect(),
+            stats: None,
+            partial,
+        })
     }
 
     /// Appends a message to `POST /api/v1/sessions/{session_id}/messages`,
@@ -1028,12 +1022,57 @@ fn legacy_quotas(limit: usize) -> Value {
     Value::Object(quotas)
 }
 
-/// A recall block and the server path that produced it: `context`, `recall` (the deprecated
+/// What recall found, and the server path that answered: `context`, `recall` (the deprecated
 /// preset) or `find`.
 #[derive(Debug)]
 pub struct Recalled {
+    /// The text to inject, `None` when there is nothing relevant.
     pub text: Option<String>,
     pub via: &'static str,
+    /// The hits in the server's order, raw ones by score. Not every one is in the text.
+    pub hits: Vec<RecallHit>,
+    /// The `stats` of the reply as they came. `find` has none.
+    pub stats: Option<Value>,
+    /// Why a part of the search failed, when the rest of it answered.
+    pub partial: Option<String>,
+}
+
+/// One hit of a recall. What the server did not say is `None`.
+#[derive(Debug, Serialize)]
+pub struct RecallHit {
+    pub uri: String,
+    pub category: Option<String>,
+    pub score: Option<f64>,
+    /// Whose memory it is: `actor_peer`, `self` or `other_peer`.
+    pub origin: Option<String>,
+    /// How much of it the server rendered: `uri`, `abstract`, `overview` or `full`.
+    pub detail: Option<String>,
+}
+
+impl From<&OvContextEntry> for RecallHit {
+    fn from(entry: &OvContextEntry) -> Self {
+        let word = |value: &Option<Value>| value.as_ref()?.as_str().map(str::to_string);
+        Self {
+            uri: entry.uri.clone(),
+            category: entry.category.clone().or_else(|| entry.kind.clone()),
+            score: entry.score.as_ref().and_then(Value::as_f64),
+            origin: word(&entry.origin),
+            detail: word(&entry.detail),
+        }
+    }
+}
+
+impl From<&OvMatchedItem> for RecallHit {
+    fn from(item: &OvMatchedItem) -> Self {
+        let category = item.category.clone().filter(|name| !name.is_empty());
+        Self {
+            uri: item.uri.clone(),
+            category: category.or_else(|| item.context_type.clone()),
+            score: item.score,
+            origin: None,
+            detail: None,
+        }
+    }
 }
 
 /// Why a recall path produced no block, and whether an older path may still answer.
@@ -1091,10 +1130,40 @@ fn time_left(deadline: Instant) -> Option<Duration> {
         .filter(|left| *left >= Duration::from_millis(250))
 }
 
-/// The block in a 2xx search reply, `None` when the server found nothing relevant. Raw hits,
-/// which the server did not fit to a budget, are listed within `budget` characters.
-fn rendered_search(status: u16, text: &str, budget: usize) -> Result<Option<String>, ClientError> {
-    search_result(status, text).map(|result| render_search_result(&result, budget))
+/// What a 2xx search reply on the path `via` holds. Raw hits, which the server did not fit to a
+/// budget, are listed within `budget` characters.
+fn rendered_search(
+    via: &'static str,
+    status: u16,
+    text: &str,
+    budget: usize,
+) -> Result<Recalled, ClientError> {
+    let mut result = search_result(status, text)?;
+    let mut listed = std::mem::take(&mut result.memories);
+    listed.append(&mut result.resources);
+    listed.append(&mut result.skills);
+    let listed = rank_hits(listed);
+    let hits = if result.entries.is_empty() {
+        listed.iter().map(RecallHit::from).collect()
+    } else {
+        result.entries.iter().map(RecallHit::from).collect()
+    };
+    // The reply is a 200 also when the server could not search everything.
+    let errors = result.stats.as_ref();
+    let errors = errors.and_then(|stats| stats.get("retrieval_errors")?.as_array());
+    let errors: Vec<&str> = errors
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .collect();
+    let partial = (!errors.is_empty()).then(|| errors.join("; "));
+    Ok(Recalled {
+        text: render_search_result(&result, &listed, budget),
+        via,
+        hits,
+        stats: result.stats,
+        partial,
+    })
 }
 
 /// The result in a 2xx search reply, empty when the envelope carries none.
@@ -1118,15 +1187,18 @@ fn search_result(status: u16, text: &str) -> Result<OvSearchResult, ClientError>
     Ok(env.result.unwrap_or_default())
 }
 
-fn render_search_result(res: &OvSearchResult, budget: usize) -> Option<String> {
-    if let Some(ref stats) = res.stats {
-        if stats
-            .rewrite
-            .as_deref()
-            .is_some_and(|r| r.eq_ignore_ascii_case("no_relevant"))
-        {
-            return None;
-        }
+/// The text to inject, `None` when the server found nothing relevant. `listed` are the raw hits.
+fn render_search_result(
+    res: &OvSearchResult,
+    listed: &[OvMatchedItem],
+    budget: usize,
+) -> Option<String> {
+    let rewrite = res.stats.as_ref().and_then(|stats| stats.get("rewrite"));
+    if rewrite
+        .and_then(Value::as_str)
+        .is_some_and(|r| r.eq_ignore_ascii_case("no_relevant"))
+    {
+        return None;
     }
 
     if let Some(ref digest) = res.digest {
@@ -1170,12 +1242,7 @@ fn render_search_result(res: &OvSearchResult, budget: usize) -> Option<String> {
         }
     }
 
-    let mut list_items =
-        Vec::with_capacity(res.memories.len() + res.resources.len() + res.skills.len());
-    list_items.extend(res.memories.iter().cloned());
-    list_items.extend(res.resources.iter().cloned());
-    list_items.extend(res.skills.iter().cloned());
-    format_matched_items(&rank_hits(list_items), budget)
+    format_matched_items(listed, budget)
 }
 
 /// Hits gathered from several buckets as one ranking: best score first, the server's order
@@ -1211,7 +1278,7 @@ fn format_matched_items(items: &[OvMatchedItem], budget: usize) -> Option<String
         let full = [&item.content, &item.abstract_text, &item.overview]
             .into_iter()
             .flatten()
-            .map(|text| clip_summary(text))
+            .map(|text| one_line(text, HIT_SUMMARY_MAX_CHARS))
             .find(|summary| !summary.is_empty())
             .map(|summary| format!("{bare}: {summary}"));
         // Every line after the first also costs the newline before it.
@@ -1228,10 +1295,11 @@ fn format_matched_items(items: &[OvMatchedItem], budget: usize) -> Option<String
     (!lines.is_empty()).then(|| lines.join("\n"))
 }
 
-/// A hit's summary on one line, clipped to `HIT_SUMMARY_MAX_CHARS`.
-fn clip_summary(text: &str) -> String {
+/// `text` on one line, clipped to `most` characters.
+#[must_use]
+pub fn one_line(text: &str, most: usize) -> String {
     let line = text.split_whitespace().collect::<Vec<_>>().join(" ");
-    match line.char_indices().nth(HIT_SUMMARY_MAX_CHARS) {
+    match line.char_indices().nth(most) {
         Some((cut, _)) => format!("{}…", line[..cut].trim_end()),
         None => line,
     }

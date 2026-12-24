@@ -137,6 +137,7 @@ This document locks the verified public HTTP REST, MCP Streamable HTTP, configur
   }
   ```
   - Content selection priority: if `stats.rewrite == "no_relevant"`, emit nothing; otherwise `digest` (if non-empty) -> `rendered` (if non-empty) -> formatted `entries` (or `memories`/`resources`/`skills` list items).
+  - `ov-agy recall` (§6) also shows how the hits came about. It reads `uri`, `category` (or `type`), `score`, `origin` (`actor_peer`, `self`, `other_peer`) and `detail` (`uri`, `abstract`, `overview`, `full`) of each entry, `uri`, `category` (or `context_type`) and `score` of each list hit, and of `stats` also `candidates`, `dropped`, `deduped`, `excluded`, `query_expansion`, `planned_queries` and `retrieval_errors`. Any of them can be missing, as on an older server. `retrieval_errors` says that a part of the search failed although the reply is a `200`.
 - **After a failed command** (`recallOnError`, off by default; personal settings or `OPENVIKING_RECALL_ON_ERROR` only): a later model call of a turn (§5.1 says which) sends a search of its own for the experience memories:
   ```json
   {
@@ -154,6 +155,7 @@ This document locks the verified public HTTP REST, MCP Streamable HTTP, configur
   - `exclude_uris` is `recallExcludeUris` plus the state's `recalled_uris` that name a single memory. A recalled text can also mention a folder, which would hide everything in it, or a URI the server cannot resolve, for which it refuses the whole request (`400 INVALID_URI`).
   - The deadline is 2 s, less when the hook's budget ends sooner. An error or a timeout injects nothing; no older endpoint is asked.
   - Only `entries` are read. Scores do not separate related from unrelated notes here, so an entry counts only when its `text` shares two different distinctive words with the query: `[a-z][a-z0-9_]{2,}` in lower case, without the words of every error message and without the folders of absolute paths. At most three entries and 2,400 characters of their text are injected.
+- **By hand** (`ov-agy recall`, §6): the request the hook sends for the same message, after the same steps, with the same deadline and along the same fallback chain, but without `session_id`: the server creates the session a search names and records there what it returned. So `dedup_turns` has no effect, the server does not expand the query, because it does that with the messages of the session, and `redactSecrets` does not know what only a transcript reveals.
 
 ### 2.4 Session Capture & Commit
 - The worker reads completed messages from the full transcript when available and holds its cursor before an in-progress turn. Offline operations replay from `wal/<scope>/pending.jsonl` for the same URL, account, user, key and peer. The legacy `wal/pending.jsonl` is retained for manual recovery.
@@ -492,3 +494,18 @@ Hooks, the worker, the sweep, `mcp-proxy` and `setup` know rules 2 and 5 only. T
 `ov-agy rule-search [--task-context TEXT] [--threshold P] [--json] [--cwd DIR]` reads none of these files and writes none. It takes the task from `--task-context` or stdin, searches the Rules (§2.5) and exits 0 when the server answered, also when no Rule matched, 1 when the search did not run, and 2 for input the server would refuse.
 
 `ov-agy redact FILE` (§2.4) reads none of these files and writes none.
+
+`ov-agy recall [--show] [--json] [--cwd DIR] [QUESTION]` (§2.3) reads none of these files and writes none. It recalls for one message, from the command line or stdin (at most 1 MiB), with the settings of `--cwd` or the current directory. A message the hook does not search for is not searched for here either. While `enabled` or `autoRecall` is off, or `bypassSession` or `bypassSessionPatterns` applies, it says that the hook does not search, and searches all the same. It exits 0 when the server answered or the message is not searched for, 1 when the search failed, and 2 without a question. `--show` adds the text the hook would inject, without control characters and with a tab as four spaces. `--json` prints one object, and every key is always there:
+
+| Key | Content |
+| :--- | :--- |
+| `query` | What was sent, `null` when nothing was. |
+| `skipped` | `null`, or why nothing was sent: `private`, `filtered` (`recallQueryFilters`), `command` (only a slash command) or `short` (`minQueryLength`). |
+| `notes` | Sentences: a setting that keeps the hook from searching, what changed the question, an older endpoint, a part of the search that failed. |
+| `base_url`, `peer`, `peer_scope` | The server, the peer or `null`, and `all` or `actor`. |
+| `via` | The path that answered: `context`, `recall` or `find`, `null` without an answer. |
+| `latency_ms`, `deadline_ms` | `null` when nothing was sent. |
+| `error` | `null`, or why the search failed. `hits` is then empty. |
+| `hits` | In the server's order, those of `find` by score, each with `uri`, `category`, `score`, `origin`, `detail` (`null` when the server does not say) and `injected`, which is whether the injected text names the address. |
+| `stats` | The server's object as it came, `null` for `find`. |
+| `injected_chars`, `block` | The length of the text the hook would inject, and with `--show` the text itself. |
