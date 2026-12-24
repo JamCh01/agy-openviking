@@ -11,7 +11,7 @@ use serde::Serialize;
 use serde_json::json;
 use sha2::Sha256;
 
-use crate::client::OvClient;
+use crate::client::{server_at_least, OvClient};
 use crate::config::{self, ResolvedConfig};
 use crate::hooks::transcript::{self, LatestUserTurn, NewestStep};
 use crate::hooks::{error_recall, resume, skill_experience};
@@ -456,27 +456,6 @@ fn record_compaction(state: &mut ConversationState, step: u64) {
     if state.last_checkpoint_step.is_none_or(|seen| seen < step) {
         state.last_checkpoint_step = Some(step);
         state.pending_summary = None;
-    }
-}
-
-/// Whether a server version such as `v0.5.8` or `0.5.7.dev44` is at least `min`; only the
-/// release part counts, and an unreadable version does not qualify.
-fn server_at_least(version: &str, min: (u64, u64, u64)) -> bool {
-    let mut parts = version
-        .trim()
-        .trim_start_matches(['v', 'V'])
-        .split('.')
-        .map(|part| {
-            part.chars()
-                .take_while(char::is_ascii_digit)
-                .collect::<String>()
-                .parse::<u64>()
-                .ok()
-        });
-    let mut next = || parts.next().flatten();
-    match (next(), next(), next()) {
-        (Some(major), Some(minor), patch) => (major, minor, patch.unwrap_or(0)) >= min,
-        _ => false,
     }
 }
 

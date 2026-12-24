@@ -884,7 +884,7 @@ pub struct LastCaptureSnapshot {
     pub turns_captured: usize,
     /// Waiting in the offline queue after a retryable failure.
     pub turns_queued: usize,
-    /// Rejected for good (401/403/404/422); these turns are not retried.
+    /// Refused for good (such as 400, 404 or 422); these turns are not sent again.
     pub turns_failed: usize,
     #[serde(default)]
     pub batches: usize,

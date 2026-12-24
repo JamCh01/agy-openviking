@@ -71,7 +71,8 @@ that section as the GitHub release notes.
   of the server's model, this command and the doctor name the settings to change.
 - With `resourceIndex: true` in your personal settings or `OPENVIKING_RESOURCE_INDEX=1`, the
   startup block lists the documents and repositories that OpenViking has indexed: first what
-  is named like the current repository, then the newest, at most 20. Off by default.
+  is named like the current repository, then the newest, at most 20. A folder whose
+  description only repeats its name is listed without one. Off by default.
 - Experimental notes for a skill, off by default. With `skillExperience: true` in your
   personal settings or `OPENVIKING_SKILL_EXPERIENCE=1`, the model call after one that opened a
   `SKILL.md` searches the experience memories for the skill's name and description. At most
@@ -97,9 +98,13 @@ that section as the GitHub release notes.
 - `ov-agy doctor` names the agy product each plugin data directory belongs to (`cli`,
   `desktop` or `ide`), also as `host` in the JSON report.
 - A subagent is not captured once the conversation it belongs to must not be captured.
-- The `openviking-memory` skill says which parameters each mode of the `search` tool takes.
-  OpenViking refuses a digest search with `target_uri` or `read_content`, and a list search
-  with `max_tokens` and the other parameters that shape a digest.
+- The `openviking-memory` skill says which parameters each mode of the `search` tool takes and
+  has a ready call for each. OpenViking refuses a digest search with `target_uri` or
+  `read_content`, and a list search with any of the 13 parameters that shape a digest. The
+  digest search gets the user's message word for word.
+- When the rule library is empty, the `/ov-rule-search` skill names the command that fills it,
+  `ov compile rules` (OpenViking 0.6.0 or later). It does not run it, because it costs calls
+  of the server's language model.
 - The README is rewritten in plainer language, in all four languages. Installing comes
   before the architecture, commands and credential redaction have sections of their own, and
   what each hook does is a list instead of one long table cell.
@@ -182,6 +187,15 @@ that section as the GitHub release notes.
   mistake the rest of the conversation went without the policy and the event tags.
 - The idle sweep no longer tries for good to commit what is left of a session that the server
   has deleted. `ov-agy doctor` showed each try as a commit that the server refused.
+- `ov-agy doctor` no longer says that `openviking-server` rejects a top-level `antigravity`
+  block and `server.url` in its `ov.conf`. The server ignores them since 0.4.22, so they are a
+  note for such a server. They stay a warning for an older one, which refuses to start, and
+  when the version is not known.
+- For messages that the server refused for good, `ov-agy doctor` no longer tells you to fix the
+  credentials. Messages refused with 401 or 403 are not among them: they wait in the offline
+  queue until the key works.
+- The `openviking-skills` skill said that the MCP tool `read` returns text only. It returns
+  images and audio too, and `download` fetches a binary file when the `ov` CLI is missing.
 
 ## [0.4.1] - 2026-12-23
 

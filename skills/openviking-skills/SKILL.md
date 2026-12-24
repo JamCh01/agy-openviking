@@ -43,7 +43,7 @@ When SKILL.md relies on helper files:
 2. `read` each file the task needs and write it to `~/.openviking/skills/<name>/` under its relative path; `chmod +x` scripts.
 3. Run them from that directory.
 
-Skip the server's sidecars (`.abstract.md`, `.overview.md`, `.source.json`). `read` returns text only: fetch binary files with `ov get <uri> <local path>` when the `ov` CLI is installed, otherwise tell the user.
+Skip the server's sidecars (`.abstract.md`, `.overview.md`, `.source.json`). `read` returns text, images and audio but writes no file: fetch binary files with `ov get <uri> <local path>` when the `ov` CLI is installed, otherwise with `download(uri="<uri>")`, which answers with a `curl` command. If the server does not list `download`, tell the user.
 
 ## Create or change a skill
 

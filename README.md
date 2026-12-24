@@ -154,7 +154,7 @@ agy keeps separate plugin data for its CLI, desktop app and IDE. `doctor` and `s
 
 - **Plugin install**: manifest, hooks, launcher, MCP entry, enablement in agy, other OpenViking integrations.
 - **Configuration**: sources, url lint, masked key, root-key guard, peer, toggles, proxy variables, TLS roots.
-- **Server**: `/health` with the identity the key resolves to, `/ready`, `/api/v1/system/status`, a read of `viking://~/memories`, and MCP `tools/list`. For a server on this machine, also `ov.conf` settings that stop it from starting or leave idle commits off, and whether anything listens on its port.
+- **Server**: `/health` with the identity the key resolves to, `/ready`, `/api/v1/system/status`, a read of `viking://~/memories`, and MCP `tools/list`. For a server on this machine, also `ov.conf` settings that only plugins read or that leave idle commits off, and whether anything listens on its port.
 - **Memory extraction**: how many commits of the last 7 days OpenViking extracted memories from, how many failed and why, and how many still run.
 - **Recent activity**: last injection, recall and the path that answered it, capture, offline queues, and hook errors in the debug log.
 

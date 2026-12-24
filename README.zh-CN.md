@@ -154,7 +154,7 @@ agy 的 CLI、桌面 App 和 IDE 各有一份插件数据。`doctor` 和 `status
 
 - **插件安装**：manifest、钩子、启动器、MCP 条目、是否在 agy 中启用、其他 OpenViking 集成。
 - **配置**：来源、url 检查、隐去的密钥、Root Key 误用检查、peer、开关、代理变量、TLS 根证书。
-- **服务端**：`/health` 以及密钥对应的身份、`/ready`、`/api/v1/system/status`、试读 `viking://~/memories`、MCP `tools/list`。如果服务端就在本机，还会检查 `ov.conf` 中让它无法启动或让空闲提交保持关闭的设置，以及它的端口上有没有程序在监听。
+- **服务端**：`/health` 以及密钥对应的身份、`/ready`、`/api/v1/system/status`、试读 `viking://~/memories`、MCP `tools/list`。如果服务端就在本机，还会检查 `ov.conf` 中只有插件才读取的设置和让空闲提交保持关闭的设置，以及它的端口上有没有程序在监听。
 - **记忆提取**：最近 7 天的提交中，提取成功、失败和仍在进行的各有多少，以及失败的原因。
 - **近期活动**：最近一次注入、召回以及给出结果的路径、采集、离线队列、调试日志中的钩子错误。
 

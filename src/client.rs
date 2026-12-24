@@ -91,6 +91,28 @@ impl ClientError {
     }
 }
 
+/// Whether a server version such as `v0.5.8` or `0.5.7.dev44` is at least `min`; only the
+/// release part counts, and an unreadable version does not qualify.
+#[must_use]
+pub fn server_at_least(version: &str, min: (u64, u64, u64)) -> bool {
+    let mut parts = version
+        .trim()
+        .trim_start_matches(['v', 'V'])
+        .split('.')
+        .map(|part| {
+            part.chars()
+                .take_while(char::is_ascii_digit)
+                .collect::<String>()
+                .parse::<u64>()
+                .ok()
+        });
+    let mut next = || parts.next().flatten();
+    match (next(), next(), next()) {
+        (Some(major), Some(minor), patch) => (major, minor, patch.unwrap_or(0)) >= min,
+        _ => false,
+    }
+}
+
 /// Measured outcome of a `GET /health` check.
 #[derive(Debug, Clone)]
 pub struct HealthProbe {

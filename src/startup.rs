@@ -520,20 +520,17 @@ impl Resource {
             None => listed.name?,
         };
         let shown = !name.starts_with('.') && listed.access.as_deref() != Some("denied");
+        let about = listed.abstract_text.filter(|a| !is_placeholder(a, &name));
         shown.then(|| Self {
             current: project.last() == Some(&stored_name(&name)),
             name,
             mod_time: listed.mod_time,
-            abstract_text: listed.abstract_text.unwrap_or_default(),
+            abstract_text: about.unwrap_or_default(),
         })
     }
 
     fn into_entry(self, root: &str) -> Entry {
         let mut about = sanitize_inline(&self.abstract_text);
-        // The server says so of a folder that it has not described yet.
-        if about.ends_with("is not ready]") {
-            about.clear();
-        }
         if about.chars().count() > RESOURCE_ABSTRACT_CHARS {
             about = take_chars(&about, RESOURCE_ABSTRACT_CHARS - 1) + "…";
         }
@@ -543,6 +540,16 @@ impl Resource {
             abstract_text: about,
         }
     }
+}
+
+/// Whether `about` is what the server has for the folder `name` in place of a description: the
+/// name as a heading, a note that there is no text, or both.
+fn is_placeholder(about: &str, name: &str) -> bool {
+    let heading = format!("# {name}");
+    let text = about.strip_prefix(&heading).unwrap_or(about).trim();
+    text.is_empty()
+        || text == "[Directory overview is not generated]"
+        || text.ends_with("is not ready]")
 }
 
 /// A name as the server stores the parts of a repository's address, in lower case: `next_js`
