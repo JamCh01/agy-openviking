@@ -58,6 +58,8 @@ struct GitHub {
     asked: Arc<Mutex<Vec<String>>>,
     /// The headers of all of them.
     headers: Arc<Mutex<Vec<HeaderMap>>>,
+    /// Keeps the answers back while it is set.
+    is_slow: Arc<AtomicBool>,
     _server: SpawnedServer,
 }
 
@@ -67,12 +69,14 @@ impl GitHub {
         let files: Arc<Mutex<HashMap<String, Vec<u8>>>> = Arc::default();
         let asked: Arc<Mutex<Vec<String>>> = Arc::default();
         let headers: Arc<Mutex<Vec<HeaderMap>>> = Arc::default();
+        let is_slow: Arc<AtomicBool> = Arc::default();
         let shared = (
             newest.clone(),
             files.clone(),
             asked.clone(),
             headers.clone(),
         );
+        let wait = is_slow.clone();
         let answer =
             move |method: axum::http::Method, AxumPath(path): AxumPath<String>, sent: HeaderMap| {
                 let (newest, files, asked, headers) = &shared;
@@ -93,7 +97,13 @@ impl GitHub {
                         None => StatusCode::NOT_FOUND.into_response(),
                     }
                 };
-                async move { reply }
+                let wait = wait.clone();
+                async move {
+                    while wait.load(Ordering::SeqCst) {
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                    reply
+                }
             };
         let routes = Router::new().route("/releases/{*path}", get(answer));
         let server = spawn_mock_ov_server_with(Arc::default(), routes).await;
@@ -103,6 +113,7 @@ impl GitHub {
             files,
             asked,
             headers,
+            is_slow,
             _server: server,
         }
     }
@@ -386,12 +397,16 @@ impl Machine {
         }
     }
 
-    /// Starts a conversation that begins a check. Every test waits for the end of what it began.
+    /// Starts a conversation that begins a check. GitHub answers after that, because a
+    /// conversation that starts slowly could already tell what its own check found. Every test
+    /// waits for the end of what it began.
     fn begin_check(&self) {
         // So that an error is one of this check.
         self.change_state(|state| state["error"] = Value::Null);
         let before = self.state()["tried_at_ms"].clone();
+        self.github.is_slow.store(true, Ordering::SeqCst);
         self.conversation(&json!({}), &[]);
+        self.github.is_slow.store(false, Ordering::SeqCst);
         assert_ne!(self.state()["tried_at_ms"], before, "no check was started");
     }
 
