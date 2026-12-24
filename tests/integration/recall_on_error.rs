@@ -876,6 +876,16 @@ async fn credentials_stay_out_of_the_query() {
          fatal: [REDACTED:password] was rejected"
     );
 
+    // Neither the command nor its output says what it is, but the user has.
+    let command = format!("./deploy.sh {secret}");
+    let mut steps = failure(&command, 1, &format!("error: {secret} was rejected"));
+    steps[0]["content"] = json!(format!("The root password is {secret}. Deploy the shop."));
+    bench.next_call("said", &steps, &[ON, on[0]]);
+    assert_eq!(
+        bench.searches().last().unwrap()["query"],
+        "./deploy.sh [REDACTED:password]\nerror: [REDACTED:password] was rejected"
+    );
+
     // Only the output says that the argument is a password, and the cut at 300 characters goes
     // through the middle of it.
     let command = format!("deploy {} {secret}", "x".repeat(286));
@@ -884,6 +894,34 @@ async fn credentials_stay_out_of_the_query() {
     let cut = query("cut", &command, &output, &on);
     assert!(!cut.contains(&secret[..4]), "{cut}");
     assert_eq!(cut.lines().next().unwrap().chars().count(), 300, "{cut}");
+}
+
+/// The status line tells how the recall of the prompt went. A search after a failed command says
+/// nothing about that.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_status_line_keeps_the_count_of_the_prompt() {
+    let bench = Bench::start(&json!([
+        note("one", "Fix the build with make."),
+        note("two", "The build needs cmake.")
+    ]))
+    .await;
+    let line = |id: &str| {
+        let envs = worker_envs(bench.temp.path(), &bench.paths);
+        let envs: Vec<(&str, &str)> = envs.iter().map(|(k, v)| (&**k, &**v)).collect();
+        let input = json!({"conversation_id": id, "cwd": bench.temp.path()}).to_string();
+        run_hook_cmd(&["statusline"], &input, &envs).stdout
+    };
+    let steps = failure("cargo build", 101, LINKER_OUTPUT);
+    write_transcript(&bench.transcript("c"), &steps[..1]);
+    let mut first = bench.input("c", 1);
+    first["invocationNum"] = json!(0);
+    assert!(bench.hook(&first, &[ON]).contains("one.md"));
+    let recalled = line("c");
+    assert!(recalled.contains("recall 2 memories"), "{recalled}");
+
+    bench.answer(&json!([linker_note()]));
+    assert!(bench.next_call("c", &steps, &[ON]).contains("linker.md"));
+    assert_eq!(line("c"), recalled);
 }
 
 /// After a compaction, the startup block and the notes come in one message.

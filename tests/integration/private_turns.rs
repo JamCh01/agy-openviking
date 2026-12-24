@@ -4,13 +4,13 @@
 use super::*;
 
 /// One installation of the plugin in a temporary home.
-struct Plugin {
-    temp: TempDir,
+pub(super) struct Plugin {
+    pub(super) temp: TempDir,
     paths: TestConfigPaths,
 }
 
 impl Plugin {
-    fn new(url: &str) -> Self {
+    pub(super) fn new(url: &str) -> Self {
         let temp = TempDir::new().unwrap();
         let paths = setup_test_ovcli(temp.path(), url, "key");
         Self { temp, paths }
@@ -27,7 +27,7 @@ impl Plugin {
     }
 
     /// Writes the transcript of conversation `id` and returns its path.
-    fn transcript(&self, id: &str, records: &[Value]) -> PathBuf {
+    pub(super) fn transcript(&self, id: &str, records: &[Value]) -> PathBuf {
         let path = self.temp.path().join(id).join("transcript.jsonl");
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         write_transcript(&path, records);
@@ -35,7 +35,13 @@ impl Plugin {
     }
 
     /// Runs hook `event` for conversation `id` with `more` on top of the usual fields.
-    fn hook(&self, event: &str, id: &str, more: &Value, envs: &[(&str, &str)]) -> String {
+    pub(super) fn hook(
+        &self,
+        event: &str,
+        id: &str,
+        more: &Value,
+        envs: &[(&str, &str)],
+    ) -> String {
         let mut input = json!({"conversationId": id, "cwd": self.temp.path(),
             "transcriptPath": self.temp.path().join(id).join("transcript.jsonl")});
         for (key, value) in more.as_object().unwrap() {
@@ -54,7 +60,7 @@ impl Plugin {
         self.hook("pre-invocation", id, &input, &[])
     }
 
-    fn worker(&self, id: &str, more: &[&str], envs: &[(&str, &str)]) {
+    pub(super) fn worker(&self, id: &str, more: &[&str], envs: &[(&str, &str)]) {
         let transcript = self.temp.path().join(id).join("transcript.jsonl");
         let transcript = transcript.display().to_string();
         let cwd = self.temp.path().display().to_string();
@@ -72,7 +78,7 @@ impl Plugin {
         assert_eq!(out.exit_code, 0, "{}", out.stderr);
     }
 
-    fn state(&self, id: &str) -> Value {
+    pub(super) fn state(&self, id: &str) -> Value {
         let path = self.paths.plugin_data.join("state");
         fs::read(path.join(format!("{id}.json")))
             .map_or(Value::Null, |bytes| serde_json::from_slice(&bytes).unwrap())
@@ -94,7 +100,7 @@ fn counting_server() -> (String, Arc<AtomicUsize>) {
     (url, connections)
 }
 
-fn user(step: u64, text: &str) -> Value {
+pub(super) fn user(step: u64, text: &str) -> Value {
     json!({"step_index":step,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE",
         "content":format!("<USER_REQUEST>\n{text}\n</USER_REQUEST>")})
 }
@@ -106,21 +112,21 @@ fn shortened(step: u64, text: &str) -> Value {
     record
 }
 
-fn answer(step: u64, text: &str) -> Value {
+pub(super) fn answer(step: u64, text: &str) -> Value {
     json!({"step_index":step,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","content":text})
 }
 
-fn system(step: u64, text: &str) -> Value {
+pub(super) fn system(step: u64, text: &str) -> Value {
     json!({"step_index":step,"source":"SYSTEM","type":"SYSTEM_MESSAGE","status":"DONE","content":text})
 }
 
-fn call(step: u64, command: &str) -> Value {
+pub(super) fn call(step: u64, command: &str) -> Value {
     json!({"step_index":step,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","tool_calls":[
         {"name":"run_command","args":{"CommandLine":command}}
     ]})
 }
 
-fn output(step: u64, text: &str) -> Value {
+pub(super) fn output(step: u64, text: &str) -> Value {
     json!({"step_index":step,"type":"GENERIC","status":"DONE","content":text})
 }
 
@@ -137,7 +143,7 @@ fn sent(mock: &MockServerState, id: &str) -> Vec<String> {
 
 /// Asserts that conversation `id` sent exactly one message for each entry of `expected`, in
 /// this order, and none with `PRIVATE` in it.
-fn assert_sent(mock: &MockServerState, id: &str, expected: &[&str]) {
+pub(super) fn assert_sent(mock: &MockServerState, id: &str, expected: &[&str]) {
     let sent = sent(mock, id);
     let matches = sent.len() == expected.len()
         && sent

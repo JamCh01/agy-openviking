@@ -108,6 +108,7 @@ pub async fn run(args: WorkerArgs) -> Result<()> {
         .clone()
         .or_else(|| initial_state.transcript_path.as_ref().map(PathBuf::from));
     let mut cursor = Cursor::of(&initial_state);
+    let mut earlier = Vec::new();
     let mut turns = Vec::new();
     if let Some(path) = transcript_path.as_deref() {
         let flush_after_ms = args.finalize.then_some(cfg.idle_commit_ms);
@@ -120,6 +121,11 @@ pub async fn run(args: WorkerArgs) -> Result<()> {
                 full: Some(full),
                 in_private_turn: mark_private(&mut delta, cursor.in_private_turn, marker, &steps),
             };
+            if cfg.redact_secrets {
+                let root = args.root_conversation_id.as_deref();
+                let root = root.or(initial_state.root_conversation_id.as_deref());
+                earlier = said_before(path, delta.start_offset, &args.conversation_id, root);
+            }
             turns = delta.turns;
         }
     }
@@ -127,7 +133,7 @@ pub async fn run(args: WorkerArgs) -> Result<()> {
     // 3. Private turns, anti-poisoning sanitization, `captureFilters`, tool parts and the
     //    capture mode.
     let peer_opt = (!cfg.peer_id.trim().is_empty()).then(|| cfg.peer_id.clone());
-    let payloads = build_payloads(&cfg, &turns, peer_opt.as_ref());
+    let payloads = build_payloads(&cfg, &earlier, &turns, peer_opt.as_ref());
 
     let ov_session_id = format!("agy-{}", args.conversation_id);
     let mut uncommitted = initial_state.uncommitted_turns;
@@ -320,17 +326,50 @@ pub async fn run(args: WorkerArgs) -> Result<()> {
     Ok(())
 }
 
+/// What the redactor of a batch learns from besides the batch: the turns before `offset`, and for
+/// a subagent those of the conversation `root` that it got its task from. agy keeps the two
+/// transcripts in directories that differ in the conversation id.
+fn said_before(
+    path: &Path,
+    offset: u64,
+    conversation_id: &str,
+    root: Option<&str>,
+) -> Vec<transcript::RawTranscriptTurn> {
+    let mut turns = Vec::new();
+    if let Some(root) = root {
+        let of_root: PathBuf = path
+            .iter()
+            .map(|part| {
+                if part == conversation_id {
+                    root.as_ref()
+                } else {
+                    part
+                }
+            })
+            .collect();
+        if of_root != path {
+            let of_root = transcript::preferred_transcript(&of_root);
+            turns = transcript::turns_before(&of_root, u64::MAX);
+        }
+    }
+    let own = transcript::preferred_transcript(path);
+    turns.extend(transcript::turns_before(&own, offset));
+    turns
+}
+
 /// The messages a batch of turns becomes: sanitized, filtered, redacted and shaped, with the
-/// step index as `turn_id` and the step's time as `created_at`. Private turns only teach the
-/// redactor. Keyword mode keeps a batch only when the user said something worth remembering in
-/// the others. What is dropped is settled, so the cursor still moves past it.
+/// step index as `turn_id` and the step's time as `created_at`. Private turns and those `earlier`
+/// than the batch only teach the redactor. Keyword mode keeps a batch only when the user said
+/// something worth remembering in the others. What is dropped is settled, so the cursor still
+/// moves past it.
 fn build_payloads(
     cfg: &ResolvedConfig,
+    earlier: &[transcript::RawTranscriptTurn],
     turns: &[transcript::RawTranscriptTurn],
     peer: Option<&String>,
 ) -> Vec<OvAddMessageRequest> {
     let capture_filters = config::compile_input_filters(&cfg.capture_filters);
-    let (redactor, turns) = redact_batch(cfg, turns);
+    let (redactor, turns) = redact_batch(cfg, earlier, turns);
     let payloads: Vec<OvAddMessageRequest> = turns
         .iter()
         .filter(|turn| !turn.private)
@@ -364,37 +403,22 @@ fn build_payloads(
     payloads
 }
 
-/// Teaches a redactor every secret the batch reveals before any of it is shaped, so a password
-/// the user states in one turn also goes from the commands and terminal input of later turns.
-/// What a terminal-input call types right after a password prompt is a password, whatever it
-/// looks like, so that input is replaced in the returned turns.
+/// Teaches a redactor every secret that the batch and the turns before it reveal, before any of it
+/// is shaped, so a password the user states in one turn also goes from the commands and terminal
+/// input of later turns. What a terminal-input call types right after a password prompt is a
+/// password, whatever it looks like, so that input is replaced in the returned turns.
 fn redact_batch<'a>(
     cfg: &ResolvedConfig,
+    earlier: &[transcript::RawTranscriptTurn],
     turns: &'a [transcript::RawTranscriptTurn],
 ) -> (Redactor, Cow<'a, [transcript::RawTranscriptTurn]>) {
     let mut redactor = Redactor::new(cfg);
     if !redactor.enabled() {
         return (redactor, Cow::Borrowed(turns));
     }
-    let mut typed_at_prompt: Vec<(usize, usize)> = Vec::new();
     let mut prompt_open = false;
-    for (turn_idx, turn) in turns.iter().enumerate() {
-        redactor.learn(&turn.text);
-        if turn.role == "user" {
-            prompt_open = false;
-        }
-        for (tool_idx, tool) in turn.tools.iter().enumerate() {
-            if let Some(typed) = redact::typed_input(&tool.name, &tool.input) {
-                if prompt_open {
-                    redactor.learn_secret(typed, "password");
-                    typed_at_prompt.push((turn_idx, tool_idx));
-                }
-            }
-            redactor.learn_value(&tool.input);
-            redactor.learn(&tool.output);
-            prompt_open = redact::ends_with_password_prompt(&tool.output);
-        }
-    }
+    transcript::learn_credentials(&mut redactor, earlier, &mut prompt_open);
+    let typed_at_prompt = transcript::learn_credentials(&mut redactor, turns, &mut prompt_open);
     if typed_at_prompt.is_empty() {
         return (redactor, Cow::Borrowed(turns));
     }
@@ -784,6 +808,7 @@ mod tests {
                 text: text.to_string(),
             }),
             turns: batch(turns),
+            start_offset: 0,
             new_byte_offset: 0,
         };
         let marked = |delta: &TranscriptDelta| -> Vec<bool> {
@@ -845,7 +870,7 @@ mod tests {
                 ("OPENVIKING_REDACT_SECRETS", "1"),
                 ("OPENVIKING_CAPTURE_MODE", mode),
             ];
-            serde_json::to_string(&build_payloads(&cfg(&env), &turns, None)).unwrap()
+            serde_json::to_string(&build_payloads(&cfg(&env), &[], &turns, None)).unwrap()
         };
         let all = sent("semantic");
         assert!(all.contains("[REDACTED:password] works"), "{all}");
@@ -855,7 +880,7 @@ mod tests {
 
     #[test]
     fn messages_carry_the_step_index_and_time() {
-        let payloads = build_payloads(&cfg(&[]), &turns(), None);
+        let payloads = build_payloads(&cfg(&[]), &[], &turns(), None);
         assert_eq!(payloads.len(), 2);
         assert_eq!(payloads[0].turn_id.as_deref(), Some("0"));
         assert_eq!(payloads[1].turn_id.as_deref(), Some("1"));
@@ -873,6 +898,7 @@ mod tests {
     fn user_only_capture_drops_assistant_turns_and_their_tools() {
         let payloads = build_payloads(
             &cfg(&[("OPENVIKING_CAPTURE_ASSISTANT_TURNS", "false")]),
+            &[],
             &turns(),
             None,
         );
@@ -883,10 +909,10 @@ mod tests {
     #[test]
     fn keyword_mode_keeps_a_batch_only_when_the_user_says_something_worth_keeping() {
         let keyword = cfg(&[("OPENVIKING_CAPTURE_MODE", "keyword")]);
-        assert_eq!(build_payloads(&keyword, &turns(), None).len(), 0);
+        assert_eq!(build_payloads(&keyword, &[], &turns(), None).len(), 0);
         let mut turns = turns();
         turns[0].text = "Remember that I prefer cargo nextest".into();
-        let payloads = build_payloads(&keyword, &turns, Some(&"peer-a".to_string()));
+        let payloads = build_payloads(&keyword, &[], &turns, Some(&"peer-a".to_string()));
         assert_eq!(
             payloads.len(),
             2,

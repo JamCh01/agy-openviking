@@ -13,7 +13,9 @@ use regex::Regex;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
-use super::pre_invocation::{neutralize_context_tags, MIN_RECALL_WINDOW, STATE_LOCK_BUDGET};
+use super::pre_invocation::{
+    neutralize_context_tags, wait_for_steps, MIN_RECALL_WINDOW, STATE_LOCK_BUDGET,
+};
 use super::transcript::{self, FailedCommand};
 use crate::client::OvClient;
 use crate::config::{self, ResolvedConfig};
@@ -23,10 +25,6 @@ use crate::wire::{ConversationState, OvContextEntry, PreInvocationInput};
 
 /// Searches one conversation gets.
 const MAX_SEARCHES: usize = 5;
-/// agy can start the hook before the last steps are in the transcript, which is then read again
-/// this often and for this long.
-const TRANSCRIPT_POLL: Duration = Duration::from_millis(50);
-const TRANSCRIPT_WAIT: Duration = Duration::from_millis(300);
 /// How long the model call waits for the search.
 const SEARCH_DEADLINE: Duration = Duration::from_secs(2);
 const MAX_ERROR_LINES: usize = 8;
@@ -68,14 +66,20 @@ pub(super) async fn recall(
 
     let path = parsed.common.transcript_path.as_deref().map(Path::new)?;
     let path = transcript::preferred_transcript(path);
-    let Some(failed) = failed_commands(cfg, &path, parsed.initial_num_steps).await else {
+    let Some(newest) = wait_for_steps(cfg, &path, parsed.initial_num_steps).await else {
         skipped("transcript incomplete");
         return None;
     };
+    let failed = newest.failed_commands;
     if failed.is_empty() {
         return None;
     }
-    let Some(query) = failed.iter().rev().find_map(|f| ErrorQuery::new(cfg, f)) else {
+    let (redactor, _) = transcript::query_redactor(cfg, Some(&path));
+    let query = failed
+        .iter()
+        .rev()
+        .find_map(|f| ErrorQuery::new(&redactor, f));
+    let Some(query) = query else {
         skipped("no error message");
         return None;
     };
@@ -152,36 +156,6 @@ pub(super) async fn recall(
     Some(render(query.exit_code, &notes))
 }
 
-/// The failed commands of the newest model step, once the transcript holds all `steps` steps
-/// that precede the model call. `None` when it stays behind or cannot be read.
-async fn failed_commands(
-    cfg: &ResolvedConfig,
-    path: &Path,
-    steps: Option<u64>,
-) -> Option<Vec<FailedCommand>> {
-    let give_up_at = Instant::now() + TRANSCRIPT_WAIT;
-    let mut waiting = false;
-    loop {
-        let newest = transcript::newest_model_step(path, steps)?;
-        let written = newest.last_step.map_or(0, |step| step.saturating_add(1));
-        if steps.is_none_or(|steps| written >= steps) {
-            return Some(newest.failed_commands);
-        }
-        if Instant::now() >= give_up_at {
-            return None;
-        }
-        if !waiting {
-            waiting = true;
-            cfg.log_debug(
-                "hook.pre_invocation",
-                "error_recall_transcript_behind",
-                json!({ "steps": steps, "written": written }),
-            );
-        }
-        tokio::time::sleep(TRANSCRIPT_POLL).await;
-    }
-}
-
 /// What to search for after one failed command.
 struct ErrorQuery {
     exit_code: i64,
@@ -192,10 +166,7 @@ struct ErrorQuery {
 impl ErrorQuery {
     /// The command and its error messages; `None` when the output has none, as for a `grep`
     /// without a match or a `diff` with differences.
-    fn new(cfg: &ResolvedConfig, failed: &FailedCommand) -> Option<Self> {
-        let mut redactor = Redactor::new(cfg);
-        redactor.learn(&failed.command);
-        redactor.learn(&failed.output);
+    fn new(redactor: &Redactor, failed: &FailedCommand) -> Option<Self> {
         // Credentials go before anything is cut to size, so no part of one stays behind.
         let command = redactor.redact(&failed.command);
         let lines = error_lines(&redactor.redact(&failed.output));

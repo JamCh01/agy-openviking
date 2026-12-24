@@ -10,7 +10,7 @@ use anyhow::Result;
 use regex::Regex;
 use serde_json::{Map, Value};
 
-use crate::config::{self, CompiledFilter};
+use crate::config::{self, CompiledFilter, ResolvedConfig};
 use crate::redact::Redactor;
 use crate::wire::OvMessagePart;
 
@@ -126,6 +126,8 @@ pub struct TranscriptDelta {
     /// start with a new one. After a rewind it can be one that no run has read.
     pub message_before: Option<LatestUserTurn>,
     pub turns: Vec<RawTranscriptTurn>,
+    /// Where the turns start; everything before was read by an earlier run.
+    pub start_offset: u64,
     pub new_byte_offset: u64,
 }
 
@@ -650,17 +652,25 @@ pub fn read_new_turns_from_offset(
     // rewind the cursor can also stand inside a record that agy wrote later; that one is new.
     let effective_start = last_record_end(&mut file, start_offset.min(file_len))?;
     let message_before = latest_user_turn_within(path, effective_start, None);
+    let (turns, new_byte_offset) = read_turns(file, effective_start, u64::MAX, flush_pending)?;
+    Ok(TranscriptDelta {
+        message_before,
+        turns,
+        start_offset: effective_start,
+        new_byte_offset,
+    })
+}
 
-    if effective_start == file_len {
-        return Ok(TranscriptDelta {
-            message_before,
-            turns: Vec::new(),
-            new_byte_offset: effective_start,
-        });
-    }
-
-    file.seek(SeekFrom::Start(effective_start))?;
-    let mut reader = BufReader::new(file);
+/// The turns between two offsets of the transcript, the first of them the start of a record, and
+/// where the next run goes on.
+fn read_turns(
+    mut file: File,
+    start: u64,
+    end: u64,
+    flush_pending: bool,
+) -> Result<(Vec<RawTranscriptTurn>, u64)> {
+    file.seek(SeekFrom::Start(start))?;
+    let mut reader = BufReader::new(file.take(end.saturating_sub(start)));
     let mut line_buf = Vec::new();
     let mut turns = Vec::new();
     // `consumed` counts every byte read; `committed` stops before a step whose tool results
@@ -728,7 +738,7 @@ pub fn read_new_turns_from_offset(
             unconfirmed = None;
         }
         if step_type == "PLANNER_RESPONSE" && is_done(&record) {
-            if let Some(step) = PendingStep::from_record(&record, effective_start + consumed) {
+            if let Some(step) = PendingStep::from_record(&record, start + consumed) {
                 pending = Some(step);
                 consumed += bytes_read as u64;
                 continue;
@@ -752,11 +762,55 @@ pub fn read_new_turns_from_offset(
         committed = before;
     }
 
-    Ok(TranscriptDelta {
-        message_before,
-        turns,
-        new_byte_offset: effective_start + committed,
-    })
+    Ok((turns, start + committed))
+}
+
+/// What the last `2 MiB` before `end` say, for a redactor to learn from; empty when the transcript
+/// cannot be read.
+#[must_use]
+pub fn turns_before(path: &Path, end: u64) -> Vec<RawTranscriptTurn> {
+    let read = || -> Result<_> {
+        let mut file = File::open(path)?;
+        let end = file.metadata()?.len().min(end);
+        let start = last_record_end(&mut file, end.saturating_sub(MAX_TAIL_SCAN_BYTES))?;
+        read_turns(file, start, end, true)
+    };
+    read().map(|(turns, _)| turns).unwrap_or_default()
+}
+
+/// Teaches `redactor` the credentials that `turns` reveal. `prompt_open` says whether the output
+/// before them ends with a password prompt, and then whether the last one here does; the model can
+/// ask the user for the password before it answers one. Returns the calls that typed a password,
+/// as the index of the turn and that of the call.
+pub fn learn_credentials(
+    redactor: &mut Redactor,
+    turns: &[RawTranscriptTurn],
+    prompt_open: &mut bool,
+) -> Vec<(usize, usize)> {
+    let mut typed = Vec::new();
+    for (turn_idx, turn) in turns.iter().enumerate() {
+        redactor.learn(&turn.text);
+        for (tool_idx, tool) in turn.tools.iter().enumerate() {
+            if redactor.learn_tool(&tool.name, Some(&tool.input), &tool.output, prompt_open) {
+                typed.push((turn_idx, tool_idx));
+            }
+        }
+    }
+    typed
+}
+
+/// The redactor for a search query, and whether the last command waits for a password. Like the
+/// capture, the redactor knows what the conversation has revealed, so a password goes from the
+/// query although nothing in there says that it is one.
+#[must_use]
+pub fn query_redactor(cfg: &ResolvedConfig, path: Option<&Path>) -> (Redactor, bool) {
+    let mut redactor = Redactor::new(cfg);
+    let mut prompt_open = false;
+    if let Some(path) = path.filter(|_| redactor.enabled()) {
+        let turns = turns_before(&preferred_transcript(path), u64::MAX);
+        learn_credentials(&mut redactor, &turns, &mut prompt_open);
+    }
+    (redactor, prompt_open)
 }
 
 /// The offset just past the last newline at or before `len`, or 0 when there is none.
@@ -1686,6 +1740,30 @@ mod tests {
             OvMessagePart::Tool { tool_output: Some(output), .. }
                 if output == "[REDACTED:private-key]\nbinarytail"
         ));
+    }
+
+    /// Whole records from the last 2 MiB before a batch, and nothing of the batch.
+    #[test]
+    fn what_was_said_before_ends_where_the_batch_starts() {
+        use serde_json::json;
+        let large = "y".repeat(MAX_TAIL_SCAN_BYTES as usize);
+        let lines = ["far back", &large, "close", "of the batch"].map(
+            |text| json!({"step_index":0,"type":"USER_INPUT","source":"USER_EXPLICIT","content":text}),
+        );
+        let file = write_lines(&lines);
+        let starts = |end: u64| -> Vec<String> {
+            let turns = turns_before(file.path(), end);
+            let start = |turn: &RawTranscriptTurn| turn.text.chars().take(5).collect();
+            turns.iter().map(start).collect()
+        };
+        let size = |lines: &[Value]| lines.iter().map(|line| line.to_string().len() + 1).sum();
+        let batch: usize = size(&lines[..3]);
+        assert_eq!(starts(batch as u64), ["yyyyy", "close"]);
+        // A cursor can stand inside a record after a rewind.
+        assert_eq!(starts(batch as u64 + 9), ["yyyyy", "close"]);
+        assert_eq!(starts(u64::MAX), ["yyyyy", "close", "of th"]);
+        assert_eq!(starts(0), [""; 0]);
+        assert_eq!(turns_before(Path::new("/nonexistent/t.jsonl"), 9), []);
     }
 
     #[test]

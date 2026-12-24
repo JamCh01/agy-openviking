@@ -254,6 +254,41 @@ async fn a_workspace_named_late_still_applies() {
     proxy.finish();
 }
 
+/// Neither silence nor an error tells which folders are open now, so the workspace stays. An
+/// empty list does: there is none.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn only_an_answer_changes_the_workspace() {
+    let up = Arc::new(Upstream::default());
+    let mut proxy = Proxy::start(&up.start().await);
+    proxy.settle(&up);
+    let changed = json!({"jsonrpc":"2.0","method":"notifications/roots/list_changed"});
+
+    proxy.send(&changed);
+    let unanswered = proxy.call_and_get_asked(2);
+    assert_eq!(proxy.read()["id"], 2, "the call does not wait forever");
+    assert_eq!(up.last_call(), some("one", "s-2"));
+
+    let failed = |question: &Value| {
+        let error = json!({"code": -32603, "message": "try again"});
+        json!({"jsonrpc":"2.0","id":question,"error":error})
+    };
+    proxy.send(&failed(&unanswered));
+    proxy.call_and_read(3);
+    assert_eq!(up.last_call(), some("one", "s-2"));
+    proxy.send(&changed);
+    let question = proxy.call_and_get_asked(4);
+    proxy.send(&failed(&question));
+    assert_eq!(proxy.read()["id"], 4);
+    assert_eq!(up.last_call(), some("one", "s-2"));
+
+    proxy.send(&changed);
+    let question = proxy.call_and_get_asked(5);
+    proxy.send(&json!({"jsonrpc":"2.0","id":question,"result":{"roots":[]}}));
+    assert_eq!(proxy.read()["id"], 5);
+    assert_eq!(up.last_call(), (None, Some("s-3".to_string())));
+    proxy.finish();
+}
+
 /// A changed workspace leaves the session of the old one for good, also when the server goes on
 /// with it and refuses a new one. That costs the request, not the proxy.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

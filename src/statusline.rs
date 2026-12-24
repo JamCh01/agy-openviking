@@ -134,7 +134,7 @@ impl StatusLine {
             // Nothing is recalled in such a turn, and the last recall is an earlier one's.
             None
         } else if cfg.auto_recall {
-            state.and_then(|state| describe_recall(&state.last_recall?, state.recalled_uris.len()))
+            state.and_then(|state| describe_recall(&state.last_recall?))
         } else {
             Some(plain("recall off"))
         };
@@ -183,14 +183,14 @@ impl StatusLine {
 }
 
 /// `None` for an outcome this version does not know.
-fn describe_recall(last: &RecallEnd, memories: usize) -> Option<Span> {
+fn describe_recall(last: &RecallEnd) -> Option<Span> {
     let took = Duration::from_millis(last.latency_ms).as_secs_f64();
     match last.outcome.as_str() {
-        "injected" => Some(plain(match memories {
+        "injected" => Some(plain(match last.memories {
             // Not every recalled text names its sources.
             0 => format!("recall {took:.1} s"),
             1 => format!("recall 1 memory, {took:.1} s"),
-            _ => format!("recall {memories} memories, {took:.1} s"),
+            memories => format!("recall {memories} memories, {took:.1} s"),
         })),
         "no_relevant" => Some(plain("nothing relevant")),
         "failed" => Some(yellow("recall failed")),

@@ -13,10 +13,11 @@ use sha2::Sha256;
 use crate::client::OvClient;
 use crate::config::{self, ResolvedConfig};
 use crate::hooks::error_recall;
-use crate::hooks::transcript::{self, LatestUserTurn};
-use crate::redact::Redactor;
+use crate::hooks::transcript::{self, LatestUserTurn, NewestStep};
 use crate::startup;
-use crate::wire::{CommonHookInput, InjectOutput, LastRecallSnapshot, PreInvocationInput};
+use crate::wire::{
+    CommonHookInput, InjectOutput, LastRecallSnapshot, PreInvocationInput, RecallEnd,
+};
 
 /// Hard cap below the 30 s hook timeout in `hooks.json`; the recall request itself is bounded
 /// by a deadline that follows the prompt (`ResolvedConfig::recall_deadline`, 3.8 s for a
@@ -27,6 +28,10 @@ const REPLY_MARGIN: Duration = Duration::from_secs(1);
 /// Recall does not start with less than this left of the budget.
 pub(super) const MIN_RECALL_WINDOW: Duration = Duration::from_millis(500);
 pub(super) const STATE_LOCK_BUDGET: Duration = Duration::from_millis(150);
+/// agy can start the hook before the last steps are in the transcript, which is then read again
+/// this often and for this long.
+const TRANSCRIPT_POLL: Duration = Duration::from_millis(50);
+const TRANSCRIPT_WAIT: Duration = Duration::from_millis(300);
 /// How long a subagent's hook waits for each lock of its conversation to turn capture off.
 const SUBAGENT_LOCK_WAIT: Duration = Duration::from_secs(1);
 
@@ -98,6 +103,15 @@ async fn run_inner(raw_stdin: &str, budget_end: Instant) -> InjectOutput {
             return InjectOutput::empty();
         }
     } else if first_call || (!private && cfg.private_marker.is_some()) {
+        if let Some(path) = parsed
+            .common
+            .transcript_path
+            .as_deref()
+            .filter(|_| first_call)
+        {
+            let path = transcript::preferred_transcript(Path::new(path));
+            wait_for_steps(&cfg, &path, parsed.initial_num_steps).await;
+        }
         // A message sent while agy works can join the running turn, so a later call can be the
         // first one to see the marker.
         let latest = UserMessage::read(&parsed);
@@ -131,6 +145,36 @@ async fn run_inner(raw_stdin: &str, budget_end: Instant) -> InjectOutput {
         InjectOutput::empty()
     } else {
         InjectOutput::new_system(blocks.join("\n\n"))
+    }
+}
+
+/// The newest model step, once the transcript holds all `steps` steps that precede the model call.
+/// `None` when it stays behind or cannot be read.
+pub(super) async fn wait_for_steps(
+    cfg: &ResolvedConfig,
+    path: &Path,
+    steps: Option<u64>,
+) -> Option<NewestStep> {
+    let give_up_at = Instant::now() + TRANSCRIPT_WAIT;
+    let mut waiting = false;
+    loop {
+        let newest = transcript::newest_model_step(path, steps)?;
+        let written = newest.last_step.map_or(0, |step| step.saturating_add(1));
+        if steps.is_none_or(|steps| written >= steps) {
+            return Some(newest);
+        }
+        if Instant::now() >= give_up_at {
+            return None;
+        }
+        if !waiting {
+            waiting = true;
+            cfg.log_debug(
+                "hook.pre_invocation",
+                "transcript_behind",
+                json!({ "steps": steps, "written": written }),
+            );
+        }
+        tokio::time::sleep(TRANSCRIPT_POLL).await;
     }
 }
 
@@ -478,7 +522,7 @@ async fn recall(
     let Ok(Some(_guard)) = config::try_acquire_exclusive_lock(&lock_path) else {
         return None;
     };
-    let user_step = message.recorded.as_ref().and_then(|step| step.step_index);
+    let user_step = message.step();
     let (query, turn_id) = message.unanswered()?;
     let turn_hash = compute_turn_dedup_hash(conversation_id, turn_id, query);
     let existing_state = config::load_conversation_state(cfg, conversation_id);
@@ -528,7 +572,18 @@ async fn recall(
     let ov_session_id = format!("agy-{conversation_id}");
     // The query leaves the machine, so it loses credentials first; the full prompt is sent,
     // since a shortened one returns different memories.
-    let query = Redactor::new(cfg).redact(&filtered.text).into_owned();
+    let transcript_path = parsed.common.transcript_path.as_deref().map(Path::new);
+    let (redactor, prompt_open) = transcript::query_redactor(cfg, transcript_path);
+    if prompt_open {
+        // The message can be the password, and nothing in it says so.
+        cfg.log_debug(
+            "hook.pre_invocation",
+            "recall_skipped_password_prompt",
+            json!({}),
+        );
+        return None;
+    }
+    let query = redactor.redact(&filtered.text).into_owned();
     let left = budget_end.saturating_duration_since(Instant::now());
     if left < MIN_RECALL_WINDOW {
         cfg.log_debug(
@@ -608,7 +663,10 @@ async fn recall(
             state.last_recall_at_ms = Some(now_ms);
             state.recall_turn = user_step;
             state.recalled_uris.clone_from(&recalled_uris);
-            state.last_recall = Some(snapshot.end());
+            state.last_recall = Some(RecallEnd {
+                memories: recalled_uris.len(),
+                ..snapshot.end()
+            });
             if !cfg.peer_id.is_empty() {
                 state.peer_id = Some(cfg.peer_id.clone());
             }

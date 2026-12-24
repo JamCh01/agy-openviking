@@ -429,12 +429,11 @@ impl WalStore {
 /// the entries that revealed something.
 fn redact_entries(cfg: &ResolvedConfig, entries: &mut [WalEntry]) {
     // Of each conversation: whether its last output asks for a password. The model answers it in
-    // its next message; one of the user ends the wait.
+    // a later message.
     let mut prompts: HashMap<String, bool> = HashMap::new();
     let mut redactors: HashMap<String, Redactor> = HashMap::new();
     for entry in entries.iter() {
         let prompt_open = prompts.entry(entry.session_id.clone()).or_default();
-        *prompt_open &= entry.role.as_deref() != Some("user");
         redactors
             .entry(entry.session_id.clone())
             .or_insert_with(|| Redactor::new(cfg))
@@ -443,7 +442,6 @@ fn redact_entries(cfg: &ResolvedConfig, entries: &mut [WalEntry]) {
     prompts.clear();
     for entry in entries {
         let prompt_open = prompts.entry(entry.session_id.clone()).or_default();
-        *prompt_open &= entry.role.as_deref() != Some("user");
         redactors[&entry.session_id].redact_parts(&mut entry.parts, prompt_open);
     }
 }
@@ -520,8 +518,8 @@ mod tests {
         assert_eq!(WalStore::new(&other_server).stats().entry_count, 0);
     }
 
-    /// The model reads a prompt before it types the answer, so the two are in two messages. A
-    /// message of the user ends the wait for it, one in another conversation does not.
+    /// The model reads a prompt before it types the answer, so the two are in two messages. It can
+    /// ask the user for the password in between.
     #[test]
     fn a_password_typed_at_a_prompt_leaves_the_queue() {
         let data = tempfile::TempDir::new().unwrap();
@@ -561,7 +559,7 @@ mod tests {
         let mut queue = [
             asked("a"),
             asked("b"),
-            said("b", "Do not log in."),
+            said("b", "Use status-42."),
             typed("a", "Typed-Pa55word"),
             typed("b", "status-42"),
             typed("a", "uptime -p"),
@@ -570,7 +568,9 @@ mod tests {
             asked("c"),
         ];
         let mut expected = queue.clone();
+        expected[2] = said("b", "Use [REDACTED:password].");
         expected[3] = typed("a", "[REDACTED]");
+        expected[4] = typed("b", "[REDACTED]");
         expected[6] = said("a", "Forget [REDACTED:password].");
         redact_entries(&cfg, &mut queue);
         for (entry, expected) in queue.iter().zip(&expected) {

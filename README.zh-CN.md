@@ -188,13 +188,15 @@ agy 的 CLI、桌面 App 和 IDE 各有一份插件数据。`doctor` 和 `status
 默认关闭。用 `OPENVIKING_REDACT_SECRETS=true` 或个人配置中的 `redactSecrets` 开启；仓库内的配置文件不能设置它。开启后，采集的消息、工具调用及其结果、离线队列（包括更早入队的条目）、召回查询和规则检索，都会在写入或发送之前去掉这些凭证：
 
 - 命令行中的密码（`-p`、`--password`、`sshpass`、`mysql -p…`、`curl -u`、`openssl pass:`）；
-- 在密码提示符下输入的内容，以及同一批次中其他位置出现的相同值；
+- 在密码提示符下输入的内容，包括你在消息里告诉模型、由它输入的密码；
 - 机密的环境变量和配置赋值，以及 `user:pass@host`；
 - `Authorization`、Bearer 和 API 密钥请求头；
 - 已知格式的令牌（GitHub、GitLab、Slack、OpenAI 和 Anthropic、AWS、Google、Stripe、npm、PyPI、Hugging Face、JWT）；
 - 私钥块；
 - “password is …”和“密码是 …”这类陈述；
 - 已配置的 OpenViking 密钥，以及机密的额外请求头。
+
+识别出的值，在没有任何标记表明它是机密的地方也会去掉：同一批次的其他位置、之后的消息，以及这个对话的子 Agent。太短的值和普通单词除外，因为正常文字里也会有它们。为此 `ov-agy` 最多读取对话最近的 2 MiB；在那之前出现的密码，只在符合上面某条规则的地方去掉。
 
 代码、`$DB_PASSWORD` 或 `<password>` 这类占位符、哈希值、ID 和测试输出保持原样。
 
