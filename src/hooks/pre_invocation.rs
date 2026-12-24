@@ -418,12 +418,28 @@ async fn recall(
             snapshot.outcome = "failed".to_string();
             snapshot.error = Some(err.to_string().chars().take(300).collect());
             let _ = config::write_json_atomic(&cfg.last_recall_path(), &snapshot);
+            let _ = config::update_conversation_state_with_budget(
+                cfg,
+                conversation_id,
+                STATE_LOCK_BUDGET,
+                |state| state.last_recall = Some(snapshot.end()),
+            );
             return None;
         }
     };
+    let recalled = recalled
+        .as_deref()
+        .map(str::trim)
+        .filter(|text| !text.is_empty());
+    snapshot.outcome = if recalled.is_some() {
+        "injected"
+    } else {
+        "no_relevant"
+    }
+    .to_string();
 
     let now_ms = snapshot.timestamp_ms;
-    let recalled_uris = recalled.as_deref().map(injected_uris).unwrap_or_default();
+    let recalled_uris = recalled.map(injected_uris).unwrap_or_default();
     let _ = config::update_conversation_state_with_budget(
         cfg,
         conversation_id,
@@ -433,35 +449,24 @@ async fn recall(
             state.last_recall_at_ms = Some(now_ms);
             state.recall_turn = user_step;
             state.recalled_uris.clone_from(&recalled_uris);
+            state.last_recall = Some(snapshot.end());
             if !cfg.peer_id.is_empty() {
                 state.peer_id = Some(cfg.peer_id.clone());
             }
         },
     );
 
-    let formatted_block = recalled
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(wrap_openviking_context)
-        .map(|block| {
-            if cfg.usage_view != "off" && cfg.usage_output == "footer" && !recalled_uris.is_empty()
-            {
-                format!("{block}\n{}", usage_footer_request(&recalled_uris))
-            } else {
-                block
-            }
-        });
+    let formatted_block = recalled.map(wrap_openviking_context).map(|block| {
+        if cfg.usage_view != "off" && cfg.usage_output == "footer" && !recalled_uris.is_empty() {
+            format!("{block}\n{}", usage_footer_request(&recalled_uris))
+        } else {
+            block
+        }
+    });
 
     snapshot.injected_chars = formatted_block
         .as_ref()
         .map_or(0, |block| block.chars().count());
-    snapshot.outcome = if formatted_block.is_some() {
-        "injected"
-    } else {
-        "no_relevant"
-    }
-    .to_string();
     let _ = config::write_json_atomic(&cfg.last_recall_path(), &snapshot);
 
     if let Some(ref block) = formatted_block {

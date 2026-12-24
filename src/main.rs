@@ -13,6 +13,7 @@ mod rule_search;
 mod setup;
 mod startup;
 mod status;
+mod statusline;
 mod sweep;
 mod wal;
 mod wire;
@@ -30,7 +31,8 @@ use crate::cli::{Cli, Command, HookEvent};
 use crate::wire::InjectOutput;
 
 /// Entrypoint intentionally omits `#[tokio::main]`:
-/// - `hook pre-tool` and `hook stop` run on a zero-Tokio synchronous fast path (`< 1ms`).
+/// - `hook pre-tool` and `hook stop` run on a zero-Tokio synchronous fast path (`< 1ms`);
+///   `statusline` needs no runtime either.
 /// - Async subcommands construct a single-threaded `new_current_thread` Tokio runtime.
 fn main() {
     let cli = match Cli::try_parse() {
@@ -80,6 +82,7 @@ fn main() {
         Command::Status(args) => exit_with("status", status::run(args)),
         Command::Setup(args) => exit_with("setup", setup::run(args)),
         Command::RuleSearch(args) => exit_with("rule-search", rule_search::run(args)),
+        Command::Statusline => statusline::run(),
     }
 }
 

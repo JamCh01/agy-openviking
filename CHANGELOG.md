@@ -11,8 +11,23 @@ that section as the GitHub release notes.
 
 ## [Unreleased]
 
+### Added
+
+- `ov-agy status` and `ov-agy doctor` take `--host cli|desktop|ide|all` to look at another
+  agy product. `all` gives each product a block of its own, or a section in the doctor. For
+  a product the plugin has not run in, they print one line on stderr and exit 2. `status`
+  names the product of its data directory, as `host` in JSON.
+- `ov-agy statusline` prints one line for the status bar of agy's CLI, such as
+  `OpenViking capturing · recall 4 memories, 0.8 s · queue 12`. It reads local files only.
+  The README shows the entry to add to the CLI's `settings.json`.
+
 ### Changed
 
+- In a terminal and in the agent's shell, `status` and `doctor` read the data directory of
+  the current conversation, else of the product that was active last. They used to read
+  `~/.openviking/agy-plugin` and reported no activity while the hooks were at work. The
+  doctor's "agy last wrote plugin state to" warning now appears only when a variable names
+  another data directory.
 - `ov-agy doctor` names the agy product each plugin data directory belongs to (`cli`,
   `desktop` or `ide`), also as `host` in the JSON report.
 - The README is rewritten in plainer language, in all four languages. Installing comes
@@ -21,6 +36,8 @@ that section as the GitHub release notes.
 
 ### Fixed
 
+- An environment variable that is not UTF-8 no longer aborts the hooks and commands. With
+  one set, nothing was recalled or captured.
 - After a compaction, the model is told that OpenViking keeps the full conversation only
   when it does. With `autoCapture` off there was no record, and the note sent the model
   looking for one.

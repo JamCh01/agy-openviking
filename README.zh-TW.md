@@ -129,6 +129,7 @@ printf '%s\n' "$OV_KEY" | ~/.gemini/config/plugins/openviking/scripts/ov-agy set
 | :--- | :--- |
 | `ov-agy doctor` | 檢查安裝、設定、伺服器和近期活動，並提供每個問題的修正方式。同一個 agy 裡還有第二個 OpenViking 整合時，也會提示。 |
 | `ov-agy status` | 用一個畫面顯示外掛目前在做什麼。 |
+| `ov-agy statusline` | 輸出一行文字，供 agy 的狀態列顯示（見下文）。 |
 | `ov-agy setup` | 將驗證過的網址和金鑰寫入 `ovcli.conf`（見上文）。 |
 | `ov-agy rule-search` | 列出適用於某個任務的團隊規範（編譯後的），供 `/ov-rule-search` 技能使用。 |
 
@@ -138,7 +139,10 @@ printf '%s\n' "$OV_KEY" | ~/.gemini/config/plugins/openviking/scripts/ov-agy set
 ~/.gemini/config/plugins/openviking/scripts/ov-agy doctor
 ~/.gemini/config/plugins/openviking/scripts/ov-agy doctor --json
 ~/.gemini/config/plugins/openviking/scripts/ov-agy status
+~/.gemini/config/plugins/openviking/scripts/ov-agy status --host desktop
 ```
+
+agy 的 CLI、桌面 App 和 IDE 各有一份外掛資料。`doctor` 和 `status` 預設讀取最近使用的那一份；在對話中執行時，讀取保存該對話的那一份。用 `--host cli`、`desktop`、`ide` 或 `all` 可以指定；外掛沒有在該產品中執行過時，結束代碼是 2。
 
 `doctor` 的檢查結果標示為 ok/info/warn/fail，分為四個部分：
 
@@ -147,7 +151,19 @@ printf '%s\n' "$OV_KEY" | ~/.gemini/config/plugins/openviking/scripts/ov-agy set
 - **伺服器**：`/health` 以及金鑰對應的身分、`/ready`、`/api/v1/system/status`、試讀 `viking://~/memories`、MCP `tools/list`。如果伺服器就在本機，還會檢查 `ov.conf` 中讓它無法啟動或讓閒置提交維持停用的設定，以及它的連接埠上有沒有程式在監聽。
 - **近期活動**：最近一次注入、檢索以及提供結果的路徑、擷取、離線佇列、除錯日誌中的掛鉤錯誤。
 
-有檢查失敗時，文字報告的結束代碼是 1。`--json` 的結束代碼一律是 0，並帶有 `ok` 欄位。
+有檢查失敗時，文字報告的結束代碼是 1。`--json` 的結束代碼是 0，並帶有 `ok` 欄位。
+
+`statusline` 用於 agy CLI 的狀態列。它輸出一行文字，例如 `OpenViking capturing · recall 4 memories, 0.8 s`：目前的對話是否正在擷取、最近一次檢索找到什麼、離線佇列中有多少筆等待送出。它只讀取本機檔案。若要啟用，將以下內容加入 `~/.gemini/antigravity-cli/settings.json`：
+
+```json
+{
+  "statusLine": {
+    "type": "command",
+    "command": "sh ~/.gemini/config/plugins/openviking/scripts/ov-agy statusline",
+    "stack_with_default": true
+  }
+}
+```
 
 ### 技能與子代理
 
@@ -284,7 +300,7 @@ flowchart LR
 | **`PreToolUse` 掛鉤** | `sh ./scripts/ov-agy hook pre-tool` | 阻止檔案工具開啟 `viking://` 路徑。 |
 | **`Stop` 掛鉤與 worker** | `sh ./scripts/ov-agy hook stop` -> `ov-agy worker` | 在背景儲存已完成的輪次。 |
 | **閒置補掃** | `ov-agy sweep`（由 `SessionStart` 啟動） | 重播離線佇列，清除舊狀態。 |
-| **指令** | `scripts/ov-agy doctor` / `status` / `setup` / `rule-search` | 見[指令](#指令)。 |
+| **指令** | `scripts/ov-agy doctor` / `status` / `statusline` / `setup` / `rule-search` | 見[指令](#指令)。 |
 | **子代理** | `agents/viking-navigator.md` | 在背景查閱 `viking://` 目錄樹。 |
 | **技能** | `skills/*/SKILL.md` | 見[技能與子代理](#技能與子代理)。 |
 | **常駐規則** | `rules/openviking-context.md` | 告訴模型如何使用 `viking://` 路徑。 |

@@ -615,6 +615,10 @@ pub struct ConversationState {
     pub recall_turn: Option<u64>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub recalled_uris: Vec<String>,
+    /// How this conversation's last recall ended, for the status line. `last-recall.json` holds
+    /// the last one of any conversation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_recall: Option<RecallEnd>,
     /// Turn whose source summary was already shown.
     #[serde(default)]
     pub usage_reported_turn: Option<u64>,
@@ -651,6 +655,15 @@ impl ConversationState {
     }
 }
 
+/// How a recall ended and how long it took.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RecallEnd {
+    /// `injected`, `no_relevant` or `failed`.
+    pub outcome: String,
+    pub latency_ms: u64,
+}
+
 /// Outcome of the latest recall attempt, written to `<plugin data>/last-recall.json`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LastRecallSnapshot {
@@ -674,6 +687,17 @@ pub struct LastRecallSnapshot {
     /// The deadline recall had for this query, after the hook budget capped it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub deadline_ms: Option<u64>,
+}
+
+impl LastRecallSnapshot {
+    /// What the conversation's own state keeps of it.
+    #[must_use]
+    pub fn end(&self) -> RecallEnd {
+        RecallEnd {
+            outcome: self.outcome.clone(),
+            latency_ms: self.latency_ms,
+        }
+    }
 }
 
 /// Outcome of the latest capture pass, written to `<plugin data>/last-capture.json`.

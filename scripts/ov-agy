@@ -70,9 +70,10 @@ fi
 
 # Hooks run under 5-second budgets, and older agy fails a tool call whose PreToolUse hook times
 # out (CLI before 1.5.25, desktop app before 2.39.0) or prints no decision (CLI before 1.5.30,
-# desktop app before 2.41.1). A cold start therefore answers hooks at once with a neutral result
-# and leaves the download to one background fetch; commands such as mcp-proxy and doctor wait
-# for it.
+# desktop app before 2.41.1). agy also kills a status line after 5 seconds and gives up on it
+# after 30 failures in a row. A cold start therefore answers hooks at once with a neutral result,
+# the status line with none, and leaves the download to one background fetch; commands such as
+# mcp-proxy and doctor wait for it.
 start_background_fetch() {
     lock_dir="$DATA_DIR/locks/fetch-v${VERSION}.lock"
     mkdir -p "$DATA_DIR/locks" 2>/dev/null || return 0
@@ -92,13 +93,12 @@ start_background_fetch() {
 }
 
 if [ ! -x "$CACHED_BIN" ]; then
-    if [ "${1:-}" = "hook" ]; then
+    if [ "${1:-}" = "hook" ] || [ "${1:-}" = "statusline" ]; then
         [ -t 0 ] || cat >/dev/null 2>&1 || :
-        if [ "${2:-}" = "pre-tool" ]; then
-            printf '%s\n' '{"decision":"ask"}'
-        else
-            printf '%s\n' '{}'
-        fi
+        case "$1 ${2:-}" in
+            "hook pre-tool") printf '%s\n' '{"decision":"ask"}' ;;
+            hook*)           printf '%s\n' '{}' ;;
+        esac
         start_background_fetch
         exit 0
     fi
