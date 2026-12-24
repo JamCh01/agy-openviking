@@ -26,6 +26,13 @@ const CONVERSATION_LOCK_WAIT: Duration = Duration::from_secs(60);
 /// Server limit for `POST /api/v1/sessions/{id}/messages/batch`.
 const BATCH_LIMIT: usize = 100;
 
+/// The commit policy and the event tags of a session go out again with the first messages that are
+/// delivered this long after the server accepted them. `OpenViking` 0.6.0 has a task that deletes
+/// sessions without activity for some days (`directory_expire`), and the next message creates such
+/// a session without them. One day is the least it takes, and accepting them counts as activity,
+/// so the task cannot delete the session any sooner.
+const RESEND_CONFIG_AFTER_MS: u64 = 24 * 60 * 60 * 1000;
+
 /// Executes a single locked capture + WAL replay pass for `args.conversation_id`.
 pub async fn run(args: WorkerArgs) -> Result<()> {
     let cfg = ResolvedConfig::load(args.cwd.as_deref());
@@ -199,9 +206,20 @@ pub async fn capture(
     let mut policy_unsupported = initial_state.commit_policy_unsupported;
     let mut policy_stored = initial_state.commit_policy.clone();
     let mut tags_stored = initial_state.event_tags.clone();
+    let mut accepted_ms = initial_state.session_config_ms;
+    let mut accepted_by = initial_state.session_config_scope.clone();
+    // This server has had the session, with this user, and accepted its settings.
+    let known_here = accepted_by.as_deref() == Some(wal.scope());
     let session_exists = sent.delivered > 0 || initial_state.total_captured_turns > 0;
     if !offline && session_exists && !policy_unsupported {
-        if policy_stored.as_deref() == Some(policy_key.as_str()) && tags_stored == cfg.event_tags {
+        let now = config::now_epoch_ms();
+        let unchanged =
+            policy_stored.as_deref() == Some(policy_key.as_str()) && tags_stored == cfg.event_tags;
+        // Without a delivery nothing proves that the session is there to take them.
+        let outdated = sent.delivered > 0
+            && (!known_here
+                || accepted_ms.is_none_or(|at| now.saturating_sub(at) > RESEND_CONFIG_AFTER_MS));
+        if unchanged && !outdated {
             policy_outcome = Some("kept");
         } else {
             let session_config = OvSessionConfigRequest {
@@ -215,6 +233,8 @@ pub async fn capture(
                 Ok(true) => {
                     policy_stored = Some(policy_key.clone());
                     tags_stored.clone_from(&cfg.event_tags);
+                    accepted_ms = Some(now);
+                    accepted_by = Some(wal.scope().to_string());
                     policy_outcome = Some("set");
                 }
                 Ok(false) => {
@@ -261,13 +281,16 @@ pub async fn capture(
             false
         };
         if due && args.finalize && sent.delivered == 0 && wal_batch.is_empty() && !offline {
-            // Nothing new went out: the server's threshold or idle commit may have taken it.
-            if let Ok(meta) = client.session_meta(&ov_session_id).await {
-                if meta.pending_tokens == Some(0) {
-                    commit = "skipped";
-                    uncommitted = 0;
-                    uncommitted_bytes = 0;
-                }
+            // Nothing new went out: the server's threshold or idle commit may have taken it, or
+            // the server has deleted the session. One that never had it says nothing with a 404.
+            let nothing_left = match client.session_meta(&ov_session_id).await {
+                Ok(meta) => meta.pending_tokens == Some(0),
+                Err(err) => known_here && err.is_not_found(),
+            };
+            if nothing_left {
+                commit = "skipped";
+                uncommitted = 0;
+                uncommitted_bytes = 0;
             }
         }
         if due && commit == "pending" {
@@ -309,6 +332,8 @@ pub async fn capture(
             state.commit_policy.clone_from(&policy_stored);
             state.commit_policy_unsupported = policy_unsupported;
             state.event_tags.clone_from(&tags_stored);
+            state.session_config_ms = accepted_ms;
+            state.session_config_scope.clone_from(&accepted_by);
             if args.with_summary {
                 state.pending_summary = archive.map(|archive_uri| PendingSummary {
                     archive_uri,

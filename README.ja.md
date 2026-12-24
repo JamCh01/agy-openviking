@@ -411,7 +411,7 @@ agy 1.5.16 の ACP `session/load` は会話履歴を復元しますが、`Sessio
 - エラーで終わらなかった Stop のたびに、完了したメッセージを 100 件ずつ `agy-{conversationId}` に送ります。本文はそのまま送り、取り除くのは NUL 文字と、`redactSecrets` が有効なときの認証情報だけです。ツール呼び出しはそれぞれ結果と組にして `tool` part にします。まだ実行中のツールの結果は、後の Stop まで待ちます。
 - 各メッセージには、ログ上のステップを `turn_id`、そのステップの時刻を `created_at` として付けます。
 - `OPENVIKING_CAPTURE_MODE=keyword` では、ユーザーが何かを覚えておくよう求めているか、好み・決定・個人的な事実を述べているバッチだけを残します。
-- セッションに初めて書き込んだ後、worker はそのセッションの `auto_commit_policy` を設定します。以後は、未コミットの token が `commitTokenThreshold` に達するか、`commitIdleSeconds` の間アイドル状態が続くと、サーバーがコミットします（OpenViking 0.4.14+。それより古いサーバーでは、worker が自分で閾値を見てコミットします）。
+- セッションに初めて書き込んだ後、worker はそのセッションの `auto_commit_policy` を設定します。以後は、未コミットの token が `commitTokenThreshold` に達するか、`commitIdleSeconds` の間アイドル状態が続くと、サーバーがコミットします（OpenViking 0.4.14+。それより古いサーバーでは、worker が自分で閾値を見てコミットします）。ポリシーとイベントタグを送り直すのは、変更があったとき、設定を別のサーバーに変えたとき、前回から 1 日を過ぎて新しいメッセージがあるときです。最後の場合は、その間にサーバーがセッションを削除している可能性があるためです。
 - worker は該当するオフラインキューも再送し、この回の処理を `last-capture.json` に記録します。
 
 ### アイドル掃除

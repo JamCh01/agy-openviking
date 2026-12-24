@@ -79,12 +79,14 @@ impl ClientError {
     }
 
     /// Whether `OpenViking` itself said that it does not have the session or file. The 404 page
-    /// of a proxy says nothing about it.
+    /// of a proxy says nothing about it. Nor does the server's answer to a path it does not know,
+    /// which has the same code and the message `Not Found`.
     #[must_use]
     pub fn is_not_found(&self) -> bool {
         matches!(
             self,
-            ClientError::HttpStatus { status: 404, code: Some(code), .. } if code == "NOT_FOUND"
+            ClientError::HttpStatus { status: 404, code: Some(code), message, .. }
+                if code == "NOT_FOUND" && message != "Not Found"
         )
     }
 }
@@ -675,8 +677,7 @@ impl OvClient {
 
     /// Sets the session's auto-commit policy and event tags with
     /// `PATCH /api/v1/sessions/{session_id}/config`. `Ok(false)` means the server has no such
-    /// endpoint (before 0.4.14); the session exists by then, because the configuration is sent
-    /// only after a message write.
+    /// endpoint (before 0.4.14). A session that the server does not have is an error.
     pub async fn set_session_config(
         &self,
         session_id: &str,
@@ -692,11 +693,11 @@ impl OvClient {
             .send_on(self)
             .await?;
         let status = resp.status().as_u16();
-        if matches!(status, 404 | 405) {
-            return Ok(false);
-        }
         let text = resp.text().await?;
-        write_outcome(status, &text).map(|()| true)
+        match write_outcome(status, &text) {
+            Err(err) if matches!(status, 404 | 405) && !err.is_not_found() => Ok(false),
+            outcome => outcome.map(|()| true),
+        }
     }
 
     /// Lists what is below a directory with `GET /api/v1/fs/tree`, hidden files too, `depth`

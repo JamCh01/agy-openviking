@@ -411,7 +411,7 @@ flowchart LR
 - 每次 Stop（以出错结束的除外）都会把已完成的消息按每批 100 条发送到 `agy-{conversationId}`。正文原样发送，只去掉 NUL 字符，开启 `redactSecrets` 时也去掉凭证。每个工具调用和它的结果配成一个 `tool` part；还在运行的结果留到之后的 Stop。
 - 每条消息用 `turn_id` 标明它的对话步骤，用 `created_at` 标明该步骤的时间。
 - `OPENVIKING_CAPTURE_MODE=keyword` 只保留用户要求记住某事，或表明偏好、决定、个人情况的批次。
-- 会话第一次写入之后，worker 会设置该会话的 `auto_commit_policy`，由服务端在待提交 token 达到 `commitTokenThreshold`，或闲置满 `commitIdleSeconds` 时提交（OpenViking 0.4.14+；更早的服务端由 worker 自己按阈值提交）。
+- 会话第一次写入之后，worker 会设置该会话的 `auto_commit_policy`，由服务端在待提交 token 达到 `commitTokenThreshold`，或闲置满 `commitIdleSeconds` 时提交（OpenViking 0.4.14+；更早的服务端由 worker 自己按阈值提交）。策略和事件标签在三种情况下会重新发送：它们有变化；设置改成了另一个服务端；距上次发送超过一天后又有新消息，因为服务端可能在这期间删除了会话。
 - worker 还会重放匹配的离线队列，并把这次处理记录到 `last-capture.json`。
 
 ### 空闲补扫

@@ -411,7 +411,7 @@ flowchart LR
 - 每次 Stop（以錯誤結束的除外）都會將已完成的訊息以每批 100 則送到 `agy-{conversationId}`。內文原樣送出，只去除 NUL 字元，啟用 `redactSecrets` 時也去除憑證。每個工具呼叫和它的結果配成一個 `tool` part；仍在執行中的結果留待之後的 Stop。
 - 每則訊息以 `turn_id` 標示它的對話步驟，以 `created_at` 標示該步驟的時間。
 - `OPENVIKING_CAPTURE_MODE=keyword` 只保留使用者要求記住某件事，或陳述偏好、決定或個人事實的批次。
-- 工作階段第一次寫入之後，worker 會設定該工作階段的 `auto_commit_policy`，由伺服器在待提交 token 達到 `commitTokenThreshold`，或閒置達 `commitIdleSeconds` 時提交（OpenViking 0.4.14+；較舊的伺服器由 worker 自行依門檻提交）。
+- 工作階段第一次寫入之後，worker 會設定該工作階段的 `auto_commit_policy`，由伺服器在待提交 token 達到 `commitTokenThreshold`，或閒置達 `commitIdleSeconds` 時提交（OpenViking 0.4.14+；較舊的伺服器由 worker 自行依門檻提交）。策略和事件標籤在三種情況下會重新送出：它們有變更；設定改成了另一個伺服器；距上次送出超過一天後又有新訊息，因為伺服器可能在這期間刪除了工作階段。
 - worker 還會重播相符的離線佇列，並將這次處理記錄到 `last-capture.json`。
 
 ### 閒置補掃

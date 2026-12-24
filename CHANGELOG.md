@@ -171,6 +171,14 @@ that section as the GitHub release notes.
   on, the commit after a compaction now asks for it, and the model gets the summary once it
   is written, up to 10 minutes later. The setting stays off by default: the summary costs the
   server one more model call, and when it fails, the whole commit fails.
+- A conversation that goes on after OpenViking has deleted its session gets its commit policy
+  and event tags back. OpenViking 0.6.0 can delete sessions that were idle for a day or longer
+  (`directory_expire`), and the plugin took the settings for sent. They now go out again with
+  the first messages after a day, and with the first messages to another server.
+- A deleted session is no longer mistaken for a server without commit policies. After such a
+  mistake the rest of the conversation went without the policy and the event tags.
+- The idle sweep no longer tries for good to commit what is left of a session that the server
+  has deleted. `ov-agy doctor` showed each try as a commit that the server refused.
 
 ## [0.4.1] - 2026-12-23
 
