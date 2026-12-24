@@ -157,7 +157,9 @@ impl OvClient {
     }
 
     /// Sends `request`, retrying once with the system trust store after a certificate failure.
+    /// Both attempts together have the time that the caller gave the request.
     async fn execute(&self, request: RequestBuilder) -> reqwest::Result<Response> {
+        let started = Instant::now();
         let request = request.build()?;
         if let Some(Some(upgraded)) = self.with_system_store.get() {
             return upgraded.execute(request).await;
@@ -180,7 +182,12 @@ impl OvClient {
             client.ok()
         });
         match (upgraded, retry) {
-            (Some(client), Some(request)) => client.execute(request).await,
+            (Some(client), Some(mut request)) => {
+                let limit = request.timeout().copied();
+                let limit = limit.unwrap_or(Duration::from_millis(self.cfg.timeout_ms));
+                *request.timeout_mut() = Some(limit.saturating_sub(started.elapsed()));
+                client.execute(request).await
+            }
             _ => result,
         }
     }

@@ -191,6 +191,13 @@ impl InjectOutput {
             }],
         }
     }
+
+    /// These steps, then those of `next`.
+    #[must_use]
+    pub fn followed_by(mut self, next: Self) -> Self {
+        self.inject_steps.extend(next.inject_steps);
+        self
+    }
 }
 
 /// Policy decision returned by `PreToolUse`.

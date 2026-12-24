@@ -462,10 +462,14 @@ fn leaf_entries(parent: &str, entries: Vec<OvFsEntry>) -> Vec<Entry> {
     out
 }
 
-/// Servers without `GET /api/v1/skills` still answer a listing of both skill roots.
+/// Servers without `GET /api/v1/skills` still answer a listing of both skill roots. One that did
+/// not answer in time is not asked again: a second wait would take longer than `SessionStart` has,
+/// and the profile and the memory index would be lost with the skills.
 async fn fetch_skills(client: &OvClient, timeout: Duration) -> Vec<OvSkillItem> {
-    if let Ok(skills) = client.list_skills(SKILL_NODE_LIMIT, timeout).await {
-        return skills;
+    match client.list_skills(SKILL_NODE_LIMIT, timeout).await {
+        Ok(skills) => return skills,
+        Err(error) if error.status_code().is_none() => return Vec::new(),
+        Err(_) => {}
     }
     let (own, shared) = tokio::join!(
         client.list_entries("viking://~/skills", false, LEGACY_SKILL_LIMIT, timeout),

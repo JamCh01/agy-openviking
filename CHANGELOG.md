@@ -82,6 +82,9 @@ that section as the GitHub release notes.
   first and at most five per run, and waits after each until its memories are extracted. It
   leaves out conversations whose directory is gone, those of subagents and those that
   OpenViking already has. Private turns, the capture settings and redaction apply.
+- A new conversation starts with a line that only you see when memory does not work: the
+  server does not answer, refuses the API key or answers with an error. It says when messages
+  are kept and sent later, and points to `/ov-doctor`. Until now only the debug log had it.
 - `ov-bench quality` asks each plugin the questions of a file and compares which of the
   expected memories recall injects, at which place in the list and in what time. With
   `--env` it compares two sets of recall settings of one build. It searches a real server
@@ -191,11 +194,16 @@ that section as the GitHub release notes.
   block and `server.url` in its `ov.conf`. The server ignores them since 0.4.22, so they are a
   note for such a server. They stay a warning for an older one, which refuses to start, and
   when the version is not known.
-- For messages that the server refused for good, `ov-agy doctor` no longer tells you to fix the
-  credentials. Messages refused with 401 or 403 are not among them: they wait in the offline
-  queue until the key works.
+- For messages that the server refused for good, `ov-agy doctor` no longer tells you to fix
+  the credentials. Messages refused with 401 or 403 are not among them: they wait in the
+  offline queue until the key works.
 - The `openviking-skills` skill said that the MCP tool `read` returns text only. It returns
   images and audio too, and `download` fetches a binary file when the `ov` CLI is missing.
+- When the server does not answer the request for the skills in time, the startup block comes
+  without them. The plugin asked a second time, which took longer than the hook has, and the
+  profile and the memory index were lost as well.
+- A request to a server whose certificate only the system's trust store knows keeps to its
+  time limit. It is sent twice, and the second attempt used to get the whole limit again.
 
 ## [0.4.1] - 2026-12-23
 
