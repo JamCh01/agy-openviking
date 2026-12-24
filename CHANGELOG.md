@@ -50,6 +50,11 @@ that section as the GitHub release notes.
   conversation, never in a subagent or a private turn, and injects nothing when it fails.
 - `ov-agy status` and `ov-agy doctor` show the private marker, the event tags and whether
   recall after a failed command is on.
+- `ov-bench quality` asks each plugin the questions of a file and compares which of the
+  expected memories recall injects, at which place in the list and in what time. With
+  `--env` it compares two sets of recall settings of one build. It searches a real server
+  through the read-only proxy. `ov-bench questions` collects candidates for that file from
+  the agy conversations on this machine.
 
 ### Changed
 

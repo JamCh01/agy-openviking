@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
+from collections import Counter
 from datetime import datetime
 from pathlib import Path
-from typing import Any
+from typing import Annotated, Any, Self
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import AfterValidator, BaseModel, ConfigDict, Field, model_validator
 
 SCHEMA_VERSION = 1
 
@@ -49,6 +50,38 @@ class CaseFile(_Strict):
     perf: PerfRef | None = None
 
 
+def _not_blank(text: str) -> str:
+    if not text.strip():
+        raise ValueError("must not be empty")
+    return text
+
+
+Text = Annotated[str, AfterValidator(_not_blank)]
+
+
+class Question(_Strict):
+    """A message to agy and the memories recall should inject for it."""
+
+    id: str = Field(pattern=r"^[\w.-]+$", max_length=80, description="a short name; reports print it, never the text")
+    question: Text
+    expect: list[Text] = Field(min_length=1, description="memory addresses, or the end of their path")
+    cwd: str = Field(default="", description="the workspace folder, which tells recall the project")
+    note: str = Field(default="", description="for you, such as where the question comes from")
+
+
+class QuestionFile(_Strict):
+    """What `ov-bench quality` asks."""
+
+    questions: list[Question] = Field(min_length=1)
+
+    @model_validator(mode="after")
+    def _different_ids(self) -> Self:
+        twice = [name for name, count in Counter(q.id for q in self.questions).items() if count > 1]
+        if twice:
+            raise ValueError(f"question ids used twice: {', '.join(twice)}")
+        return self
+
+
 class PluginInfo(BaseModel):
     name: str
     kind: str
@@ -56,6 +89,7 @@ class PluginInfo(BaseModel):
     version: str
     root: str
     events: list[str]
+    env: dict[str, str] = Field(default_factory=dict)
 
 
 class RunMeta(BaseModel):

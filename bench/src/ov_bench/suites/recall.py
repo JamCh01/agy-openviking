@@ -28,10 +28,10 @@ MOCK_MEMORIES = 10
 MOCK_LATENCY = "800+450"
 
 
-def requests(server: RecordingServer, label: str) -> list[dict[str, Any]]:
+def requests(server: RecordingServer, label: str, start: int = 0) -> list[dict[str, Any]]:
     """What the plugin sent while the server carried `label`, without headers or responses."""
     out = []
-    for e in server.entries(label):
+    for e in server.entries(label, start=start):
         item: dict[str, Any] = {
             "method": e["method"],
             "path": e["path"],

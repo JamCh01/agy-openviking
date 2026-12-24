@@ -100,8 +100,12 @@ def _duration(start: datetime, end: datetime | None) -> str:
 
 def render_meta(meta: RunMeta, console: Console) -> None:
     t = table(f"Run {meta.tag}", "Plugin", "Kind", "Version", "Source", numeric_from=99)
+    settings = any(p.env for p in meta.plugins)
+    if settings:
+        t.add_column("Settings", overflow="fold")
     for p in meta.plugins:
-        t.add_row(p.name, p.kind, p.version or "-", p.source)
+        own = [" ".join(f"{k}={v}" for k, v in p.env.items())] if settings else []
+        t.add_row(p.name, p.kind, p.version or "-", p.source, *own)
     console.print(t)
     load = " / ".join(f"{x:.1f}" for x in meta.load_before)
     after = " / ".join(f"{x:.1f}" for x in meta.load_after) if meta.load_after else "-"

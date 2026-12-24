@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import html
 import re
 from pathlib import Path
 from typing import Any
@@ -98,9 +99,15 @@ def blocks(text: str) -> list[tuple[str, str]]:
 
 
 MEMORY_URI = re.compile(r'<memory uri="([^"]+)"')
-LISTED_URI = re.compile(r"^- \[[a-z]+\] (viking://\S+?):?(?:\s|$)", re.M)
+# Memory files can have spaces in their names.
+LISTED_URI = re.compile(r"^- \[[a-z]+\] (viking://[^:\n]+?\.md|viking://\S+?):?(?:\s|$)", re.M)
+
+
+def memory_list(text: str) -> list[str]:
+    """Memory URIs in injected recall text (either plugin's layout), in the order the model reads them."""
+    found = [html.unescape(uri) for uri in MEMORY_URI.findall(text or "")] or LISTED_URI.findall(text or "")
+    return list(dict.fromkeys(found))
 
 
 def memories(text: str) -> set[str]:
-    """Memory URIs in injected recall text (either plugin's layout)."""
-    return set(MEMORY_URI.findall(text or "") or LISTED_URI.findall(text or ""))
+    return set(memory_list(text))

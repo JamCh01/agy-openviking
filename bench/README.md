@@ -94,6 +94,52 @@ The proxy forwards read-only calls only:
 Everything else is answered locally, so no session, message, commit or tool call reaches the
 server. The redaction suite always runs against the mock.
 
+## Recall quality (`ov-bench quality`)
+
+`ov-bench quality` asks every plugin the same questions and compares which of the expected memories
+recall injects, at which place in the list, and how long the hook takes. The questions are yours and
+the memories are on your server, so it needs a question file, `--upstream` and `--key-file`:
+
+```sh
+uv run ov-bench quality ~/.config/ov-agy-bench/questions.json -p base=git:main -p head=worktree \
+    --upstream https://ov.example.test --key-file ~/.openviking/ovcli.conf
+```
+
+The format is in [`questions.example.json`](questions.example.json). A question has an `id`, the
+text of the message, and in `expect` the memories recall should inject for it, each by its
+`viking://` address or by the end of its path. `cwd` is the workspace folder, which tells recall the
+project. Without it the question comes from an empty folder.
+
+To compare two sets of settings, name one source twice and give a plugin its own with `--env`:
+
+```sh
+uv run ov-bench quality questions.json -p now=worktree -p more=worktree \
+    --env more:OPENVIKING_RECALL_MAX_TOKENS=6000 --upstream … --key-file …
+```
+
+`--env` takes recall settings only. Others could lead a hook past the read-only proxy.
+
+How the questions are asked and counted:
+
+- Each question starts a conversation of its own and runs only the `PreInvocation` hook. The
+  plugins take turns, starting with a different one each time, and one search runs at a time.
+- An expected memory that is no longer on the server does not count.
+- A question for which the server refused the key or failed (401, 403, 429 or 5xx) counts for no
+  plugin. After three such questions in a row the run stops and exits 1.
+- The mean reciprocal rank is 1 when the first expected memory always comes first, 0.5 when it
+  always comes second, and 0 when none is ever injected.
+
+`ov-bench questions FILE` collects candidates from the agy conversations on this machine: messages
+for which the model itself opened one to ten memories with the MCP `read` tool. Those are the
+expected ones. It leaves out subagents, conversations whose folder is gone, messages with the
+private marker, conversations whose capture is off, such as forgotten ones, and those on the
+`exclude` list of `--cases FILE`. It prints counts, never the text.
+
+Read that file before you use it. Every question goes to the server as a search, so delete what
+should not go there. Delete questions that name nothing to look for, such as "go on". What the model
+opened is also only a guess at what it needed: recall had already offered it some of these memories,
+and the `note` of each question says how many.
+
 ## Live runs in the real agy (`ov-bench live`)
 
 `ov-bench live` runs the plugins inside the real agy CLI instead of replaying hook payloads. It
@@ -169,8 +215,9 @@ uv run ov-bench clean --runs                # delete saved runs (asks first)
 ```
 
 **Keep run folders private.** They hold copies of the replayed prompts and transcripts, and of
-everything the plugins sent, which for real cases means real conversations. The work folder is
-outside the repository by default. Don't commit it or attach it to an issue.
+everything the plugins sent and got back, which for real cases and questions means real
+conversations and memories. The work folder is outside the repository by default. Don't commit it
+or attach it to an issue.
 
 ## Development
 

@@ -6,6 +6,7 @@ from collections.abc import Iterator
 from pathlib import Path
 
 import httpx
+import psutil
 import pytest
 from rich.console import Console
 
@@ -67,6 +68,15 @@ def test_redact_option_turns_the_switch_on(tmp_path: Path, fake_plugin_root: Pat
     assert env["OPENVIKING_REDACT_SECRETS"] == "1"
 
 
+def test_each_plugin_can_have_settings_of_its_own(tmp_path: Path, fake_plugin_root: Path) -> None:
+    options = Options(env={"fake": {"OPENVIKING_REDACT_SECRETS": "1"}, "other": {"OPENVIKING_REDACT_SECRETS": "0"}})
+    b = make_bench(tmp_path, fake_plugin_root, options)
+    p = b.plugins[0]
+    assert json.loads(b.run_hook(p, "PreInvocation", {}).stdout)["OPENVIKING_REDACT_SECRETS"] == "1"
+    p.name = "third"
+    assert json.loads(b.run_hook(p, "PreInvocation", {}).stdout)["OPENVIKING_REDACT_SECRETS"] is None
+
+
 def test_hook_timeout(bench: Bench) -> None:
     p = bench.plugins[0]
     r = bench.run_hook(p, "Stop", {})
@@ -103,10 +113,48 @@ def test_reset_plugin_wipes_state_and_server(bench: Bench) -> None:
     assert (bench.home(p) / ".openviking" / "ovcli.conf").exists()
 
 
+def test_workers_skips_a_process_that_ends_while_it_looks(bench: Bench, monkeypatch: pytest.MonkeyPatch) -> None:
+    p = bench.plugins[0]
+
+    class Process:
+        def __init__(self, pid: int, cmdline: list[str] | Exception) -> None:
+            self.pid, self._cmdline = pid, cmdline
+
+        def cmdline(self) -> list[str]:
+            if isinstance(self._cmdline, Exception):
+                raise self._cmdline
+            return self._cmdline
+
+    # psutil raises SystemError on macOS when a process ends while it reads the command line.
+    listed = [
+        Process(1, SystemError("returned a result with an exception set")),
+        Process(2, psutil.NoSuchProcess(2)),
+        Process(3, psutil.AccessDenied(3)),
+        Process(4, [p.worker_pattern, "worker"]),
+        Process(5, ["other"]),
+    ]
+    monkeypatch.setattr(psutil, "process_iter", lambda: iter(listed))
+    assert bench.workers(p) == [4]
+
+
 def test_wait_idle_returns_once_quiet(bench: Bench) -> None:
     waited = bench.wait_idle(bench.plugins[0], quiet_s=0.3, max_s=5)
     assert waited is not None
     assert waited < 2
+
+
+def test_settle_waits_for_a_request_whose_client_gave_up(tmp_path: Path) -> None:
+    server = RecordingServer(tmp_path / "s.jsonl").start()
+    try:
+        server.mock(search_latency="1500")
+        with pytest.raises(httpx.TimeoutException):
+            httpx.post(f"{server.url}/api/v1/search/search", json={"query": "slow"}, timeout=0.1)
+        assert not server.settle(max_s=0.2)
+        assert server.entries() == []
+        assert server.settle(max_s=5)
+        assert len(server.entries()) == 1
+    finally:
+        server.close()
 
 
 def test_recording_server_keeps_its_port(tmp_path: Path) -> None:
@@ -123,6 +171,10 @@ def test_recording_server_keeps_its_port(tmp_path: Path) -> None:
         httpx.get(f"{server.url}/health")
         assert [e["label"] for e in server.entries()] == ["before", "after"]
         assert len(server.entries(label="after")) == 1
+        start = server.position()
+        httpx.get(f"{server.url}/health")
+        assert len(server.entries(start=start)) == 1
+        assert len(server.entries()) == 3
         assert len(server.entries(prefix="bef")) == 1
     finally:
         server.close()
