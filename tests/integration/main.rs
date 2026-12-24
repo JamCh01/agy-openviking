@@ -32,6 +32,7 @@ mod forget;
 mod host;
 mod known_credentials;
 mod late_transcript;
+mod learned;
 mod mcp_workspace;
 mod private_turns;
 mod recall_on_error;

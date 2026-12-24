@@ -59,6 +59,10 @@ pub enum Command {
     /// and what the hook would inject. Names no conversation and writes nothing. Exits 1 when
     /// the search failed and 2 without a question.
     Recall(RecallArgs),
+    /// Shows what each commit of one conversation did to the memories: added, changed, deleted,
+    /// nothing, or that its extraction failed or still runs. Changes nothing. Exits 1 when the
+    /// server does not answer or has nothing of the conversation, and 2 for a wrong id.
+    Learned(LearnedArgs),
 }
 
 /// Lifecycle hook events invoked by `agy`.
@@ -276,4 +280,17 @@ pub struct RecallArgs {
     /// Workspace directory to evaluate (defaults to the current working directory).
     #[arg(long)]
     pub cwd: Option<PathBuf>,
+}
+
+/// Arguments for `ov-agy learned`. Without an id it takes the conversation agy runs the command
+/// in, and outside agy it lists the recent ones.
+#[derive(Args, Debug, Clone, Default)]
+pub struct LearnedArgs {
+    /// The conversation, as agy's id or as its session id `agy-<id>`.
+    #[arg(value_name = "CONVERSATION_ID")]
+    pub conversation_id: Option<String>,
+
+    /// Also shows the lines each commit added to a memory and removed from it.
+    #[arg(long)]
+    pub diff: bool,
 }
