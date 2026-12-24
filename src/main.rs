@@ -9,6 +9,7 @@ mod forget;
 mod git_peer;
 mod hooks;
 mod mcp_proxy;
+mod output;
 mod redact;
 mod redact_preview;
 mod rule_search;

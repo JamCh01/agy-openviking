@@ -5,7 +5,6 @@
 
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::{self, Write};
 use std::path::Path;
 use std::sync::OnceLock;
 use std::time::Duration;
@@ -18,7 +17,9 @@ use crate::client::{ClientError, OvClient};
 use crate::config::{self, ResolvedConfig};
 use crate::data_dirs::{self, DataDir};
 use crate::doctor;
-use crate::hooks::post_invocation::plural;
+use crate::output::{
+    self, addresses, item, line, listed, plain, plural, program, short_path, MAX_ADDRESSES,
+};
 use crate::wal;
 use crate::wire::{
     ConversationState, OvFsEntry, OvMemoryChange, OvMemoryDiff, OvMemoryFields, OvSessionMeta,
@@ -46,12 +47,6 @@ const RECORD: &str = "memory_diff.json";
 
 /// Conversations listed per data directory.
 const MAX_LISTED: usize = 10;
-
-/// Addresses shown of a group that stays; the rest is counted.
-const MAX_ADDRESSES: usize = 20;
-
-/// The exit code for a wrong id, as for a command-line usage error.
-const EXIT_USAGE: i32 = 2;
 
 /// Previews what would be deleted, or with `--yes` deletes it. Returns 0 when every step worked,
 /// 1 when one failed or nothing was found, and 2 for a missing or wrong id.
@@ -1045,43 +1040,10 @@ fn running(sessions: &[Session]) -> Option<String> {
     })
 }
 
-fn item(label: &str, text: &str) {
-    line(&format!("  {label:<11}{text}"));
-}
-
-/// The first `most` addresses, and the number of the others.
-fn addresses(addresses: &[String], most: usize) {
-    for address in addresses.iter().take(most) {
-        line(&format!("{:15}{address}", ""));
-    }
-    if addresses.len() > most {
-        line(&format!("{:15}… and {} more", "", addresses.len() - most));
-    }
-}
-
-/// Some names in one line, a long list with the number left out.
-fn listed(names: &[String]) -> String {
-    let shown = names[..names.len().min(MAX_ADDRESSES)].join(", ");
-    match names.len().saturating_sub(MAX_ADDRESSES) {
-        0 => shown,
-        more => format!("{shown} … and {more} more"),
-    }
-}
-
 /// Where a data directory belongs: its product, or its path outside agy.
 fn place_of(dir: &DataDir) -> String {
     dir.host
         .map_or_else(|| short_path(&dir.path), |host| host.label().to_string())
-}
-
-/// A path with `~` for the home directory.
-fn short_path(path: impl AsRef<Path>) -> String {
-    let path = path.as_ref();
-    let below_home = dirs::home_dir().and_then(|home| path.strip_prefix(home).ok());
-    below_home.map_or_else(
-        || path.display().to_string(),
-        |rest| Path::new("~").join(rest).display().to_string(),
-    )
 }
 
 /// The indented command that deletes the conversation.
@@ -1090,62 +1052,12 @@ fn command(id: &str, with_memories: bool) -> String {
     format!("  {} forget {id} --yes{memories}", program())
 }
 
-/// This program for a shell: the launcher of the installed plugin, which outlives an update, or the
-/// file that runs.
-fn program() -> String {
-    let launcher = doctor::plugin_root().map(|root| root.join("scripts/ov-agy"));
-    let path = launcher
-        .filter(|path| path.is_file())
-        .or_else(|| std::env::current_exe().ok());
-    path.map_or_else(
-        || "ov-agy".to_string(),
-        |path| shell_quoted(&path.display().to_string()),
-    )
-}
-
-fn shell_quoted(text: &str) -> String {
-    let safe = |c: char| c.is_ascii_alphanumeric() || matches!(c, '/' | '.' | '_' | '-');
-    if !text.is_empty() && text.chars().all(safe) {
-        return text.to_string();
-    }
-    format!("'{}'", text.replace('\'', r"'\''"))
-}
-
 fn usage(message: &str) -> i32 {
-    say(message);
-    EXIT_USAGE
+    output::usage("forget", message)
 }
 
 fn failed(message: &str) -> i32 {
-    say(message);
-    1
-}
-
-fn say(message: &str) {
-    let mut stderr = io::stderr().lock();
-    for (at, text) in message.lines().enumerate() {
-        let start = if at == 0 { "ov-agy forget: " } else { "" };
-        let _ = writeln!(stderr, "{start}{}", plain(text));
-    }
-}
-
-fn line(text: &str) {
-    crate::write_stdout_raw_line(&plain(text));
-}
-
-/// `text` without control characters and those that change the direction of writing. Addresses and
-/// error messages come from the server, and none of them may start a line of its own or look like
-/// something else.
-fn plain(text: &str) -> String {
-    let turns = [
-        '\u{61c}'..='\u{61c}',
-        '\u{200e}'..='\u{200f}',
-        '\u{202a}'..='\u{202e}',
-        '\u{2066}'..='\u{2069}',
-    ];
-    text.chars()
-        .filter(|c| !c.is_control() && !turns.iter().any(|range| range.contains(c)))
-        .collect()
+    output::failed("forget", message)
 }
 
 #[cfg(test)]
@@ -1395,26 +1307,5 @@ mod tests {
             ("archive_1000", vec![".done"]),
         ];
         assert_eq!(found, expected);
-    }
-
-    /// An address must not add a line that reads like a command to run, or show as another one.
-    #[test]
-    fn text_from_the_server_stays_in_its_line() {
-        assert_eq!(
-            plain("viking://m/a.md\n  ov-agy\r\u{1b}[2K\u{9b}1m б\u{202e}dm.\u{2066}\u{200f}md"),
-            "viking://m/a.md  ov-agy[2K1m бdm.md"
-        );
-    }
-
-    #[test]
-    fn a_printed_path_survives_the_shell() {
-        for (path, quoted) in [
-            ("/opt/ov-agy_1.2/bin", "/opt/ov-agy_1.2/bin"),
-            ("/My Apps/ov-agy", "'/My Apps/ov-agy'"),
-            ("/it's/$HOME/`x`", r"'/it'\''s/$HOME/`x`'"),
-            ("", "''"),
-        ] {
-            assert_eq!(shell_quoted(path), quoted);
-        }
     }
 }
