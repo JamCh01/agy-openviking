@@ -101,6 +101,10 @@ that section as the GitHub release notes.
   what each hook does is a list instead of one long table cell.
 - `OPENVIKING_RESUME_ARCHIVE_TOKEN_BUDGET` has no effect any more.
   `OPENVIKING_RESUME_ARCHIVE_MAX_CHARS` limits the size of the summary.
+- When the context search fails inside the server (HTTP 5xx), recall goes on with `find` at
+  once. It used to try the `/api/v1/search/recall` preset first, which runs the same code up
+  to OpenViking 0.5.10 and is gone in 0.6.0. Servers before 0.4.23, which do not know the
+  context search or a field of it, still get the preset. The doctor says which case it was.
 
 ### Removed
 

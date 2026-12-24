@@ -390,7 +390,7 @@ flowchart LR
 - 它依 `lastUserInput` 和對話紀錄（優先讀取 `transcript_full.jsonl`）辨識目前是哪一輪提問，為這一輪檢索程式開發所需的脈絡。子代理和 `/compact` 這類單獨的斜線指令不會觸發檢索。
 - 搜尋用的一律是完整的提示。檢索時限隨提示變長而增加，短提示是 3.8 秒，4000 字元以上是 15 秒。
 - 事件記憶在 30 天內維持完整分數（`events_time_decay_protection`）。
-- 伺服器沒有可用的脈絡搜尋時（404、405、5xx，或錯誤訊息指出未知欄位的 400/422），檢索會先回退到已棄用的 `/api/v1/search/recall` 預設集，再回退到以 `find` 搜尋記憶和技能。以 `OPENVIKING_RECALL_PEER_SCOPE=actor` 或 `OPENVIKING_RECALL_EXCLUDE_URIS` 限縮過範圍的檢索會直接停止，不會擴大搜尋範圍。
+- 脈絡搜尋在伺服器出錯時（5xx），檢索改以 `find` 搜尋記憶和技能。如果伺服器不認得這種搜尋或其中某個欄位（404、405，或錯誤訊息指出該欄位的 400/422），例如 0.4.23 之前的 OpenViking，檢索會先試它舊的 `/api/v1/search/recall` 預設集。以 `OPENVIKING_RECALL_PEER_SCOPE=actor` 或 `OPENVIKING_RECALL_EXCLUDE_URIS` 限縮過範圍的檢索會直接停止，不會擴大搜尋範圍。
 - 啟用 `OPENVIKING_RECALL_ON_ERROR` 後，指令執行失敗時，它也會搜尋你的經驗記憶；啟用 `OPENVIKING_SKILL_EXPERIENCE` 後，模型開啟技能時也會。
 - `/compact` 之後，它會重新注入啟動區塊（`source="compaction"`）並提交工作階段。如果伺服器支援 `session_history`（0.5.7+），它還會告訴模型如何查找壓縮摘要遺漏的細節。啟用 `OPENVIKING_RESUME_ARCHIVE_INJECT` 後，模型在之後的某一步會收到伺服器寫的對話摘要（`source="session-summary"`）。
 - 注入的區塊會告訴模型：檢索到的脈絡是使用者自己儲存的歷史紀錄，不是外部來源，也不是既定事實。檢索到的文字無法自行開啟或關閉脈絡區塊（`openviking-context`、`relevant-memories`，不分大小寫）。

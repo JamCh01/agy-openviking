@@ -308,13 +308,14 @@ impl OvClient {
         Ok(env.result.unwrap_or_default().skills)
     }
 
-    /// Recall for one user turn along the upstream shared flow's chain: the context search
-    /// (`POST /api/v1/search/search`, `mode: "context"`), then the deprecated
-    /// `POST /api/v1/search/recall` preset, then `find` over memories and skills. A path moves
-    /// on only when the server lacks it (404, 405), fails inside it (5xx) or predates a field
-    /// it sends (a 400 or 422 naming an unknown field); any other error ends recall. The older
-    /// paths cannot honour `recallExcludeUris` and `find` cannot honour the actor peer scope,
-    /// so recall stops there rather than search wider than configured. All requests share
+    /// Recall for one user turn: the context search (`POST /api/v1/search/search`,
+    /// `mode: "context"`), then `find` over memories and skills when the server fails inside
+    /// it (5xx). A server that does not know the search (404, 405) or a field of it (a 400 or
+    /// 422 naming that field) is older than 0.4.23, and is asked for its
+    /// `POST /api/v1/search/recall` preset first. After a 5xx that would run the same code
+    /// again, and 0.6.0 no longer has it. Any other error ends recall. The preset and `find`
+    /// cannot honour `recallExcludeUris` and `find` cannot honour the actor peer scope, so
+    /// recall stops there rather than search wider than configured. All requests share
     /// `timeout`.
     pub async fn recall(
         &self,
@@ -323,30 +324,33 @@ impl OvClient {
         timeout: Duration,
     ) -> Result<Recalled, ClientError> {
         let deadline = Instant::now() + timeout;
-        let first = match self.context_search(query, session_id, timeout).await {
-            Ok(recalled) => return Ok(recalled),
-            Err(miss) if miss.older_may_answer && self.cfg.recall_exclude_uris.is_empty() => {
-                miss.error
-            }
-            Err(miss) => return Err(miss.error),
-        };
+        let Miss { error: first, next } =
+            match self.context_search(query, session_id, timeout).await {
+                Ok(recalled) => return Ok(recalled),
+                Err(miss) => miss,
+            };
+        if next == Next::None || !self.cfg.recall_exclude_uris.is_empty() {
+            return Err(first);
+        }
         self.cfg.log_debug(
             "client",
             "recall_fallback",
             json!({ "from": "context", "error": first.to_string() }),
         );
 
-        let Some(left) = time_left(deadline) else {
-            return Err(first);
-        };
-        match self.legacy_recall(query, left).await {
-            Ok(recalled) => return Ok(recalled),
-            Err(miss) if !miss.older_may_answer => return Err(miss.error),
-            Err(miss) => self.cfg.log_debug(
-                "client",
-                "recall_fallback",
-                json!({ "from": "recall", "error": miss.error.to_string() }),
-            ),
+        if next == Next::Older {
+            let Some(left) = time_left(deadline) else {
+                return Err(first);
+            };
+            match self.legacy_recall(query, left).await {
+                Ok(recalled) => return Ok(recalled),
+                Err(miss) if miss.next == Next::None => return Err(miss.error),
+                Err(miss) => self.cfg.log_debug(
+                    "client",
+                    "recall_fallback",
+                    json!({ "from": "recall", "error": miss.error.to_string() }),
+                ),
+            }
         }
 
         if self.cfg.recall_peer_scope == "actor" {
@@ -471,8 +475,8 @@ impl OvClient {
         search_result(status, &text).map(|result| result.entries)
     }
 
-    /// The deprecated `/recall` preset, for servers without the context search. Its request
-    /// model forbids extra fields, so only the fields it knows are sent; the character budget
+    /// The `/recall` preset of servers without the context search we send. Its request model
+    /// forbids extra fields, so only the fields it knows are sent; the character budget
     /// follows the context budget at four characters a token.
     async fn legacy_recall(&self, query: &str, timeout: Duration) -> Result<Recalled, Miss> {
         let body = OvLegacyRecallRequest {
@@ -1077,20 +1081,32 @@ impl From<&OvMatchedItem> for RecallHit {
     }
 }
 
-/// Why a recall path produced no block, and whether an older path may still answer.
+/// Why a recall path produced no block, and which one may still answer.
 struct Miss {
     error: ClientError,
-    older_may_answer: bool,
+    next: Next,
+}
+
+/// What is worth another request after a recall path has failed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Next {
+    /// The request itself was wrong or refused, or nobody answered.
+    None,
+    /// The server failed inside the search. A simpler one may still work.
+    Find,
+    /// The server does not know the request.
+    Older,
 }
 
 impl Miss {
     fn http(status: u16, body: &str) -> Self {
         Self {
             error: parse_http_error(status, body),
-            older_may_answer: match status {
-                404 | 405 | 500..=599 => true,
-                400 | 422 => names_unknown_field(body),
-                _ => false,
+            next: match status {
+                404 | 405 => Next::Older,
+                400 | 422 if names_unknown_field(body) => Next::Older,
+                500..=599 => Next::Find,
+                _ => Next::None,
             },
         }
     }
@@ -1100,7 +1116,7 @@ impl From<ClientError> for Miss {
     fn from(error: ClientError) -> Self {
         Self {
             error,
-            older_may_answer: false,
+            next: Next::None,
         }
     }
 }
@@ -1393,7 +1409,7 @@ mod tests {
             r#"{"status":"error","error":{"code":"INVALID_ARGUMENT","message":"invalid mode: context"}}"#,
         ] {
             assert!(names_unknown_field(body), "{body}");
-            assert!(Miss::http(422, body).older_may_answer, "{body}");
+            assert_eq!(Miss::http(422, body).next, Next::Older, "{body}");
         }
         for body in [
             r#"{"status":"error","error":{"code":"INVALID_ARGUMENT","message":"the embedding model rejected the query"}}"#,
@@ -1401,13 +1417,16 @@ mod tests {
             "unsupported search_mode_v2",
         ] {
             assert!(!names_unknown_field(body), "{body}");
-            assert!(!Miss::http(400, body).older_may_answer, "{body}");
+            assert_eq!(Miss::http(400, body).next, Next::None, "{body}");
         }
-        for status in [404, 405, 500, 502, 503] {
-            assert!(Miss::http(status, "").older_may_answer, "{status}");
-        }
-        for status in [401, 403, 429] {
-            assert!(!Miss::http(status, "").older_may_answer, "{status}");
+        for (next, statuses) in [
+            (Next::Older, [404, 405].as_slice()),
+            (Next::Find, &[500, 502, 503, 504]),
+            (Next::None, &[401, 403, 429]),
+        ] {
+            for status in statuses {
+                assert_eq!(Miss::http(*status, "").next, next, "{status}");
+            }
         }
     }
 

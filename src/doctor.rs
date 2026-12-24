@@ -2213,16 +2213,18 @@ fn check_activity(f: &mut Findings, dir: &DataDirReport) {
                     "check the server with the Server section above; a timeout means OPENVIKING_RECALL_TIMEOUT_MS is too short for this server",
                 );
             } else if let Some(via) = fallback {
-                let path = if via == "recall" {
-                    "the deprecated /api/v1/search/recall preset"
+                let (why, fix) = if via == "recall" {
+                    (
+                        "the server does not know this plugin's context search, so recall used its older /api/v1/search/recall preset",
+                        "upgrade the OpenViking server to 0.4.23 or later",
+                    )
                 } else {
-                    "plain find over memories and skills"
+                    (
+                        "the context search failed, so recall used plain find over memories and skills",
+                        "check the server log for errors from POST /api/v1/search/search",
+                    )
                 };
-                f.warn(
-                    line,
-                    &format!("the context search was unavailable, so recall fell back to {path}"),
-                    "upgrade OpenViking to a release with context search, or check the server log for errors from POST /api/v1/search/search",
-                );
+                f.warn(line, why, fix);
             } else {
                 f.info(line, "");
             }
