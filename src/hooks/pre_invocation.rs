@@ -305,7 +305,7 @@ pub(super) fn keep_private_subagent(
     if state.capture_off.is_none() {
         let marked = config::mark_capture_off(cfg, conversation_id, "private", SUBAGENT_LOCK_WAIT);
         if marked.is_ok() {
-            // The sweep retires the mark once agy has deleted this transcript.
+            // The sweep retires the state once agy has deleted this transcript.
             let _ = config::update_conversation_state(cfg, conversation_id, |state| {
                 if state.transcript_path.is_none() {
                     state.transcript_path.clone_from(&hook.transcript_path);

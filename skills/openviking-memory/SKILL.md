@@ -24,9 +24,9 @@ OpenViking stores three kinds of durable context: memories (facts, preferences, 
 
 ## Choosing a retrieval tool
 
-- `search` with `mode="context"`: first choice for "what do I know about X". The server assembles a token-budgeted digest across memory types; every entry carries its `viking://` URI so anything that matters can be expanded with `read`.
-- `find`: a fast ranked list of memories, resources and skills. Use it for raw hits you triage yourself.
-- `search` in its default list mode: deeper than `find` (intent analysis, optionally session-aware). Use it when `find` comes back thin or off-target.
+- `search` with `mode="context"`: first choice for "what do I know about X". The server assembles a token-budgeted digest across memory types; every entry carries its `viking://` URI so anything that matters can be expanded with `read`. Call it as `{"query": "…", "mode": "context"}`: this mode refuses `target_uri` and `read_content`.
+- `find`: a fast ranked list of memories, resources and skills. Use it for raw hits you triage yourself, with `target_uri` for hits below one directory.
+- `search` in its default list mode: deeper than `find` (intent analysis, optionally session-aware). Use it when `find` comes back thin or off-target. It takes `target_uri` as well, and `read_content=true` returns the stored text of every hit. It refuses the parameters that shape a digest: `max_tokens`, `quotas`, `purpose`, `detail`, `exclude_uris`, `peer_scope`. `find` and this mode leave out hits that score below 0.35: pass a lower `min_score` before you conclude that nothing is stored.
 - `grep` / `glob`: exact text or file-name matching over `viking://` content, for a literal string, identifier or file name that semantic search would blur.
 - `read` / `list` / `tree`: expand URIs (`read` takes several at once), list a directory, print a subtree.
 - `tags` on `search`: when `ov-agy status` lists event tags, pass them to narrow the search to events of this team, project or branch. Every tag you pass must match, and memories other than events carry none of them.
