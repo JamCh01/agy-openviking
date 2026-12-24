@@ -247,6 +247,7 @@ Filters, debug logging, timeouts and other behavior come from your personal conf
 | `OPENVIKING_RECALL_CONTEXT_TIMEOUT_MS` | *(unset)* | One fixed deadline for every prompt (`recallContextTimeoutMs`, upstream's name; `1000`–`25000`, `0` keeps the rule above). Any deadline stops 1 s before the hook's 27 s budget runs out. |
 | `OPENVIKING_RECALL_EVENTS_DECAY_PROTECTION` | `30d` | Event memories keep their full score this long after their last update, then decay (`off`, or a duration such as `7d` or `12h`). |
 | `OPENVIKING_RECALL_QUERY_EXPANSION` | `off` below 10 s | `auto` or `off`. The server's query expansion cannot finish inside a short budget, so recall sends `off` unless you choose a mode or raise the short deadline to 10 s or more. With expansion on, recall waits 5 s longer, the server's own limit for that step. |
+| `OPENVIKING_RECALL_ON_ERROR` | `false` | Experimental (`recallOnError` in your personal settings; repository files cannot set it). When a command the model ran exits with a non-zero code and prints an error message, `ov-agy` searches your experience memories for the command and its error lines before the model's next step and shows it up to 3 that mention the same terms. At most 5 searches per conversation, one per distinct failure, each cut off after 2 s; none in subagents and private turns, or with automatic recall off. The command and its error lines go to your OpenViking server, without credentials when `redactSecrets` is on. |
 | `OPENVIKING_NO_AUTO_INJECT` | `false` | Skip the startup block (profiles, memory index, skills). Per-prompt recall stays on. |
 | `OPENVIKING_PROFILE_TOKEN_BUDGET` | `10000` | Tokens for the startup profiles and memory index (`500`–`50000`). |
 | `OPENVIKING_SKILL_CATALOG` | `true` | Include the `<available-skills>` catalog in the startup block. |
@@ -340,6 +341,7 @@ With agy 1.5.16, ACP `session/load` restores conversation history without a seco
 - The prompt is searched whole. The deadline grows with it, from 3.8 s for a short prompt to 15 s for one of 4000 characters or more.
 - Event memories keep their full score for 30 days (`events_time_decay_protection`).
 - When the server has no working context search (404, 405, 5xx, or a 400/422 naming a field it does not know), recall falls back to the deprecated `/api/v1/search/recall` preset and then to `find` over memories and skills. A recall narrowed by `OPENVIKING_RECALL_PEER_SCOPE=actor` or `OPENVIKING_RECALL_EXCLUDE_URIS` stops instead of searching wider.
+- With `OPENVIKING_RECALL_ON_ERROR` on, it also searches your experience memories after a command has failed.
 - After `/compact` it injects the startup block again (`source="compaction"`) and commits the session. On a server with `session_history` (0.5.7+) it also tells the model how to look up details the compaction summary dropped.
 - The injected block tells the model that recalled context is the user's own saved history, not an external source or established fact. Recalled text cannot open or close a context block of its own (`openviking-context`, `relevant-memories`, in any letter case).
 

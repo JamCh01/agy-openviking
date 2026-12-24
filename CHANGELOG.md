@@ -31,7 +31,14 @@ that section as the GitHub release notes.
 - Event tags: `eventTags`, `capture.event_tags` in a repository file or
   `OPENVIKING_EVENT_TAGS` put `key=value` tags on the event memories of a session, and the MCP
   `search` tool can filter by them. `{branch}` is the checked-out branch.
-- `ov-agy status` and `ov-agy doctor` show the private marker and the event tags.
+- Experimental recall after a failed command, off by default. With `recallOnError: true` in
+  your personal settings or `OPENVIKING_RECALL_ON_ERROR=1`, a command that exits with a
+  non-zero code and prints an error message makes the next model call search the experience
+  memories for the command and its error lines. At most three that mention the same terms
+  are injected. The search has 2 seconds, runs once per failure and at most five times per
+  conversation, never in a subagent or a private turn, and injects nothing when it fails.
+- `ov-agy status` and `ov-agy doctor` show the private marker, the event tags and whether
+  recall after a failed command is on.
 
 ### Changed
 

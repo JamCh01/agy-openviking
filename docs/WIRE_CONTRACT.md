@@ -137,6 +137,23 @@ This document locks the verified public HTTP REST, MCP Streamable HTTP, configur
   }
   ```
   - Content selection priority: if `stats.rewrite == "no_relevant"`, emit nothing; otherwise `digest` (if non-empty) -> `rendered` (if non-empty) -> formatted `entries` (or `memories`/`resources`/`skills` list items).
+- **After a failed command** (`recallOnError`, off by default; personal settings or `OPENVIKING_RECALL_ON_ERROR` only): a later model call of a turn (§5.1 says which) sends a search of its own for the experience memories:
+  ```json
+  {
+    "query": "cargo build\nerror: linker `cc` not found",
+    "mode": "context",
+    "quotas": {"experiences": 5},
+    "max_tokens": 1500,
+    "score_threshold": 0.35,
+    "query_expansion": "off",
+    "exclude_uris": ["viking://user/alice/memories/experiences/known.md"]
+  }
+  ```
+  - `query` is the command and the first eight lines of its output that read like an error message, each cut to 300 characters. `redactSecrets` and `recallQueryFilters` apply to it as to every recall query.
+  - `score_threshold` and `peer_scope` follow the settings. The request names no session, because the server would count hits as shown that `ov-agy` then drops.
+  - `exclude_uris` is `recallExcludeUris` plus the state's `recalled_uris` that name a single memory. A recalled text can also mention a folder, which would hide everything in it, or a URI the server cannot resolve, for which it refuses the whole request (`400 INVALID_URI`).
+  - The deadline is 2 s, less when the hook's budget ends sooner. An error or a timeout injects nothing; no older endpoint is asked.
+  - Only `entries` are read. Scores do not separate related from unrelated notes here, so an entry counts only when its `text` shares two different distinctive words with the query: `[a-z][a-z0-9_]{2,}` in lower case, without the words of every error message and without the folders of absolute paths. At most three entries and 2,400 characters of their text are injected.
 
 ### 2.4 Session Capture & Commit
 - The worker reads completed messages from the full transcript when available and holds its cursor before an in-progress turn. Offline operations replay from `wal/<scope>/pending.jsonl` for the same URL, account, user, key and peer. The legacy `wal/pending.jsonl` is retained for manual recovery.
@@ -298,7 +315,21 @@ Desktop app 2.43.0 starts rolling out workspace trust: in a folder the user has 
 - **Subagents**: since 1.5.22 agy runs hooks inside subagents, with `rootConversationId` naming the top-level conversation. When it differs from `conversationId`, `SessionStart` and `PreInvocation` inject nothing and `PostInvocation` shows no source line. `Stop` captures the subagent as its own session `agy-<subagent id>` (recording `root_conversation_id` in its state) unless `skipSubagentSessions` is on; a compaction inside a subagent is committed the same way.
 - **Private turns** (§2.4): on `invocationNum` 0, `PreInvocation` looks for the marker in `lastUserInput` and in the latest user message of the transcript; either is enough. A transcript with fewer than `initialNumSteps` steps still ends with an earlier message, which does not count. The answer is stored as `private_turn`. A message sent with agy's "Send Immediately" joins the running turn, so later calls look for the marker too, until they find one; the turn is then private from that message on. In a private turn a short note, `<openviking-context source="private-turn">`, takes the place of the recalled context; the startup block still comes back after a compaction. A subagent whose `PreInvocation` (any `invocationNum`) or `Stop` finds `private_turn` in the state of its top-level conversation gets `capture_off: "private"`, for good: its own transcript says nothing about the marker. A subagent of an earlier turn can get a task in a private one while its worker still sends and holds its lock; its own `private_step` then keeps the task out, and its next hook turns capture off.
 - After a compaction, when the conversation is captured and the server reports version 0.5.7 or later on `/health`, a second block `<openviking-context source="session-history">` follows the startup block. It names the session (`agy-<conversationId>`) and the `session_history` MCP tool's `search` / `read` / `overview` actions; agy's MCP calls carry no conversation id, so the model is told to pass `session` itself. Capture strips the block like every `<openviking-context>`.
-- **`PreInvocation` additional `stdin` fields**: `invocationNum` (zero-based integer, recall only on 0), `initialNumSteps` (integer, the steps of the transcript when the call starts).
+- **`PreInvocation` additional `stdin` fields**: `invocationNum` (zero-based integer; the user's message is recalled for only on 0), `initialNumSteps` (integer, the number of transcript steps when the call starts).
+- **After a failed command** (`recallOnError`, off by default): with `invocationNum` above 0, `autoRecall` on, outside subagents and private turns, `PreInvocation` reads the newest `PLANNER_RESPONSE` and the results of its tool calls. If a `run_command` call failed with an error message, it searches for that failure (§2.3; the last one when several failed) and injects the notes it finds as `<openviking-context source="command-error">`, after the compaction block if there is one. Capture strips the block like every `<openviking-context>`, and the source line (§5.3) lists the notes.
+  - A command that ended has a result step with status `DONE` and this `content`; the time lines can occur twice, and for a large output a sentence that names a log file and the line `Here is a preview with the middle of the output truncated:` come before the exit code:
+    ```text
+    Created At: 2026-12-24T03:00:00Z
+    Completed At: 2026-12-24T03:00:02Z
+    Command exited with code 101.
+
+    Command output:
+    <output>
+    ```
+    Another sentence stands there for code 0. Newer versions add an integer `exit_code` to the record, which wins. A command can print the same sentence, so only the lines above the first `Command output:` count.
+  - Without an error message in the output (`error`, `failed`, `not found`, ... in English, Chinese or Japanese) there is no search: `grep` exits with 1 when nothing matches.
+  - The hook can start before the last steps are in the transcript. While the highest `step_index` plus one is below `initialNumSteps`, it reads again every 50 ms, for at most 300 ms; then it does without the search for this call.
+  - A conversation gets at most five searches, one per failure. The state records each before the request (`error_searches`, §6), so a slow server is not asked for it again; if the state cannot be written, there is no search.
 - **`stdout` (Context Injected)**:
   ```json
   {
@@ -400,7 +431,7 @@ Files in the plugin data directory (`OPENVIKING_PLUGIN_DATA`, by default `~/.gem
 
 | File | Writer | Content |
 | :--- | :--- | :--- |
-| `state/<conversation>.json` | worker, hooks | Transcript cursor, uncommitted turns and bytes, pinned peer, last checkpoint, recall and usage bookkeeping. `capture_off`, when set, says why the conversation is not captured: the worker and the sweep send and commit nothing of it, a queue replay drops what it had queued, recall searches without a `session_id` (the server creates the session a search names), and the sweep, which retires other states after 30 idle days, keeps this one while the transcript exists. `private_turn`, `private_step` and `cursor_in_private_turn` keep private turns out (§2.4). |
+| `state/<conversation>.json` | worker, hooks | Transcript cursor, uncommitted turns and bytes, pinned peer, last checkpoint, recall and usage bookkeeping. `capture_off`, when set, says why the conversation is not captured: the worker and the sweep send and commit nothing of it, a queue replay drops what it had queued, recall searches without a `session_id` (the server creates the session a search names), and the sweep, which retires other states after 30 idle days, keeps this one while the transcript exists. `private_turn`, `private_step` and `cursor_in_private_turn` keep private turns out (§2.4). `error_searches` holds a signature of each failed command searched for (`recallOnError`): a hash of the program name and the error messages without paths, numbers and hex strings. |
 | `wal/<scope>/pending.jsonl` | worker | Offline queue for one URL/account/user/key/peer scope; entries expire after `pendingTtlDays` or `pendingMaxRetries`. |
 | `last-recall.json` | `PreInvocation` | `outcome` (`injected`, `no_relevant`, `failed`), `via` (`context`, `recall`, `find`), latency, the deadline it had (`deadline_ms`), query and injected sizes in characters, error. |
 | `last-capture.json` | worker | `turns_captured`, `turns_queued`, `turns_failed` (rejected for good), `batches`, `pending_tokens`, `commit_threshold`, `commit` (`committed`, `queued`, `failed`, `pending`), error. |

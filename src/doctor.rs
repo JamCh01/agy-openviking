@@ -226,6 +226,7 @@ async fn build_report(args: &DoctorArgs) -> Result<DoctorReport, String> {
         redact_secrets: cfg.redact_secrets,
         private_marker: cfg.private_marker.clone(),
         event_tags: cfg.event_tags.clone(),
+        recall_on_error: cfg.recall_on_error,
         commit_token_threshold: cfg.commit_token_threshold,
         capture_tool_calls: cfg.capture_tool_calls,
         idle_sweep: cfg.idle_sweep,
@@ -675,13 +676,14 @@ fn on_off(flag: bool) -> &'static str {
 
 fn toggles(cfg: &ResolvedConfig) -> String {
     format!(
-        "recall {} (limit {}, {}, query_expansion={}, peer scope {}, event decay protection {}) · capture {} (tool calls {}, subagents {}, secret redaction {}) · {} · usage {}/{} · compaction re-inject, commit {} · idle sweep {} · private marker {}",
+        "recall {} (limit {}, {}, query_expansion={}, peer scope {}, event decay protection {}, failed-command recall {}) · capture {} (tool calls {}, subagents {}, secret redaction {}) · {} · usage {}/{} · compaction re-inject, commit {} · idle sweep {} · private marker {}",
         on_off(cfg.auto_recall),
         cfg.recall_limit,
         cfg.recall_deadline_summary(),
         cfg.effective_query_expansion().unwrap_or("server default"),
         cfg.recall_peer_scope,
         cfg.recall_events_decay_protection.as_deref().unwrap_or("off"),
+        on_off(cfg.recall_on_error),
         on_off(cfg.auto_capture),
         on_off(cfg.capture_tool_calls),
         if cfg.skip_subagent_sessions { "skipped" } else { "captured" },

@@ -373,6 +373,108 @@ pub fn latest_checkpoint_step(path: &Path) -> Option<u64> {
     newest
 }
 
+/// A `run_command` call that ended with a non-zero exit code.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FailedCommand {
+    pub command: String,
+    pub exit_code: i64,
+    pub output: String,
+}
+
+/// What the end of the transcript says about the newest model step.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct NewestStep {
+    /// The highest step index written, which tells whether the transcript lags behind agy.
+    pub last_step: Option<u64>,
+    /// The commands of the newest model step that failed, in call order.
+    pub failed_commands: Vec<FailedCommand>,
+}
+
+/// Reads the newest `PLANNER_RESPONSE` before `before_step` with the results of its tool calls,
+/// from the last `64 KiB` or, when large results fill those, the last `2 MiB`. `None` when the
+/// file cannot be read.
+#[must_use]
+pub fn newest_model_step(path: &Path, before_step: Option<u64>) -> Option<NewestStep> {
+    let mut file = File::open(path).ok()?;
+    let len = file.metadata().ok()?.len();
+    let mut newest = NewestStep::default();
+    for window in [TAIL_SEEK_WINDOW_BYTES, MAX_TAIL_SCAN_BYTES] {
+        let start = len.saturating_sub(window);
+        file.seek(SeekFrom::Start(start)).ok()?;
+        let mut reader = BufReader::new(&mut file);
+        let mut line = Vec::new();
+        if start > 0 {
+            // The first line is probably cut in the middle.
+            reader.read_until(b'\n', &mut line).ok()?;
+        }
+        let mut found = false;
+        let mut step = None;
+        loop {
+            line.clear();
+            reader.read_until(b'\n', &mut line).ok()?;
+            // agy is still writing a line without a newline.
+            if line.last() != Some(&b'\n') {
+                break;
+            }
+            let Ok(record) = serde_json::from_slice::<Value>(&line) else {
+                continue;
+            };
+            let index = record["step_index"].as_u64();
+            if before_step
+                .zip(index)
+                .is_some_and(|(limit, step)| limit > 0 && step >= limit)
+            {
+                continue;
+            }
+            newest.last_step = newest.last_step.max(index);
+            let step_type = record["type"].as_str().unwrap_or_default();
+            if step_type == "PLANNER_RESPONSE" {
+                found = true;
+                step = PendingStep::from_record(&record, 0);
+            } else if is_result_step(step_type) {
+                if let Some(step) = step.as_mut() {
+                    step.answer(&record);
+                }
+            }
+        }
+        if found || start == 0 {
+            newest.failed_commands = step
+                .as_ref()
+                .map(PendingStep::failed_commands)
+                .unwrap_or_default();
+            break;
+        }
+    }
+    Some(newest)
+}
+
+/// The exit code and the output of a finished command. agy states a non-zero code as
+/// `Command exited with code N.` above the line `Command output:`, and newer versions add an
+/// integer `exit_code` to the record. A command can print the same sentence, so only the lines
+/// above its output count.
+fn command_outcome(record: &Value) -> Option<(i64, &str)> {
+    let content = record["content"].as_str().unwrap_or_default();
+    let mut stated = None;
+    let mut output = "";
+    let mut read = 0;
+    for line in content.split_inclusive('\n') {
+        read += line.len();
+        let line = line.trim_end();
+        if line == "Command output:" {
+            output = &content[read..];
+            break;
+        }
+        if let Some((code, _)) = line
+            .strip_prefix("Command exited with code ")
+            .and_then(|rest| rest.split_once('.'))
+        {
+            stated = stated.or(code.parse().ok());
+        }
+    }
+    let exit_code = record["exit_code"].as_i64().or(stated)?;
+    Some((exit_code, output))
+}
+
 /// Seeks to the trailing `64 KiB` of `transcript.jsonl` (expanding up to `2 MiB` when a large
 /// intermediate tool output exceeds `64 KiB`) to extract the latest user message and its exact
 /// byte offset in the transcript file.
@@ -790,6 +892,27 @@ impl PendingStep {
             }
         }
         slots
+    }
+
+    /// The `run_command` calls that ran and ended with a non-zero exit code.
+    fn failed_commands(&self) -> Vec<FailedCommand> {
+        self.calls
+            .iter()
+            .zip(self.paired_results())
+            .filter(|(call, _)| call.name == "run_command")
+            .filter_map(|(call, record)| {
+                // Any other status says how the tool ended, not the command.
+                let (exit_code, output) = command_outcome(record.filter(|r| is_done(r))?)?;
+                (exit_code != 0).then(|| FailedCommand {
+                    command: call.input["CommandLine"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .to_string(),
+                    exit_code,
+                    output: output.to_string(),
+                })
+            })
+            .collect()
     }
 
     fn into_turn(self) -> Option<RawTranscriptTurn> {
@@ -1563,6 +1686,76 @@ mod tests {
             OvMessagePart::Tool { tool_output: Some(output), .. }
                 if output == "[REDACTED:private-key]\nbinarytail"
         ));
+    }
+
+    #[test]
+    fn the_newest_model_step_names_its_failed_commands() {
+        use serde_json::json;
+        const TIMES: &str =
+            "Created At: 2026-12-24T03:00:00Z\nCompleted At: 2026-12-24T03:00:02Z\n";
+        let runs = |step: u64, commands: &[&str]| {
+            let calls: Vec<Value> = commands
+                .iter()
+                .map(|command| json!({"name":"run_command","args":{"CommandLine":command}}))
+                .collect();
+            json!({"step_index":step,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","tool_calls":calls})
+        };
+        let result = |step: u64, text: &str| json!({"step_index":step,"type":"GENERIC","status":"DONE","content":text});
+        let exited = |step: u64, output: &str| {
+            let text = format!("{TIMES}Command exited with code 2.\n\nCommand output:\n{output}");
+            result(step, &text)
+        };
+        let failed = |command: &str, output: &str| FailedCommand {
+            command: command.to_string(),
+            exit_code: 2,
+            output: output.to_string(),
+        };
+
+        // The results of parallel calls can be written in any order, and the time lines twice.
+        let preview = format!(
+            "{TIMES}{TIMES}The output is in /tmp/log.txt.\n\nHere is a preview with the middle of the output truncated:\nCommand exited with code 2.\n\nCommand output:\na\n<truncated 9 of 11 bytes from the middle of the output>\nCommand output:\nb"
+        );
+        let shown =
+            "a\n<truncated 9 of 11 bytes from the middle of the output>\nCommand output:\nb";
+        let lines = [
+            runs(4, &["one", "two"]),
+            exited(6, "x"),
+            result(5, &preview),
+        ];
+        let file = write_lines(&lines);
+        let newest = newest_model_step(file.path(), Some(7)).unwrap();
+        assert_eq!(newest.last_step, Some(6));
+        assert_eq!(
+            newest.failed_commands,
+            [failed("one", shown), failed("two", "x")]
+        );
+
+        // Steps of this call or a later one are not the past, and a line without its newline is
+        // still being written.
+        let newest = newest_model_step(file.path(), Some(6)).unwrap();
+        assert_eq!(newest.last_step, Some(5));
+        assert_eq!(newest.failed_commands, [failed("one", shown)]);
+        let mut unfinished = write_lines(&lines[..2]);
+        write!(unfinished, "{}", lines[2]).unwrap();
+        let newest = newest_model_step(unfinished.path(), Some(7)).unwrap();
+        assert_eq!(newest.failed_commands, [failed("two", "x")]);
+
+        // The call is further back than the first window when its result is large.
+        let large = "y".repeat(3 * TAIL_SEEK_WINDOW_BYTES as usize);
+        let file = write_lines(&[
+            runs(0, &["old"]),
+            exited(1, "x"),
+            runs(2, &["big"]),
+            exited(3, &large),
+        ]);
+        let newest = newest_model_step(file.path(), Some(4)).unwrap();
+        assert_eq!(newest.last_step, Some(3));
+        assert_eq!(newest.failed_commands, [failed("big", &large)]);
+
+        assert_eq!(
+            newest_model_step(Path::new("/nonexistent/t.jsonl"), None),
+            None
+        );
     }
 
     #[test]

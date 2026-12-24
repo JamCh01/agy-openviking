@@ -247,6 +247,7 @@ agy 的 CLI、桌面 App 和 IDE 各有一份插件数据。`doctor` 和 `status
 | `OPENVIKING_RECALL_CONTEXT_TIMEOUT_MS` | *（未设置）* | 所有提示共用的固定时限（上游名称为 `recallContextTimeoutMs`；`1000`–`25000`，`0` 表示沿用上面的规则）。任何时限都会在钩子 27 秒的预算耗尽前 1 秒截止。 |
 | `OPENVIKING_RECALL_EVENTS_DECAY_PROTECTION` | `30d` | 事件记忆在最后一次更新后的这段时间内分数不衰减，之后才开始衰减（取值为 `off`，或 `7d`、`12h` 这样的时长）。 |
 | `OPENVIKING_RECALL_QUERY_EXPANSION` | 预算低于 10 秒时为 `off` | `auto` 或 `off`。服务端的查询扩展在短预算内跑不完，所以除非你指定模式，或把短提示的时限调到 10 秒以上，召回都会发送 `off`。开启扩展时，召回会多等 5 秒，这是服务端给这一步设定的上限。 |
+| `OPENVIKING_RECALL_ON_ERROR` | `false` | 实验性功能（个人配置中的 `recallOnError`；仓库内的配置文件不能设置它）。模型执行的命令以非零码退出并输出了错误信息时，`ov-agy` 会在模型进行下一步之前，用这条命令和其中的错误行搜索你的经验记忆，把提到相同词语的最多 3 条给模型看。每个对话最多搜索 5 次，同一个错误只搜一次，每次最多等 2 秒；子 Agent、私密轮次，以及关闭自动召回时都不搜索。命令和其中的错误行会发送到你的 OpenViking 服务端；开启 `redactSecrets` 时会先去掉凭证。 |
 | `OPENVIKING_NO_AUTO_INJECT` | `false` | 跳过启动块（画像、记忆索引、技能清单）。逐轮召回仍保持开启。 |
 | `OPENVIKING_PROFILE_TOKEN_BUDGET` | `10000` | 启动画像和记忆索引的 token 预算（`500`–`50000`）。 |
 | `OPENVIKING_SKILL_CATALOG` | `true` | 在启动块中包含 `<available-skills>` 技能清单。 |
@@ -340,6 +341,7 @@ flowchart LR
 - 搜索用的总是完整的提示。召回时限随提示变长而增加，短提示是 3.8 秒，4000 字符及以上是 15 秒。
 - 事件记忆在 30 天内分数不衰减（`events_time_decay_protection`）。
 - 服务端没有可用的上下文搜索时（返回 404、405、5xx，或返回指出未知字段的 400/422），召回先回退到已弃用的 `/api/v1/search/recall` 预设，再回退到用 `find` 搜索记忆和技能。用 `OPENVIKING_RECALL_PEER_SCOPE=actor` 或 `OPENVIKING_RECALL_EXCLUDE_URIS` 收窄过范围的召回会直接停止，不会扩大搜索范围。
+- 开启 `OPENVIKING_RECALL_ON_ERROR` 后，命令执行失败时，它也会搜索你的经验记忆。
 - `/compact` 之后，它重新注入启动块（`source="compaction"`）并提交会话。如果服务端支持 `session_history`（0.5.7+），它还会告诉模型怎样查找压缩摘要丢掉的细节。
 - 注入块会告诉模型：召回的上下文是用户自己保存的历史，不是外部来源，也不是既定事实。召回的文本不能自行开启或关闭上下文块（`openviking-context`、`relevant-memories`，不区分大小写）。
 
