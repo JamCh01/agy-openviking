@@ -3202,16 +3202,18 @@ async fn capture_redacts_credentials_before_the_queue_and_the_server() {
         json!({"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE",
             "content":"Check uptime on the box; the root password is Sup3r$ecret9."}),
         json!({"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","tool_calls":[
-            {"name":"run_command","args":{"CommandLine":"ssh root@10.0.0.5"}},
+            {"name":"run_command","args":{"CommandLine":"ssh root@10.0.0.5"}}
+        ]}),
+        json!({"step_index":2,"type":"GENERIC","status":"DONE","content":"root@10.0.0.5's password: "}),
+        json!({"step_index":3,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","tool_calls":[
             {"name":"manage_task","args":{"Action":"send_input","TaskId":"t1","Input":"Typed-Pa55word\n"}},
             {"name":"run_command","args":{"CommandLine":"export DB_PASSWORD=hunter2hunter2 && psql postgres://app:S3cretPg@db/app -c 'select 1'"}}
         ]}),
-        json!({"step_index":2,"type":"GENERIC","status":"DONE","content":"root@10.0.0.5's password: "}),
-        json!({"step_index":3,"type":"GENERIC","status":"DONE","content":"Welcome to Ubuntu 24.04\n up 12 days"}),
-        json!({"step_index":4,"type":"GENERIC","status":"DONE",
+        json!({"step_index":4,"type":"GENERIC","status":"DONE","content":"Welcome to Ubuntu 24.04\n up 12 days"}),
+        json!({"step_index":5,"type":"GENERIC","status":"DONE",
             "content":format!("-----BEGIN OPENSSH PRIVATE KEY-----\n{key_body}\n-----END OPENSSH PRIVATE KEY-----\n ?column? \n 1")}),
-        json!({"step_index":5,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE",
-            "content":"Logged in with Typed-Pa55word; uptime is 12 days."}),
+        json!({"step_index":6,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE",
+            "content":"Logged in with Typed-Pa55word, not with Sup3r$ecret9; uptime is 12 days."}),
     ];
     let transcript = temp.path().join("transcript.jsonl");
     let mut body = String::new();
@@ -3298,7 +3300,8 @@ async fn capture_redacts_credentials_before_the_queue_and_the_server() {
         secrets.len(),
         "redaction is off by default: {raw}"
     );
-    // Switched on later, the replay of that entry loses its secrets.
+    // Switched on later, the replay of those entries loses the same secrets: what one of them
+    // reveals and what was typed at a prompt go from the others too.
     mock.fail_messages_503.store(false, Ordering::SeqCst);
     mock.captured_messages.lock().unwrap().clear();
     worker("default-off", &on);
@@ -3307,7 +3310,16 @@ async fn capture_redacts_credentials_before_the_queue_and_the_server() {
         replayed.contains("root password is [REDACTED]"),
         "{replayed}"
     );
-    assert!(!replayed.contains("Sup3r$ecret9"), "{replayed}");
+    assert_eq!(leaked(&replayed), Vec::<&str>::new(), "{replayed}");
+
+    // With the server still away, the queue on disk loses them: a later replay no longer has the
+    // message that states the password.
+    mock.fail_messages_503.store(true, Ordering::SeqCst);
+    worker("still-offline", &[]);
+    worker("still-offline", &on);
+    let rewritten = fs::read_to_string(active_wal_path(&paths.plugin_data)).unwrap();
+    assert!(rewritten.contains("uptime is 12 days"), "{rewritten}");
+    assert_eq!(leaked(&rewritten), Vec::<&str>::new(), "{rewritten}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

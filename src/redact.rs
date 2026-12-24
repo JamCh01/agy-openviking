@@ -16,8 +16,9 @@
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::ops::Range;
-use std::sync::LazyLock;
+use std::sync::{LazyLock, OnceLock};
 
+use aho_corasick::AhoCorasick;
 use regex::{Captures, Match, Regex};
 use serde_json::{Map, Value};
 
@@ -33,6 +34,9 @@ const MIN_PROPAGATED_CHARS: usize = 6;
 
 /// Shortest configured credential matched verbatim.
 const MIN_KNOWN_CHARS: usize = 8;
+
+/// More than any marker has.
+const MAX_MARKER_BYTES: usize = 40;
 
 /// How a captured value is judged.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -58,9 +62,8 @@ struct Rule {
     gate: Option<Gate>,
 }
 
-/// A value to remove wherever it appears.
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct Known {
+/// A value that a rule found by its context.
+struct Found {
     value: String,
     kind: &'static str,
 }
@@ -265,7 +268,10 @@ fn build_rules() -> Vec<Rule> {
 #[derive(Debug, Clone)]
 pub struct Redactor {
     enabled: bool,
-    known: Vec<Known>,
+    /// The values to remove wherever they appear, and the kind of each.
+    known: BTreeMap<String, &'static str>,
+    /// Finds the `known` values. Built when first needed, because a batch has many texts.
+    finder: OnceLock<Finder>,
 }
 
 impl Redactor {
@@ -273,10 +279,7 @@ impl Redactor {
     /// configured `OpenViking` key and the credentials in `OPENVIKING_EXTRA_HEADERS`.
     #[must_use]
     pub fn new(cfg: &ResolvedConfig) -> Self {
-        let mut redactor = Self {
-            enabled: cfg.redact_secrets,
-            known: Vec::new(),
-        };
+        let mut redactor = Self::with_rules(cfg.redact_secrets);
         redactor.add_known(cfg.api_key.trim(), "openviking-api-key", MIN_KNOWN_CHARS);
         for (name, value) in &cfg.extra_headers {
             let name = name.to_ascii_lowercase();
@@ -304,36 +307,32 @@ impl Redactor {
     #[cfg(test)]
     #[must_use]
     pub fn off() -> Self {
-        Self {
-            enabled: false,
-            known: Vec::new(),
-        }
+        Self::with_rules(false)
     }
 
     /// A redactor with the rules only, no configured credentials.
     #[cfg(test)]
     #[must_use]
     pub fn rules_only() -> Self {
+        Self::with_rules(true)
+    }
+
+    fn with_rules(enabled: bool) -> Self {
         Self {
-            enabled: true,
-            known: Vec::new(),
+            enabled,
+            known: BTreeMap::new(),
+            finder: OnceLock::new(),
         }
     }
 
     fn add_known(&mut self, value: &str, kind: &'static str, min_chars: usize) {
-        if value.chars().count() < min_chars || is_placeholder(value) {
-            return;
+        if value.chars().count() >= min_chars
+            && !is_placeholder(value)
+            && !self.known.contains_key(value)
+        {
+            self.known.insert(value.to_string(), kind);
+            self.finder.take();
         }
-        if self.known.iter().any(|k| k.value == value) {
-            return;
-        }
-        self.known.push(Known {
-            value: value.to_string(),
-            kind,
-        });
-        // Longer values first, so a value containing a shorter one is replaced whole.
-        self.known
-            .sort_by_key(|k| std::cmp::Reverse(k.value.chars().count()));
     }
 
     /// Records the secrets the rules find in `text`, so they vanish everywhere in the batch.
@@ -343,8 +342,8 @@ impl Redactor {
         }
         let mut found = Vec::new();
         let _ = apply_rules(text, &mut found, None);
-        for known in found {
-            self.learn_secret(&known.value, known.kind);
+        for secret in found {
+            self.learn_secret(&secret.value, secret.kind);
         }
     }
 
@@ -402,13 +401,16 @@ impl Redactor {
         let mut found = Vec::new();
         let out = apply_rules(text, &mut found, tally.as_deref_mut());
         // A secret the rules found in this text is also removed where it appears bare.
-        let local: Vec<Known> = found
-            .into_iter()
-            .filter(|k| {
-                propagates(&k.value) && !self.known.iter().any(|known| known.value == k.value)
-            })
-            .collect();
-        replace_known(out, self.known.iter().chain(local.iter()), tally)
+        found.retain(|secret| propagates(&secret.value) && !self.known.contains_key(&secret.value));
+        if found.is_empty() {
+            let finder = self.finder.get_or_init(|| Finder::new(&self.known));
+            return finder.remove_from(out, tally);
+        }
+        let mut values = self.known.clone();
+        for secret in found {
+            values.entry(secret.value).or_insert(secret.kind);
+        }
+        Finder::new(&values).remove_from(out, tally)
     }
 
     /// A copy of `value` without credentials: the whole string under a secret-named key,
@@ -440,8 +442,40 @@ impl Redactor {
         }
     }
 
-    /// Redacts captured message parts in place, as queued by an older build.
-    pub fn redact_parts(&self, parts: &mut [OvMessagePart]) {
+    /// Records the secrets in captured message parts, also what was typed at a password prompt.
+    /// `prompt_open` says whether the output before the parts ends with one, and then whether
+    /// the last output here does.
+    pub fn learn_parts(&mut self, parts: &[OvMessagePart], prompt_open: &mut bool) {
+        if !self.enabled {
+            return;
+        }
+        for part in parts {
+            match part {
+                OvMessagePart::Text { text } => self.learn(text),
+                OvMessagePart::Tool {
+                    tool_name,
+                    tool_input,
+                    tool_output,
+                    ..
+                } => {
+                    if let Some(input) = tool_input {
+                        if let Some(typed) = typed_input(tool_name, input).filter(|_| *prompt_open)
+                        {
+                            self.learn_secret(typed, "password");
+                        }
+                        self.learn_value(input);
+                    }
+                    let output = tool_output.as_deref().unwrap_or_default();
+                    self.learn(output);
+                    *prompt_open = ends_with_password_prompt(output);
+                }
+            }
+        }
+    }
+
+    /// Redacts captured message parts in place, as queued by an older build or with redaction
+    /// off. `prompt_open` is that of `learn_parts`.
+    pub fn redact_parts(&self, parts: &mut [OvMessagePart], prompt_open: &mut bool) {
         if !self.enabled {
             return;
         }
@@ -453,13 +487,21 @@ impl Redactor {
                     }
                 }
                 OvMessagePart::Tool {
+                    tool_name,
                     tool_input,
                     tool_output,
                     ..
                 } => {
                     if let Some(input) = tool_input.as_mut() {
-                        *input = self.redact_value(input);
+                        *input = if *prompt_open && typed_input(tool_name, input).is_some() {
+                            redact_typed_input(input)
+                        } else {
+                            self.redact_value(input)
+                        };
                     }
+                    *prompt_open = tool_output
+                        .as_deref()
+                        .is_some_and(ends_with_password_prompt);
                     if let Some(output) = tool_output.as_mut() {
                         if let Cow::Owned(clean) = self.redact(output) {
                             *output = clean;
@@ -581,7 +623,7 @@ impl Tally {
 
 fn apply_rules<'a>(
     text: &'a str,
-    found: &mut Vec<Known>,
+    found: &mut Vec<Found>,
     mut tally: Option<&mut Tally>,
 ) -> Cow<'a, str> {
     let mut out = redact_private_keys(text, tally.as_deref_mut());
@@ -597,7 +639,7 @@ fn apply_rules<'a>(
 fn replace_rule(
     rule: &Rule,
     text: &str,
-    found: &mut Vec<Known>,
+    found: &mut Vec<Found>,
     mut tally: Option<&mut Tally>,
 ) -> Option<String> {
     if !rule.re.is_match(text) {
@@ -615,17 +657,20 @@ fn replace_rule(
             return whole.as_str().to_string();
         };
         let span = if quoted {
-            (secret.start(), secret.end())
+            secret.range()
         } else {
             trimmed_span(&secret)
         };
-        let value = &text[span.0..span.1];
+        let Some(span) = outside_markers(text, span) else {
+            return whole.as_str().to_string();
+        };
+        let value = &text[span.clone()];
         if !accepts(rule.check, value, quoted, caps) {
             return whole.as_str().to_string();
         }
         changed = true;
         if rule.check != Check::Format {
-            found.push(Known {
+            found.push(Found {
                 value: value.to_string(),
                 kind: kind_of(rule, caps),
             });
@@ -636,10 +681,10 @@ fn replace_rule(
             REDACTED.to_string()
         };
         if let Some(tally) = tally.as_deref_mut() {
-            tally.replaced(span.0..span.1, &label, kind_of(rule, caps));
+            tally.replaced(span.clone(), &label, kind_of(rule, caps));
         }
-        let rel_start = span.0 - whole.start();
-        let rel_end = span.1 - whole.start();
+        let rel_start = span.start - whole.start();
+        let rel_end = span.end - whole.start();
         let w = whole.as_str();
         format!("{}{label}{}", &w[..rel_start], &w[rel_end..])
     });
@@ -684,10 +729,37 @@ fn secret_of<'t>(caps: &Captures<'t>) -> Option<(Match<'t>, bool)> {
 }
 
 /// A bare value without the punctuation that ends the sentence or the expression around it.
-fn trimmed_span(m: &Match<'_>) -> (usize, usize) {
+fn trimmed_span(m: &Match<'_>) -> Range<usize> {
     let s = m.as_str();
     let trimmed = s.trim_end_matches([',', ';', '.', ')', ']', '}', '>', '，', '。', '；', '）']);
-    (m.start(), m.start() + trimmed.len())
+    m.start()..m.start() + trimmed.len()
+}
+
+/// The part of `span` that can be a secret when it starts or ends inside the marker of an earlier
+/// rule. In `https://[REDACTED:github-token]:hunter2@host` the match begins at the marker's own
+/// colon, and the password after the next one. `None` when nothing but the marker is left.
+fn outside_markers(text: &str, mut span: Range<usize>) -> Option<Range<usize>> {
+    if let Some(marker) = marker_around(text, span.end) {
+        span.end = marker.end;
+    }
+    if let Some(marker) = marker_around(text, span.start) {
+        let colon = text.get(marker.end..span.end)?.find(':')?;
+        span.start = marker.end + colon + 1;
+    }
+    Some(span)
+}
+
+/// The marker that `at` splits, if there is one.
+fn marker_around(text: &str, at: usize) -> Option<Range<usize>> {
+    static MARKER: LazyLock<Option<Regex>> =
+        LazyLock::new(|| Regex::new(r"\[REDACTED(?::[a-z-]+)?\]").ok());
+    let from = floor_char_boundary(text, at.saturating_sub(MAX_MARKER_BYTES));
+    let to = floor_char_boundary(text, (at + MAX_MARKER_BYTES).min(text.len()));
+    MARKER
+        .as_ref()?
+        .find_iter(&text[from..to])
+        .map(|marker| from + marker.start()..from + marker.end())
+        .find(|marker| marker.start < at && at < marker.end)
 }
 
 fn accepts(check: Check, value: &str, quoted: bool, caps: &Captures<'_>) -> bool {
@@ -939,25 +1011,71 @@ pub fn is_secret_key(key: &str) -> bool {
     }
 }
 
-fn replace_known<'a, 'k>(
-    text: Cow<'a, str>,
-    known: impl Iterator<Item = &'k Known>,
-    mut tally: Option<&mut Tally>,
-) -> Cow<'a, str> {
-    let mut out = text;
-    for k in known {
-        if out.contains(k.value.as_str()) {
-            let label = format!("[REDACTED:{}]", k.kind);
-            if let Some(tally) = tally.as_deref_mut() {
-                for (start, value) in out.match_indices(k.value.as_str()) {
-                    tally.replaced(start..start + value.len(), &label, k.kind);
-                }
-                tally.end_pass();
-            }
-            out = Cow::Owned(out.replace(k.value.as_str(), &label));
+/// Removes a set of values from texts.
+#[derive(Debug, Clone)]
+struct Finder {
+    /// `None` when it would not fit in memory, which takes gigabytes of values.
+    values: Option<AhoCorasick>,
+    /// The kind of each value, in the order of the automaton's patterns.
+    kinds: Vec<&'static str>,
+}
+
+impl Finder {
+    fn new(values: &BTreeMap<String, &'static str>) -> Self {
+        Self {
+            values: AhoCorasick::new(values.keys()).ok(),
+            kinds: values.values().copied().collect(),
         }
     }
-    out
+
+    /// `text` without the values. Where some of them overlap, all of them go, under the kind of
+    /// the longest, so that no part of one is left. The label in a marker is no value.
+    fn remove_from<'a>(&self, text: Cow<'a, str>, mut tally: Option<&mut Tally>) -> Cow<'a, str> {
+        if self.kinds.is_empty() {
+            return text;
+        }
+        let Some(values) = &self.values else {
+            return Cow::Borrowed(REDACTED);
+        };
+        // What to replace, in text order, with the length and the kind of the longest value in it.
+        let mut ranges: Vec<(Range<usize>, usize, &'static str)> = Vec::new();
+        // The matches come in the order of their ends, so none ends before an earlier one.
+        for found in values.find_overlapping_iter(text.as_ref()) {
+            let mut range = found.range();
+            if marker_around(&text, range.start).is_some_and(|marker| range.end <= marker.end) {
+                continue;
+            }
+            let (mut longest, mut kind) = (range.len(), self.kinds[found.pattern().as_usize()]);
+            while let Some((earlier, len, its_kind)) =
+                ranges.pop_if(|(earlier, ..)| earlier.end > range.start)
+            {
+                range.start = range.start.min(earlier.start);
+                if len > longest {
+                    (longest, kind) = (len, its_kind);
+                }
+            }
+            ranges.push((range, longest, kind));
+        }
+        if ranges.is_empty() {
+            return text;
+        }
+        let mut out = String::with_capacity(text.len());
+        let mut copied = 0;
+        for (range, _, kind) in ranges {
+            let label = format!("[REDACTED:{kind}]");
+            out.push_str(&text[copied..range.start]);
+            out.push_str(&label);
+            copied = range.end;
+            if let Some(tally) = tally.as_deref_mut() {
+                tally.replaced(range, &label, kind);
+            }
+        }
+        out.push_str(&text[copied..]);
+        if let Some(tally) = tally {
+            tally.end_pass();
+        }
+        Cow::Owned(out)
+    }
 }
 
 /// PEM private-key blocks, whole or cut off: a `-----BEGIN … PRIVATE KEY-----` marker followed
@@ -1063,10 +1181,7 @@ mod tests {
     use serde_json::json;
 
     fn redactor() -> Redactor {
-        Redactor {
-            enabled: true,
-            known: Vec::new(),
-        }
+        Redactor::rules_only()
     }
 
     fn clean(text: &str) -> String {
@@ -1371,6 +1486,101 @@ mod tests {
         let mut r = redactor();
         r.learn("root 密码：admin");
         assert_eq!(r.redact("the admin panel"), "the admin panel");
+        assert_eq!(
+            redactor().redact("root 密码：admin, for the admin panel"),
+            "root 密码：[REDACTED], for the admin panel"
+        );
+    }
+
+    /// A credential can start, end or overlap with another one, and no part of it may stay,
+    /// also where nothing was learned before.
+    #[test]
+    fn a_credential_that_holds_another_one_goes_whole() {
+        // The rule for the URL runs before the one for the variable.
+        let stated = "redis://:Abc123xyz@localhost\nDEPLOY_TOKEN=Abc123xyz-prod-77\n";
+        for (text, expected) in [
+            ("Abc123xyz-prod-77", "[REDACTED:token]"),
+            ("Abc123xyz", "[REDACTED:password]"),
+            (
+                "Abc123xyz Abc123xyz-prod-77.",
+                "[REDACTED:password] [REDACTED:token].",
+            ),
+            // Two in a row are two.
+            (
+                "Abc123xyzAbc123xyz",
+                "[REDACTED:password][REDACTED:password]",
+            ),
+        ] {
+            assert_eq!(
+                clean(&format!("{stated}{text}")),
+                format!("redis://:[REDACTED]@localhost\nDEPLOY_TOKEN=[REDACTED]\n{expected}"),
+                "{text}"
+            );
+            let mut learned = redactor();
+            learned.learn(stated);
+            assert_eq!(learned.redact(text), expected, "{text}");
+        }
+
+        let mut r = redactor();
+        r.learn("password: tail-77zz\nDEPLOY_TOKEN=Abc123xyz-tail\nAPI_KEY=k9.k9.k9");
+        assert_eq!(r.redact("Abc123xyz-tail-77zz"), "[REDACTED:token]");
+        assert_eq!(r.redact("k9.k9.k9.k9"), "[REDACTED:api-key]");
+        r.learn("password: \"xyz-ta\"");
+        assert_eq!(r.redact("Abc123xyz-tail"), "[REDACTED:token]");
+        assert_eq!(r.redact("xyz-ta"), "[REDACTED:password]", "learned last");
+    }
+
+    /// The colon in a marker is not the one between a user and a password.
+    #[test]
+    fn a_marker_is_no_user_and_password() {
+        let github = format!("ghp_{}", "a1B2c3D4e5".repeat(4));
+        let token = "[REDACTED:github-token]";
+        for (text, expected) in [
+            (
+                format!("git clone https://{github}@git.example.com/x.git"),
+                format!("git clone https://{token}@git.example.com/x.git"),
+            ),
+            (
+                format!("curl -u {github} https://git.example.com"),
+                format!("curl -u {token} https://git.example.com"),
+            ),
+            (
+                format!("curl -u '{github}:' https://git.example.com"),
+                format!("curl -u '{token}:' https://git.example.com"),
+            ),
+            // A password behind the marker is one.
+            (
+                format!("https://{github}:hunter2pw@git.example.com and hunter2pw"),
+                format!("https://{token}:[REDACTED]@git.example.com and [REDACTED:password]"),
+            ),
+            (
+                format!("https://x-{github}-y:hunter2pw@git.example.com"),
+                format!("https://x-{token}-y:[REDACTED]@git.example.com"),
+            ),
+            (
+                format!("curl -u {github}:hunter2pw https://git.example.com"),
+                format!("curl -u {token}:[REDACTED] https://git.example.com"),
+            ),
+        ] {
+            let (out, _) = counted(&text);
+            assert_eq!(out, expected, "{text}");
+            assert_eq!(counted(&out).0, expected, "again");
+        }
+    }
+
+    /// A value can hold a marker of an earlier rule or read like the label in one.
+    #[test]
+    fn markers_stay_whole() {
+        let github = format!("ghp_{}", "a1B2c3D4e5".repeat(4));
+        let (out, counts) = counted(&format!("DEPLOY_TOKEN=prefix-{github}\n"));
+        assert_eq!(out, "DEPLOY_TOKEN=[REDACTED]\n");
+        assert_eq!(counts, [("token", 1)]);
+        let (out, _) = counted(&format!("tool --token github-token; echo {github}"));
+        assert_eq!(out, "tool --token [REDACTED]; echo [REDACTED:github-token]");
+        assert_eq!(
+            counted("tool --token github-token; cat github-token").0,
+            "tool --token [REDACTED]; cat [REDACTED:password]"
+        );
     }
 
     #[test]
@@ -1437,6 +1647,52 @@ mod tests {
         let (out, counts) = counted(r#"{"token": "Bearer abcdef0123456789xyz"}"#);
         assert_eq!(out, r#"{"token": "[REDACTED]"}"#);
         assert_eq!(counts, [("token", 1)]);
+    }
+
+    /// Queued parts are redacted like a capture: what one of them reveals goes from the others,
+    /// and what was typed at a password prompt goes whatever it looks like.
+    #[test]
+    fn queued_parts_are_one_batch() {
+        let tool = |name: &str, input: Value, output: &str| OvMessagePart::Tool {
+            tool_id: None,
+            tool_name: name.to_string(),
+            tool_status: "completed".to_string(),
+            tool_input: Some(input),
+            tool_output: Some(output.to_string()),
+        };
+        let typed = json!({"Action": "send_input", "Input": "admin\n"});
+        let mut parts = [
+            OvMessagePart::new_text("The password is From-Text1".to_string()),
+            tool(
+                "run_command",
+                json!({"CommandLine": "sshpass -p From-Input2 ssh root@10.0.0.5"}),
+                "root@10.0.0.5's password: ",
+            ),
+            tool("manage_task", typed.clone(), "DB_PASSWORD=From-Output3"),
+            tool("manage_task", typed.clone(), "ok"),
+            OvMessagePart::new_text("From-Text1 From-Input2 From-Output3 admin".to_string()),
+        ];
+        let mut r = redactor();
+        r.learn_parts(&parts, &mut false);
+        r.redact_parts(&mut parts, &mut false);
+        let expected = [
+            OvMessagePart::new_text("The password is [REDACTED]".to_string()),
+            tool(
+                "run_command",
+                json!({"CommandLine": "sshpass -p [REDACTED] ssh root@10.0.0.5"}),
+                "root@10.0.0.5's password: ",
+            ),
+            tool(
+                "manage_task",
+                json!({"Action": "send_input", "Input": "[REDACTED]"}),
+                "DB_PASSWORD=[REDACTED]",
+            ),
+            tool("manage_task", typed, "ok"),
+            OvMessagePart::new_text(
+                "[REDACTED:password] [REDACTED:password] [REDACTED:password] admin".to_string(),
+            ),
+        ];
+        assert_eq!(parts, expected);
     }
 
     #[test]
