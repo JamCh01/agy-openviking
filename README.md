@@ -384,6 +384,7 @@ With agy 1.5.16, ACP `session/load` restores conversation history without a seco
 ### `SessionStart`
 
 - It checks connectivity and injects an `<openviking-session>` status block plus `<openviking-context source="startup">`: the user and project profiles, the memory index and the skill catalog, within `sessionStartMaxBytes`. With `OPENVIKING_RESOURCE_INDEX` on, a list of the indexed documents and repositories follows.
+- When the server does not answer, refuses the key or answers with an error, the conversation starts with one line that says so. Only you see it, not the model. A conversation that you resume does not get it.
 - It also starts the idle sweep.
 - agy runs hooks inside subagents too, with a `rootConversationId` that names the top-level conversation. A subagent gets no startup block.
 

@@ -384,6 +384,7 @@ flowchart LR
 ### `SessionStart`
 
 - 它检查连接，注入 `<openviking-session>` 状态块和 `<openviking-context source="startup">`：用户和项目画像、记忆索引与技能清单，大小不超过 `sessionStartMaxBytes`。开启 `OPENVIKING_RESOURCE_INDEX` 后，后面还会列出已索引的文档和仓库。
+- 服务端没有回应、拒绝密钥或返回错误时，对话开头会有一行说明。这行只有你能看到，模型看不到。恢复旧对话时没有这行说明。
 - 它还会启动空闲补扫。
 - agy 在子 Agent 里也会运行钩子，这时输入中的 `rootConversationId` 指向顶层对话。子 Agent 不会收到启动块。
 

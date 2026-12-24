@@ -1,5 +1,5 @@
 //! `SessionStart` hook injecting `<openviking-session>` status and the startup context
-//! (profiles, memory index, skills catalog).
+//! (profiles, memory index, skills catalog). When memory does not work, it tells the user.
 
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -61,16 +61,30 @@ async fn run_inner(parsed: CommonHookInput, cfg: ResolvedConfig) -> InjectOutput
     };
 
     let workspace = parsed.effective_workspace().map(Path::new);
-    let (health_res, status_res, startup) = tokio::join!(
-        client.health(request_timeout),
-        client.system_status(request_timeout),
-        startup::build(&client, &cfg, workspace, request_timeout),
-    );
+    let probes = async {
+        let (health, status) = tokio::join!(
+            client.health(request_timeout),
+            client.system_status(request_timeout),
+        );
+        let health = health.map_err(|error| error.status_code());
+        let status = status.map_err(|error| error.status_code());
+        if health.is_ok() {
+            Ok((health, status))
+        } else {
+            Err((health, status))
+        }
+    };
+    let reads = async {
+        let block = startup::build(&client, &cfg, workspace, request_timeout);
+        Ok(Box::pin(block).await)
+    };
+    // When `/health` fails, nothing that the reads bring is used, so nobody waits for them.
+    let ((health_res, status_res), startup) =
+        tokio::try_join!(probes, reads).unwrap_or_else(|probes| (probes, None));
+    let line = notice(&cfg, &health_res, &status_res);
 
     let mut root_key_403 = cfg.root_key_warning.clone();
-    if root_key_403.is_none()
-        && status_res.as_ref().err().and_then(ClientError::status_code) == Some(403)
-    {
+    if root_key_403.is_none() && matches!(status_res, Err(Some(403))) {
         root_key_403 = Some(
             "OpenViking returned HTTP 403 Forbidden (likely `server.root_api_key` used as client key). Configure a User/Admin Key via `ov config` in `~/.openviking/ovcli.conf`.".to_string(),
         );
@@ -78,12 +92,11 @@ async fn run_inner(parsed: CommonHookInput, cfg: ResolvedConfig) -> InjectOutput
 
     let Ok(health_probe) = health_res else {
         if let Some(warning) = root_key_403 {
-            return InjectOutput::new_system(format!(
+            return line.followed_by(InjectOutput::new_system(format!(
                 "<openviking-session>\nstatus: warning\nwarning: {warning}\n</openviking-session>"
-            ));
+            )));
         }
-        cfg.log_debug("hook.session_start", "health_unreachable", json!({}));
-        return InjectOutput::empty();
+        return line;
     };
 
     let resolved_user = status_res
@@ -142,7 +155,51 @@ async fn run_inner(parsed: CommonHookInput, cfg: ResolvedConfig) -> InjectOutput
         "injected",
         json!({ "chars": message.chars().count(), "peer": cfg.peer_id, "startup": stats }),
     );
-    InjectOutput::new_system(message)
+    line.followed_by(InjectOutput::new_system(message))
+}
+
+/// The line that tells the user why memory does not work, in a step the model does not get, and
+/// no step when it works. `/health` decides, but older servers answer it without looking at the
+/// key, so a refusal by `/api/v1/system/status` counts as well.
+fn notice<H, S>(
+    cfg: &ResolvedConfig,
+    health: &Result<H, Option<u16>>,
+    status: &Result<S, Option<u16>>,
+) -> InjectOutput {
+    let (reason, kept) = match (health, status) {
+        (Err(Some(code @ (401 | 403))), _) | (_, Err(Some(code @ (401 | 403)))) => {
+            let refusal = if cfg.api_key.is_empty() {
+                "asks for an API key"
+            } else {
+                "refuses the API key"
+            };
+            (format!("the server {refusal} ({code})"), true)
+        }
+        (Err(Some(code)), _) => (
+            format!("the server answers with an error ({code})"),
+            is_queued(*code),
+        ),
+        (Err(None), _) => ("the server does not answer".to_string(), true),
+        (Ok(_), _) => return InjectOutput::empty(),
+    };
+    cfg.log_debug("hook.session_start", "notice", json!({ "reason": reason }));
+    let mut line = format!("OpenViking: {reason}, so this conversation starts without memories.");
+    if cfg.auto_capture && kept {
+        line.push_str(" Messages are kept and sent later.");
+    }
+    line.push_str(" Run /ov-doctor to find out why.");
+    InjectOutput::user_notice(line)
+}
+
+/// Whether the offline queue keeps a message that the server turns down with this HTTP status.
+fn is_queued(status: u16) -> bool {
+    let error = ClientError::HttpStatus {
+        status,
+        code: None,
+        message: String::new(),
+        retryable: false,
+    };
+    error.should_queue_to_wal()
 }
 
 /// Keeps a copy of the last injected context for `ov-agy status` and audits, like the Claude

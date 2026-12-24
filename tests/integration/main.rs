@@ -35,6 +35,7 @@ mod known_credentials;
 mod late_transcript;
 mod learned;
 mod mcp_workspace;
+mod offline_notice;
 mod platforms;
 mod private_turns;
 mod recall_on_error;

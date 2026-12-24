@@ -384,6 +384,7 @@ flowchart LR
 ### `SessionStart`
 
 - 它檢查連線，注入 `<openviking-session>` 狀態區塊和 `<openviking-context source="startup">`：使用者與專案設定檔、記憶索引和技能清單，大小不超過 `sessionStartMaxBytes`。啟用 `OPENVIKING_RESOURCE_INDEX` 後，後面還會列出已索引的文件和儲存庫。
+- 伺服器沒有回應、拒絕金鑰或傳回錯誤時，對話開頭會有一行說明。這行只有你看得到，模型看不到。恢復舊對話時沒有這行說明。
 - 它還會啟動閒置補掃。
 - agy 在子代理裡也會執行掛鉤，此時輸入中的 `rootConversationId` 指向最上層的對話。子代理不會收到啟動區塊。
 
