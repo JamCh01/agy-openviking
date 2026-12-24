@@ -1,7 +1,7 @@
 <div align="center">
   <img src="assets/logo.svg" alt="agy-openviking logo" width="96" height="96" />
   <h1>agy-openviking</h1>
-  <p>零 Node.js 執行環境依賴的 Rust 原生外掛，將 OpenViking 的 <code>viking://</code> 分層脈絡虛擬檔案系統與長期記憶完整橋接至 Google Antigravity CLI（<code>agy</code>）。</p>
+  <p>以 Rust 撰寫的外掛，讓 Google Antigravity CLI（<code>agy</code>）用上 OpenViking 的長期記憶和分層的 <code>viking://</code> 脈絡檔案系統。不需要 Node.js。</p>
 
   <p>
     <a href="https://github.com/JamCh01/agy-openviking/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/JamCh01/agy-openviking/ci.yml?branch=main&label=CI&logo=github" alt="CI Status" /></a>
@@ -20,42 +20,242 @@
 ## 目錄
 
 - [背景](#背景)
-- [核心架構與元件](#核心架構與元件)
 - [安裝](#安裝)
-- [使用說明與設定](#使用說明與設定)
+- [使用與設定](#使用與設定)
+- [架構與元件](#架構與元件)
 - [與官方外掛的比較](#與官方外掛的比較)
 - [相關專案](#相關專案)
-- [維護者與貢獻指南](#維護者與貢獻指南)
+- [維護與貢獻](#維護與貢獻)
 - [授權條款](#授權條款)
 
 ## 背景
 
-[OpenViking](https://github.com/volcengine/OpenViking) 透過統一的 `viking://` 虛擬檔案系統管理 AI 代理人的長期記憶、團隊技術文件、可重用技能與編譯態架構規範，並提供 **L0（摘要）-> L1（概覽）-> L2（完整內文）** 的漸進式脈絡分層機制。
+[OpenViking](https://github.com/volcengine/OpenViking) 把 AI 代理人的長期記憶、團隊文件、可重複使用的技能和編譯後的架構規範放在同一個虛擬檔案系統 `viking://` 裡。內容分層存放，代理人可以由淺入深地讀：**L0（摘要）-> L1（概覽）-> L2（全文）**。
 
-`agy-openviking`（`ov-agy`）以**零 Node.js / Python 執行環境依賴**的單一 Rust 原生執行檔，將 OpenViking 完整整合至 Google Antigravity CLI（`agy`）的五大擴充支柱（**MCP 伺服器 + 生命週期掛鉤 + 非同步子代理 + 技能套件 + 常駐規則**）：
+`agy-openviking`（`ov-agy`）用上了 agy 的全部五種擴充方式，把 OpenViking 接入 Google Antigravity CLI（`agy`）：**MCP 伺服器、生命週期掛鉤、子代理、技能和規則**。它是單一的 Rust 原生執行檔，**執行時不需要 Node.js，也不需要 Python**。
 
-- **亞毫秒級同步熱路徑與安全放行（Fail-Open）**：高頻率的生命週期掛鉤（`PreToolUse` 與 `Stop`）採用零非同步執行期開銷的同步路徑（`< 1 ms`）；所有掛鉤皆會攔截網路逾時與設定異常，並以結束代碼 `0` 回傳合法的保底 JSON，確保 OpenViking 離線時絕不卡住 `agy` 主程序。
-- **依使用者輪次去重。** 首次模型呼叫依當前提問和對話步驟檢索。工具迴圈（`invocationNum > 0`）和模型回覆後的背景喚醒會跳過檢索。
-- **Git Worktree 儲存庫層級 Peer 正規化**：自動解析連結式 Git 工作樹（`.git` 檔案內的 `gitdir:` 與 `commondir`）回溯共用的 `.git/config`，將 SSH（`git@github.com:Org/Repo.git`）與 HTTPS（`https://github.com/Org/Repo.git`）遠端網址正規化為相同的儲存庫 `peer` 識別碼。
-- **防記憶自我污染擷取與離線預寫式日誌（WAL）**：背景獨立程序 `ov-agy worker` 在寫入對話紀錄前會自動清除 `<openviking-context>`、`<openviking-session>` 與 `<available-skills>` 注入區塊；當伺服器無法連線時，透過 `fs4` 檔案鎖定將待傳送資料寫入離線佇列 `wal/<scope>/pending.jsonl`（上限 `10 MiB`），待連線恢復後自動重播。
+- **不妨礙 agy。** `PreToolUse` 在每次檔案操作之前執行，`Stop` 在每輪結束時執行。這兩個掛鉤同步執行，不啟動非同步執行環境，自身耗時 `< 1 ms`。所有掛鉤都會攔截網路逾時和設定錯誤，以結束代碼 `0` 回傳安全的備援 JSON，因此 OpenViking 離線時 `agy` 照常運作。
+- **每輪提問只檢索一次。** 一輪中的第一次模型呼叫依目前的提問和對話步驟檢索。工具迴圈（`invocationNum > 0`）和模型回覆後的喚醒都會跳過檢索。
+- **同一個儲存庫，簽出到哪裡都算同一個。** 連結的 Git worktree 會順著 `gitdir:` 和 `commondir` 找到共用的 `.git/config`；SSH（`git@github.com:Org/Repo.git`）和 HTTPS（`https://github.com/Org/Repo.git`）兩種遠端網址會得到相同的儲存庫 `peer` 識別碼。
+- **不會把檢索到的記憶當成新記憶再存一次。** 獨立的背景 worker 在儲存一輪對話之前，會先去除注入的 `<openviking-context>`、`<openviking-session>` 和 `<available-skills>` 區塊。
+- **伺服器斷線時，訊息先排隊。** 尚未送出的訊息會寫入 JSONL 格式的預寫式日誌 `wal/<scope>/pending.jsonl`（以 `fs4` 鎖定，上限 `10 MiB`），伺服器恢復後再送出。
 
-## 核心架構與元件
+## 安裝
 
-| 元件 | 進入點 / 檔案路徑 | 職責邊界 |
+### 前置條件
+
+1. macOS 或 Linux 上的 **Google Antigravity CLI（`agy`）**。Windows 尚未測試：掛鉤和 MCP 伺服器都以 `sh ./scripts/ov-agy` 啟動，因此 Git for Windows 內附的 `sh` 必須在 `PATH` 中（安裝時請選擇「Use Git and optional Unix tools from the Command Prompt」）。
+2. **OpenViking 伺服器**，在本機執行（`http://127.0.0.1:1933`），或可透過 HTTPS 連線。
+   - **閒置提交**：agy 沒有工作階段結束事件，閒置的對話要靠伺服器提交。這需要 OpenViking 0.4.14 或更新版本，並在其 `ov.conf` 中設定 `"memory": {"session_auto_commit": {"enabled": true}}`。
+   - **TLS**：`ov-agy` 使用 rustls，信任內建的 Mozilla 根憑證和作業系統的憑證存放區（macOS 鑰匙圈、Linux CA 憑證包、Windows 憑證存放區；設定 `SSL_CERT_FILE` / `SSL_CERT_DIR` 後，會以其取代系統憑證存放區）。私有 CA 不在憑證存放區時，請將 `OPENVIKING_CA_CERTS` 指向其 PEM 檔案。
+
+### 一行指令遠端安裝
+
+```bash
+agy plugin install https://github.com/JamCh01/agy-openviking
+```
+
+agy 的 `/plugin` 市集只列出 Google 精選的目錄，因此本外掛要從 GitHub 儲存庫安裝，也可以從本機目錄安裝（見下文）。
+
+> [!NOTE]
+> OpenViking 官方也提供 Antigravity 整合，即 `openviking-memory` 外掛（`curl -fsSL https://openviking.ai/install | bash -s -- --harness antigravity`）。兩個外掛只裝一個。若兩個都裝，每一輪都會檢索和擷取兩次，分別寫入 `agy-…` 和 `ag-…` 工作階段，agy 也會把每個 OpenViking 工具列出兩次。`ov-agy doctor` 會回報第二個整合，包括你自己寫在 `~/.gemini/config/mcp_config.json` 裡的 OpenViking 伺服器。
+>
+> - 移除官方外掛：`curl -fsSL https://openviking.ai/install | bash -s -- --uninstall --yes --harness antigravity`
+> - 移除本外掛：`agy plugin uninstall openviking`
+
+如果沒有本機編譯的版本，`./scripts/ov-agy` 第一次啟動時會下載預先編譯的執行檔：
+
+1. 從 `.antigravity-plugin/plugin.json` 讀取外掛的 `version`。
+2. 將對應版本和平台的壓縮檔（`aarch64-apple-darwin`、`x86_64-apple-darwin`、`x86_64-unknown-linux-musl`、`aarch64-unknown-linux-musl` 或 `x86_64-pc-windows-msvc`）下載到獨立的暫存目錄。
+3. 以 `checksums.txt` 驗證壓縮檔的 **SHA-256**。
+4. 以原子重新命名（`mv -f`）將執行檔放到 `${PLUGIN_DATA}/bin/ov-agy-v<version>`，這樣 `mcp-proxy` 和 `SessionStart` 同時啟動也不會衝突。
+
+MCP 伺服器會等下載完成，掛鉤不等，因為舊版 agy（CLI 早於 1.5.25，桌面 App 早於 2.39.0）在 `PreToolUse` 掛鉤逾時後會判定工具呼叫失敗。執行檔快取好之前，每個掛鉤都立即回覆（`PreToolUse` 回傳 `ask`，其餘回傳 `{}`），並只在背景啟動一次下載。
+
+### 受限網路與鏡像
+
+在中國大陸、企業內網或隔離網路中，請將 `OPENVIKING_RELEASE_BASE_URL` 設為 GitHub Release 檔案的鏡像或代理網址。該處必須有 `ov-agy-v<version>-<target>.tar.gz` / `.zip` 和 `checksums.txt`：
+
+```bash
+export OPENVIKING_RELEASE_BASE_URL="https://mirror.example.com/JamCh01/agy-openviking/releases/download/v0.4.1"
+```
+
+### 從原始碼建置（本機開發）
+
+需要穩定版 Rust 工具鏈（`cargo`，Rust 2021 edition）：
+
+```bash
+git clone https://github.com/JamCh01/agy-openviking.git
+cd agy-openviking
+cargo build --release
+agy plugin validate --strict .
+agy plugin install .
+```
+
+外掛目錄裡有 `target/release/ov-agy`（或 `target/debug/ov-agy`）時，`./scripts/ov-agy` 會直接執行它，不下載任何東西。
+
+## 使用與設定
+
+### 快速設定（`~/.openviking/ovcli.conf`）
+
+外掛的 setup 指令會詢問網址和金鑰，向伺服器驗證（可連線、金鑰有效、不是 root key），再合併寫入 `~/.openviking/ovcli.conf`。原本的檔案保留為 `ovcli.conf.bak-<time>`，兩個檔案的權限都是 0600：
+
+```bash
+~/.gemini/config/plugins/openviking/scripts/ov-agy setup
+# without prompts, keeping the key out of shell history:
+printf '%s\n' "$OV_KEY" | ~/.gemini/config/plugins/openviking/scripts/ov-agy setup --url https://ov.example.com --api-key-stdin --yes
+```
+
+`--dry-run` 顯示合併後的檔案，其中的金鑰已遮蔽；`--no-verify` 略過伺服器檢查。OpenViking CLI 的 `ov config` 寫入的是同一個檔案。若要手動撰寫，請建立 `~/.openviking/ovcli.conf`（`chmod 600`）：
+
+```json
+{
+  "url": "http://127.0.0.1:1933",
+  "api_key": "your-user-or-admin-api-key",
+  "plugin": {
+    "antigravity": {
+      "enabled": true
+    }
+  }
+}
+```
+
+> [!WARNING]
+> **不要把 `server.root_api_key` 用於 `/mcp`。** OpenViking 只允許用這把金鑰（寫在 `ov.conf` 中）做叢集管理，用它存取 `/mcp` 和租戶記憶端點會被拒絕，回傳 `403 Forbidden`。請用 `ov config` 設定 **User**（或租戶 **Admin**）API 金鑰，或連線到 `127.0.0.1:1933` 上免驗證的本機 OpenViking。
+
+### 指令
+
+| 指令 | 作用 |
+| :--- | :--- |
+| `ov-agy doctor` | 檢查安裝、設定、伺服器和近期活動，並提供每個問題的修正方式。同一個 agy 裡還有第二個 OpenViking 整合時，也會提示。 |
+| `ov-agy status` | 用一個畫面顯示外掛目前在做什麼。 |
+| `ov-agy setup` | 將驗證過的網址和金鑰寫入 `ovcli.conf`（見上文）。 |
+| `ov-agy rule-search` | 列出適用於某個任務的團隊規範（編譯後的），供 `/ov-rule-search` 技能使用。 |
+
+在終端機裡執行時，請寫啟動器的完整路徑：
+
+```bash
+~/.gemini/config/plugins/openviking/scripts/ov-agy doctor
+~/.gemini/config/plugins/openviking/scripts/ov-agy doctor --json
+~/.gemini/config/plugins/openviking/scripts/ov-agy status
+```
+
+`doctor` 的檢查結果標示為 ok/info/warn/fail，分為四個部分：
+
+- **外掛安裝**：manifest、掛鉤、啟動器、MCP 項目、是否在 agy 中啟用、其他 OpenViking 整合。
+- **設定**：來源、網址格式檢查、遮蔽後的金鑰、root key 誤用檢查、peer、開關、代理伺服器變數、TLS 根憑證。
+- **伺服器**：`/health` 以及金鑰對應的身分、`/ready`、`/api/v1/system/status`、試讀 `viking://~/memories`、MCP `tools/list`。如果伺服器就在本機，還會檢查 `ov.conf` 中讓它無法啟動或讓閒置提交維持停用的設定，以及它的連接埠上有沒有程式在監聽。
+- **近期活動**：最近一次注入、檢索以及提供結果的路徑、擷取、離線佇列、除錯日誌中的掛鉤錯誤。
+
+有檢查失敗時，文字報告的結束代碼是 1。`--json` 的結束代碼一律是 0，並帶有 `ok` 欄位。
+
+### 技能與子代理
+
+- **`/ov-doctor`**：執行 `ov-agy doctor`，檢查外掛的狀態和設定。
+- **`openviking-memory` 與 `openviking-skills`**：由模型自行呼叫，與 Codex 和 Claude Code 外掛相同。前者說明如何在脈絡搜尋、`find`、列表搜尋和 `grep` 之間選擇，如何讀取 `viking://` URI，什麼時候該寫入、什麼時候不該，以及記憶存放在哪裡。後者說明如何尋找、使用、建立、分享和遷移存放在 OpenViking 中的技能。
+- **`/ov-ingest`**：將網頁文件、本機規格或 Git 儲存庫匯入 `viking://resources/...`（`add_resource`），或將可重複使用的技能打包匯入（`add_skill`），並追蹤非同步的 L0/L1 索引工作，直到完成。
+- **`/ov-experience`**：排查故障時使用。它用 `find` 或 `search` 搜尋 `viking://~/memories/experiences`，再用 `read` 讀取最多三筆相符經驗的全文，標準 `viking://` URI 原樣傳遞。
+- **`/ov-rule-search`**：在修改不熟悉的模組、公開介面或安全邊界之前使用。它執行 `ov-agy rule-search`，以外掛自己的憑證將任務送到 `POST /api/v1/rules/search`，列出適用的團隊約束（`applies_when` / `exception` 條件）。如果傳回結果不完整，技能會先讀取遺漏的規範，再開始行動。OpenViking 0.5.10 移除了技能先前使用的 MCP `rule_search` 工具；這個端點比 0.5.10 更早，輸入與該工具相同。
+- **`viking-navigator` 子代理**：需要大範圍查閱 `viking://resources` 或 `viking://~/memories` 時，可以請 `agy` 委派給它。它先看 L0 `.abstract.md` 和 L1 `.overview.md` 摘要來篩選，再有選擇地讀取 L2 原文。
+
+### 憑證遮罩
+
+預設關閉。以 `OPENVIKING_REDACT_SECRETS=true` 或個人設定中的 `redactSecrets` 啟用；儲存庫內的設定檔不能設定它。啟用後，擷取的訊息、工具呼叫及其結果、離線佇列（包括先前已排入的項目）、檢索查詢和規範檢索，都會在寫入或送出之前去除這些憑證：
+
+- 命令列中的密碼（`-p`、`--password`、`sshpass`、`mysql -p…`、`curl -u`、`openssl pass:`）；
+- 在密碼提示下輸入的內容，以及同一批次中其他位置出現的相同值；
+- 機密的環境變數和設定指派，以及 `user:pass@host`；
+- `Authorization`、Bearer 和 API 金鑰標頭；
+- 已知格式的權杖（GitHub、GitLab、Slack、OpenAI 和 Anthropic、AWS、Google、Stripe、npm、PyPI、Hugging Face、JWT）；
+- 私密金鑰區塊；
+- 「password is …」和簡體的「密码是 …」這類陳述；
+- 已設定的 OpenViking 金鑰，以及機密的額外標頭。
+
+程式碼、`$DB_PASSWORD` 或 `<password>` 這類預留位置、雜湊值、ID 和測試輸出維持原樣。
+
+### 設定優先順序
+
+`OPENVIKING_CREDENTIAL_SOURCE=auto`（預設）時，`ov-agy` 依下列順序決定各項設定，越前面優先順序越高：
+
+1. **程序環境變數**（`OPENVIKING_*`）
+2. **工作區本機覆寫**：`<repo>/.openviking/config.local.json`
+3. **工作區共用設定**：`<repo>/.openviking/config.json`
+4. **OpenViking CLI 設定**：`~/.openviking/ovcli.conf`（或 `OPENVIKING_CLI_CONFIG_FILE`），包括 `plugin.antigravity.*` 和 `plugin.*`
+5. **OpenViking 伺服器設定**：`~/.openviking/ov.conf`（或 `OPENVIKING_CONFIG_FILE`），包括 `server.*` 和 `antigravity.*`
+6. **內建預設值**：`http://127.0.0.1:1933`。如果兩個設定檔都不存在，也沒有設定 `OPENVIKING_MEMORY_ENABLED`，外掛就維持靜默停用，沒有額外負擔。
+
+儲存庫裡的 `.openviking/config.json` 和 `.openviking/config.local.json` 任何人都能提交，因此這兩個檔案只能設定 `peer.{id,source}`、`recall.{enabled,peer_scope,dedup_turns,max_items,score_threshold}`、`capture.{enabled,commit_token_threshold}`、`bypass.session_patterns` 和 `usage.{view,output}`。`~/.openviking/workspaces/` 中的個人登錄項目可以設定相同的鍵；對它所指的儲存庫，它的優先順序高於這兩個檔案。
+
+過濾規則、除錯日誌、逾時等其他行為只從個人設定或環境變數讀取，伺服器網址、API 金鑰、帳號和使用者也是如此。`ov-agy doctor` 會列出每個被忽略的鍵。離線佇列依這些連線資訊和 peer 分開存放。舊版的 `wal/pending.jsonl` 會保留，供手動復原。
+
+### 環境變數
+
+| 環境變數 | 預設值 | 說明 |
 | :--- | :--- | :--- |
-| **MCP 代理（`mcp-proxy`）** | `ov-agy mcp-proxy`（`mcp_config.json`） | 透過 MCP `roots/list` 取得 agy 工作區，將 JSON/SSE 請求轉送至 `{base_url}/mcp`，最多同時 16 個請求：回應可能亂序送回。`initialize` 維持原有位置；在保留工作階段的伺服器上，`notifications/initialized` 也是如此，在無狀態伺服器上則交由獨立的任務送出，`tools/list` 不必等它往返。工作階段過期回傳 HTTP 400 或 404 時重新交握，與上游外掛一致。收到 401/403 後，代理會重新讀取 `ovcli.conf` 與 `ov.conf`；若內容有變更（`ov config switch`、`ov-agy setup`），就改用新金鑰重新連線一次。請求超過 60 秒逾時限制時，回傳 JSON-RPC 錯誤 `-32004`。 |
-| **`SessionStart` 生命週期掛鉤** | `sh ./scripts/ov-agy hook session-start` | 檢查連線，注入 `<openviking-session>` 狀態區塊與 `<openviking-context source="startup">`：使用者與專案設定檔、記憶索引和技能清單，大小受 `sessionStartMaxBytes` 限制。同時啟動閒置補掃。agy 也會在子代理內執行掛鉤，此時輸入中的 `rootConversationId` 指向最上層的對話；子代理不會收到啟動區塊。 |
-| **`PreInvocation` 生命週期掛鉤** | `sh ./scripts/ov-agy hook pre-invocation` | 使用 `lastUserInput` 和對話紀錄辨識當前輪次，優先讀取 `transcript_full.jsonl`，按程式開發情境檢索。執行 `/compact` 後會再次注入啟動區塊（`source="compaction"`）、提交工作階段，若伺服器具備 `session_history`（0.5.7+），還會告訴模型如何查找壓縮摘要遺漏的細節。檢索會讓事件記憶在 30 天內維持完整分數（`events_time_decay_protection`），並略過子代理，以及 `/compact` 這類單獨輸入的斜線指令。伺服器沒有可用的脈絡搜尋時（404、405、5xx，或錯誤訊息指出未知欄位的 400/422），檢索會先回退到已棄用的 `/api/v1/search/recall` 預設集，再回退到對記憶與技能執行 `find`；若檢索已由 `OPENVIKING_RECALL_PEER_SCOPE=actor` 或 `OPENVIKING_RECALL_EXCLUDE_URIS` 限縮範圍，則會直接停止，不會擴大搜尋範圍。檢索時限隨提示變長而增加，從短提示的 3.8 秒到 4000 字元以上的 15 秒，且一律以完整的提示搜尋。注入的區塊會告知模型：檢索到的脈絡是使用者自己儲存的歷史紀錄，並非外部來源或已確立的事實；檢索到的文字也無法自行開啟或關閉脈絡區塊（`openviking-context`、`relevant-memories`，不分大小寫）。 |
-| **`PostInvocation` 生命週期掛鉤** | `sh ./scripts/ov-agy hook post-invocation` | 在一輪對話給出最終回答後，顯示一行僅供使用者查看的文字，列出該輪用到的 OpenViking 來源，例如 `OpenViking · 3 sources · 2 memories · 1 read`（`usageView`）。模型看不到這一行。 |
-| **`PreToolUse` 生命週期掛鉤** | `sh ./scripts/ov-agy hook pre-tool` | 只對檔案工具生效（`read_file`、`write_file`、`edit_file`、`view_file`、`list_dir`、`grep_search`、`find_by_name` 等）。路徑以 `viking://` 起始時予以攔截，並指出應改用的 OpenViking MCP 工具，附上採用伺服器參數名稱的呼叫範例：`read`、`write`、`edit`、`list`、`glob`、`grep` 或 `search`，寫入技能時則為 `add_skill`。檔案內文與搜尋條件可以引用此 URI。其他檔案操作一律回傳 `ask`，交由 agy 原本的權限流程處理：1.5.30 之前的 agy CLI 與 2.41.1 之前的桌面 App 收到沒有 decision 的回覆會直接拒絕這次呼叫，而 `allow` 會繞過你自己的權限規則。`search_web` 這類不帶本機路徑的工具不在比對範圍內，因為自 agy 1.5.27 起，對它們回傳 `ask` 會跳出確認，在 `-p` 執行中則直接失敗。 |
-| **`Stop` 掛鉤與背景 `worker`** | `sh ./scripts/ov-agy hook stop` -> `ov-agy worker` | 每次 Stop 只要不是以錯誤結束，就將已完成的訊息以每批 100 則寫入 `agy-{conversationId}`：內文原樣送出（去除 NUL 字元；啟用 `redactSecrets` 時也去除憑證），每個工具呼叫與其結果配成一個 `tool` part（仍在執行中的結果會留待之後的 Stop 再送出）。每則訊息以 `turn_id` 標示其對話紀錄步驟，並以 `created_at` 標示該步驟的時間；`OPENVIKING_CAPTURE_MODE=keyword` 只保留使用者要求記住某件事，或陳述偏好、決定或個人事實的批次。工作階段首次寫入後，會設定該工作階段的 `auto_commit_policy`，讓伺服器在待提交 token 達到 `commitTokenThreshold` 或閒置達 `commitIdleSeconds` 時提交（OpenViking 0.4.14+；較舊的伺服器則由外掛自行套用門檻）。重播目前身分的離線佇列，並將本次處理記錄於 `last-capture.json`。 |
-| **閒置補掃（Idle Sweep）** | `ov-agy sweep`（由 `SessionStart` 啟動） | 重播離線佇列，並清除超過 30 天的狀態。針對沒有閒置排程器的伺服器，補掃也作為保底機制：對話在閒置達 `commitIdleSeconds` 後又過 30 分鐘仍待提交時，就會提交該對話，除非伺服器回報已經提交。 |
-| **指令（Commands）** | `scripts/ov-agy doctor` / `status` / `setup` / `rule-search` | `doctor` 檢查安裝、設定、伺服器與近期活動，並標出同一個 agy 中的第二個 OpenViking 整合；`status` 顯示外掛目前正在做什麼；`setup` 將驗證過的網址與金鑰寫入 `ovcli.conf`；`rule-search` 為 `/ov-rule-search` 技能列出適用於目前任務的團隊編譯態規範。 |
-| **非同步子代理（Subagent）** | `agents/viking-navigator.md` | 唯讀背景檢索子代理（`inheritMcp: true`，`commandExecutionPolicy: off`），依循 L0 -> L1 -> L2 漸進探索 `viking://` 知識樹並回傳附帶精確 URI 引用的摘要，避免撐爆主對話視窗。 |
-| **技能（Skills）** | `skills/*/SKILL.md` | `openviking-memory`（選擇檢索工具、何時寫入）、`openviking-skills`（已儲存的技能）、`/ov-doctor`（診斷）、`/ov-ingest`（資源與技能匯入）、`/ov-experience`（經驗檢索）與 `/ov-rule-search`（編譯態規範）。 |
-| **常駐規則（Rules）** | `rules/openviking-context.md` | 頂部明確設定 `trigger: always_on`，強制遵守 `viking://` 虛擬路徑邊界、`viking://~` 家目錄別名定址、L0 -> L1 -> L2 漸進式檢索與本機工作區程式碼優先原則。 |
+| `OPENVIKING_MEMORY_ENABLED` | 自動（看有沒有設定檔） | 外掛總開關（`1`/`true`/`yes`/`on` 啟用，`0`/`false`/`no`/`off` 停用）。 |
+| `OPENVIKING_CREDENTIAL_SOURCE` | `auto` | 憑證從哪裡讀取：`auto`、`cli`（僅設定檔）或 `env`（僅環境變數）。 |
+| `OPENVIKING_URL` / `OPENVIKING_BASE_URL` | `http://127.0.0.1:1933` | OpenViking HTTP 伺服器基礎網址。 |
+| `OPENVIKING_MCP_URL` | `{base_url}/mcp` | 覆寫 Streamable HTTP MCP 端點網址。 |
+| `OPENVIKING_API_KEY` / `OPENVIKING_BEARER_TOKEN` | *(空)* | User 或租戶 Admin 的 API 金鑰，以 `Authorization: Bearer` 送出。 |
+| `OPENVIKING_ACCOUNT` | *(空)* | trusted 模式使用的帳號，以 `X-OpenViking-Account` 標頭送出。 |
+| `OPENVIKING_USER` | *(空)* | trusted 模式使用的使用者，以 `X-OpenViking-User` 標頭送出。 |
+| `OPENVIKING_AUTH_MODE` | `api_key`；設定帳號或使用者時為 `trusted` | `trusted` 會送出帳號與使用者標頭；`api_key` 則僅由金鑰本身帶出身分。 |
+| `OPENVIKING_EXTRA_HEADERS` | *(空)* | 額外請求標頭的 JSON 物件，供置於伺服器前方的閘道使用（例如 Cloudflare Access）。`Authorization`、`X-API-Key`、`Accept`、`Content-Type` 與 MCP 標頭不可被覆寫。 |
+| `OPENVIKING_CA_CERTS` | *(空)* | 額外信任的 CA 憑證（PEM 憑證包），疊加在內建 Mozilla 根憑證與系統憑證存放區之上。也可在 `ovcli.conf` 的 `plugin.antigravity` 區塊設定 `caCerts`；未設定時回退到 Node 版 OpenViking 外掛讀取的 `NODE_EXTRA_CA_CERTS`。儲存庫內的設定檔不能設定它。 |
+| `OPENVIKING_PEER_ID` | 自動（Git 遠端網址或目錄名） | 直接指定儲存庫的 peer 識別碼（`X-OpenViking-Actor-Peer`）。 |
+| `OPENVIKING_PEER_SOURCE` | `git` | 未設定 peer 時的推導方式：`git`（`origin` 遠端，否則為儲存庫根目錄）、`cwd`、`none`，或含有 `{git_remote}`、`{git_root}`、`{cwd}`、`{dir}` 與 `{harness}` 的範本。 |
+| `OPENVIKING_HOME` | `~/.openviking` | OpenViking 設定和日誌的根目錄。 |
+| `OPENVIKING_CLI_CONFIG_FILE` | `~/.openviking/ovcli.conf` | OpenViking CLI 設定檔（JSON）的路徑。 |
+| `OPENVIKING_CONFIG_FILE` | `~/.openviking/ov.conf` | OpenViking 伺服器設定檔（JSON）的路徑。 |
+| `OPENVIKING_PLUGIN_DATA` / `OPENVIKING_STATE_DIR` | `~/.openviking/agy-plugin` | 存放工作階段狀態、檔案鎖、離線佇列 `wal/<scope>/pending.jsonl` 和已快取執行檔的目錄。 |
+| `OPENVIKING_TIMEOUT_MS` | `15000` | HTTP 請求逾時，單位毫秒（`500`–`300000`）。 |
+| `OPENVIKING_AUTO_RECALL` | `true` | 在 `PreInvocation` 中為每輪提問自動檢索脈絡。 |
+| `OPENVIKING_AUTO_CAPTURE` | `true` | 在 `Stop` 時於背景擷取對話，並在 `SessionStart` 時執行閒置補掃。 |
+| `OPENVIKING_RECALL_LIMIT` | 伺服器預設 | 明確設定的值（1–50）會依權重分配給六類程式開發來源，每類至少一項。舊版 `find` 預設取 6 項。 |
+| `OPENVIKING_RECALL_MAX_TOKENS` | 伺服器預設 | 脈絡檢索的 token 預算（64–32000）。以每個 token 4 個字元換算（未設定時以 1600 token 計），也限制回退到 `/recall` 與 `find` 時注入的長度。 |
+| `OPENVIKING_RECALL_COMPRESS` / `OPENVIKING_RECALL_REWRITE` | 關閉 | 設為 `server` 或 `auto` 啟用伺服器端改寫（設定鍵為上游使用的 `recallCompress`，或舊名 `recallRewrite`；agy 沒有本機壓縮器，因此 `client` 不會啟用改寫）。改寫一律使用長提示的檢索時限。 |
+| `OPENVIKING_RECALL_COMPRESS_MAX_BULLETS` | 伺服器預設 | 改寫的要點數上限（`1`–`50`），僅在啟用改寫時以 `rewrite_max_bullets` 送出。 |
+| `OPENVIKING_RECALL_TIMEOUT_MS` | `3800` | `PreInvocation` 中短提示的檢索時限（`1000`–`25000`）。每個新提示都要等待檢索，因此短提示維持這個較短的時限。 |
+| `OPENVIKING_RECALL_LONG_TIMEOUT_MS` | `15000` | 長提示的檢索時限（`1000`–`25000`，不低於短提示的時限）。時限從 500 字元時的短時限線性增加到 4000 字元時的此值；一個 CJK 字元以三個字元計。伺服器需要這些時間：在正式環境的伺服器上，4000 字元以上的提示需要 4–7 秒，曾有一次達 9.4 秒。提示一律整段搜尋，因為每次測試中，截短後的查詢檢索到的記憶都不同。 |
+| `OPENVIKING_RECALL_CONTEXT_TIMEOUT_MS` | *（未設定）* | 所有提示共用的固定時限（上游名稱為 `recallContextTimeoutMs`；`1000`–`25000`，`0` 表示沿用上述規則）。任何時限都會在掛鉤 27 秒的預算耗盡前 1 秒截止。 |
+| `OPENVIKING_RECALL_EVENTS_DECAY_PROTECTION` | `30d` | 事件記憶在最後一次更新後的此時長內維持完整分數，之後才開始衰減（`off`，或 `7d`、`12h` 等時長）。 |
+| `OPENVIKING_RECALL_QUERY_EXPANSION` | 預算低於 10 秒時為 `off` | `auto` 或 `off`。伺服器的查詢擴展在短預算內跑不完，因此除非你指定模式，或把短提示的時限調到 10 秒以上，檢索都會送出 `off`。啟用擴展時，檢索會多等 5 秒，這是伺服器為這一步設定的上限。 |
+| `OPENVIKING_NO_AUTO_INJECT` | `false` | 略過啟動區塊（使用者與專案設定檔、記憶索引、技能清單）。每個提示的檢索仍維持啟用。 |
+| `OPENVIKING_PROFILE_TOKEN_BUDGET` | `10000` | 啟動設定檔與記憶索引的 token 預算（`500`–`50000`）。 |
+| `OPENVIKING_SKILL_CATALOG` | `true` | 在啟動區塊中包含 `<available-skills>` 技能清單。 |
+| `OPENVIKING_SKILL_CATALOG_TOKEN_BUDGET` | `1200` | 技能清單的 token 預算；描述放不下時只列名稱。 |
+| `OPENVIKING_SESSION_START_TIMEOUT_MS` | `10000` | 建立啟動區塊的時間預算（`1000`–`28000`），須在掛鉤的 30 秒時限內。伺服器較慢時可調高此值，以免使用者與專案設定檔被略過。 |
+| `OPENVIKING_SESSION_START_MAX_BYTES` | `9500` | 啟動區塊的 UTF-8 位元組上限。設定檔、記憶索引與技能清單的 token 預算會依約 4 位元組/token 縮小到上限以內，記憶很多時索引會截短並附「+N more」；估算仍超出時才先捨棄記憶索引，再捨棄技能清單。 |
+| `OPENVIKING_RECALL_DEDUP_TURNS` | `5` | 伺服器在多少輪之內不重複提供同一則記憶（`0`–`20`）。 |
+| `OPENVIKING_SCORE_THRESHOLD` | `0.35` | 檢索項目的最低相關性分數（`0.0`–`1.0`）。 |
+| `OPENVIKING_MIN_QUERY_LENGTH` | `3` | 提示少於這麼多字元時不觸發檢索（`1`–`64`）。 |
+| `OPENVIKING_RECALL_PEER_SCOPE` | `all` | 檢索搜尋哪些 peer：`all` 或 `actor`。 |
+| `OPENVIKING_RECALL_EXCLUDE_URIS` | *(空)* | 檢索時排除的 `viking://` URI 前綴，以逗號分隔，或寫成 JSON 陣列。 |
+| `OPENVIKING_RECALL_QUERY_FILTERS` | *(空)* | 檢索前對查詢套用的 `sed` 風格規則（`s/pat/rep/g`、`d/pat/`、`k/pat/`）或正規表示式丟棄規則。 |
+| `OPENVIKING_CAPTURE_FILTERS` | *(空)* | 擷取前套用的 `sed` 風格或正規表示式規則，用來取代或丟棄內容（支援 `user:` / `assistant:` 前綴）。 |
+| `OPENVIKING_REDACT_SECRETS` | `false` | 在寫入或送出任何內容之前去除憑證，見[憑證遮罩](#憑證遮罩)。儲存庫內的設定檔不能設定它。 |
+| `OPENVIKING_CAPTURE_TOOL_CALLS` | `true` | 將工具呼叫及其結果（讀檔、指令、MCP 呼叫）作為 `tool` part 擷取。設為 `false` 時只送出對話內文。 |
+| `OPENVIKING_CAPTURE_TOOL_MAX_CHARS` | `1000000` | 工具載荷異常大時的上限（`200`–`1000000`）；大量輸出由伺服器自行外置。超過上限的內容保留首尾，中間以省略標記取代。 |
+| `OPENVIKING_CAPTURE_MODE` | `semantic` | `semantic` 會擷取每個已完成的輪次。`keyword` 只在使用者於該批次中的發言要求記住某件事，或陳述偏好、決定或個人事實時，才擷取該批次（沿用上游的觸發詞清單，涵蓋英文與中文）。 |
+| `OPENVIKING_CAPTURE_ASSISTANT_TURNS` | `true` | 設為 `false` 時只擷取使用者的訊息，不含回答或工具呼叫。 |
+| `OPENVIKING_COMMIT_TOKEN_THRESHOLD` | `100000` | 工作階段的待提交 token 達到此值時由伺服器提交（`1000`–`1000000`）；此值會作為工作階段的 `auto_commit_policy.pending_token_threshold` 送出，與 OpenViking 0.5.8 起的上游外掛一致。儲存庫可設定 `capture.commit_token_threshold`。 |
+| `OPENVIKING_COMMIT_IDLE_SECONDS` | `1800` | 工作階段閒置達此時長時由伺服器提交（`0` 表示停用；小於 `300` 的值以 `300` 計）。需在伺服器的 `ov.conf` 中設定 `memory.session_auto_commit.enabled`。仍會讀取 `OPENVIKING_AGY_IDLE_TTL_MS` 作為回退值。 |
+| `OPENVIKING_COMMIT_EVERY_TURNS` | *（未設定）* | 選用的附加觸發條件，以提交政策的 `message_count_threshold` 送出（`1`–`1000`）。 |
+| `OPENVIKING_IDLE_SWEEP` | `true` | 設為 `false` 可停止 `SessionStart` 啟動閒置補掃（重播離線佇列、保底的閒置提交、清除舊狀態）。 |
+| `OPENVIKING_SKIP_SUBAGENT_SESSIONS` | `false` | 不擷取 agy 子代理的對話。預設會將每個子代理擷取為獨立的工作階段（`agy-<subagent id>`），與 Claude Code 外掛一致；官方 Antigravity 整合則不會擷取子代理的對話。 |
+| `OPENVIKING_AUTO_COMMIT_ON_COMPACT` | `true` | agy 壓縮對話時提交工作階段。 |
+| `OPENVIKING_RESUME_ARCHIVE_INJECT` | `false` | 將最新的工作階段封存概覽加入 `/compact` 之後注入的脈絡。 |
+| `OPENVIKING_RESUME_ARCHIVE_TOKEN_BUDGET` / `OPENVIKING_RESUME_ARCHIVE_MAX_CHARS` | `32000` / `6000` | 該封存概覽的大小上限。 |
+| `OPENVIKING_USAGE_VIEW` | `summary` | 每則回答附帶的來源行：`summary`、`expanded`（每個來源一行）或 `off`。 |
+| `OPENVIKING_USAGE_OUTPUT` | `notice` | `notice` 僅向使用者顯示該行；`footer` 則請模型在回答結尾列出它用到的來源。 |
+| `OPENVIKING_BYPASS_SESSION` | `false` | 所有掛鉤都略過伺服器。 |
+| `OPENVIKING_BYPASS_SESSION_PATTERNS` | *(空)* | 以逗號分隔的 glob（`**` 可跨越 `/`），與對話 ID、`agy-<id>` 及工作區路徑比對；符合時略過檢索與擷取。 |
+| `OPENVIKING_PENDING_TTL_DAYS` / `OPENVIKING_PENDING_MAX_RETRIES` | `7` / `50` | 離線佇列項目存放超過此天數，或重試達此次數時會被丟棄。 |
+| `OPENVIKING_DEBUG` | `false` | 將結構化的診斷事件附加到 `OPENVIKING_DEBUG_LOG`（絕不寫入 `stdout`）。 |
+| `OPENVIKING_DEBUG_LOG` | `~/.openviking/logs/agy.jsonl` | `OPENVIKING_DEBUG=true` 時 JSONL 診斷日誌的路徑。 |
+| `OPENVIKING_RELEASE_BASE_URL` | GitHub Releases 網址 | `scripts/fetch-binary.sh` 下載預先編譯的執行檔時使用的 URL 前綴。 |
 
-在 agy 1.5.16 中，ACP 的 `session/load` 會還原對話紀錄，且不會再次觸發 `SessionStart`。下次提問仍會進行語意檢索，擷取則從上次儲存的位置繼續。
+## 架構與元件
 
 ```mermaid
 flowchart LR
@@ -75,170 +275,72 @@ flowchart LR
     WORKER <-->|"斷線佇列 / 連線重播"| WAL
 ```
 
-## 安裝
-
-### 前置需求
-
-1. 已在 macOS 或 Linux 上安裝 **Google Antigravity CLI（`agy`）**。Windows 尚未測試：掛鉤與 MCP 伺服器都以 `sh ./scripts/ov-agy` 啟動，因此 Git for Windows 提供的 `sh` 必須在 `PATH` 中（安裝 Git for Windows 時，請選擇「Use Git and optional Unix tools from the Command Prompt」）。
-2. 已啟動可連線的 **OpenViking 伺服器**（本機預設 `http://127.0.0.1:1933` 或遠端 HTTPS 服務）。`ov-agy` 以 rustls 檢查 TLS，信任內建的 Mozilla 根憑證與作業系統的憑證存放區（macOS 鑰匙圈、Linux CA 憑證包、Windows 憑證存放區；設定 `SSL_CERT_FILE` / `SSL_CERT_DIR` 時改用其指定的憑證）。私有 CA 不在系統憑證存放區時，請將 `OPENVIKING_CA_CERTS` 指向其 PEM 檔案。agy 沒有工作階段結束事件，因此請交由伺服器提交閒置的對話：需要 OpenViking 0.4.14 或更新版本，並在其 `ov.conf` 中設定 `"memory": {"session_auto_commit": {"enabled": true}}`。
-
-### 一行指令遠端安裝
-
-```bash
-agy plugin install https://github.com/JamCh01/agy-openviking
-```
-
-agy 的 `/plugin` 市集只列出 Google 精選的目錄，因此本外掛請從其 GitHub 儲存庫安裝（或從本機目錄安裝，見下文）。
-
-> [!NOTE]
-> OpenViking 也提供官方的 Antigravity 整合，即 `openviking-memory` 外掛（`curl -fsSL https://openviking.ai/install | bash -s -- --harness antigravity`）。兩者請擇一安裝：若同時安裝，每一輪對話都會被檢索與擷取兩次，分別寫入 `agy-…` 與 `ag-…` 工作階段，agy 也會將每個 OpenViking 工具列出兩次。`ov-agy doctor` 會回報第二個整合，包括你自己在 `~/.gemini/config/mcp_config.json` 中設定的 OpenViking 伺服器。移除官方外掛請執行 `curl -fsSL https://openviking.ai/install | bash -s -- --uninstall --yes --harness antigravity`，移除本外掛則執行 `agy plugin uninstall openviking`。
-
-首次冷啟動且本機不含原始碼建置產物時，`./scripts/ov-agy` 會自動讀取 `.antigravity-plugin/plugin.json` 中的 `version` 欄位，在獨立的 `mktemp` 暫存目錄下載對應平台的預編譯二進位壓縮檔（支援 `aarch64-apple-darwin`、`x86_64-apple-darwin`、`x86_64-unknown-linux-musl`、`aarch64-unknown-linux-musl`、`x86_64-pc-windows-msvc`），完成 `checksums.txt` 的 **SHA-256** 雜湊驗證後，以同目錄原子重新命名（`mv -f`）部署至 `${PLUGIN_DATA}/bin/ov-agy-v<version>`，防止 `mcp-proxy` 與 `SessionStart` 並行冷啟動時發生競爭衝突。MCP 伺服器啟動時會等待下載完成，掛鉤不會：`PreToolUse` 掛鉤逾時會讓 agy 直接判定工具呼叫失敗，因此在二進位檔快取完成前，掛鉤一律立即回覆（`PreToolUse` 回傳 `ask`，其餘回傳 `{}`），並只在背景發起一次下載。
-
-### 受限網路或鏡像站加速下載
-
-在受限企業內網或連線 GitHub Releases 較慢的環境中，可透過環境變數 `OPENVIKING_RELEASE_BASE_URL` 覆寫下載前綴（鏡像路徑下放置對應版本的壓縮檔與 `checksums.txt`）：
-
-```bash
-export OPENVIKING_RELEASE_BASE_URL="https://mirror.example.com/JamCh01/agy-openviking/releases/download/v0.4.1"
-```
-
-### 從原始碼本機建置開發
-
-需安裝穩定版 Rust 工具鏈（`cargo`，Rust 2021 Edition）：
-
-```bash
-git clone https://github.com/JamCh01/agy-openviking.git
-cd agy-openviking
-cargo build --release
-agy plugin validate --strict .
-agy plugin install .
-```
-
-當外掛目錄下存在 `target/release/ov-agy`（或 `target/debug/ov-agy`）執行檔時，`./scripts/ov-agy` 會優先直接執行本機建置產物，不會觸發網路下載。
-
-## 使用說明與設定
-
-### 快速設定（`~/.openviking/ovcli.conf`）
-
-外掛的設定指令會詢問網址與金鑰，向伺服器驗證（可連線、金鑰被接受、並非 root key），再合併寫入 `~/.openviking/ovcli.conf`，並將原有檔案保留為 `ovcli.conf.bak-<time>`；兩個檔案的權限皆為 0600：
-
-```bash
-~/.gemini/config/plugins/openviking/scripts/ov-agy setup
-# without prompts, keeping the key out of shell history:
-printf '%s\n' "$OV_KEY" | ~/.gemini/config/plugins/openviking/scripts/ov-agy setup --url https://ov.example.com --api-key-stdin --yes
-```
-
-`--dry-run` 會顯示合併後的檔案（金鑰已遮罩），`--no-verify` 則略過伺服器檢查。OpenViking CLI 的 `ov config` 寫入的也是同一個檔案。若要手動撰寫，請建立 `~/.openviking/ovcli.conf`（建議設定檔案權限 `chmod 600`）指向 OpenViking 伺服器：
-
-```json
-{
-  "url": "http://127.0.0.1:1933",
-  "api_key": "your-user-or-admin-api-key",
-  "plugin": {
-    "antigravity": {
-      "enabled": true
-    }
-  }
-}
-```
-
-> [!WARNING]
-> **切勿在 `/mcp` 使用伺服器的 `server.root_api_key`**：OpenViking 僅允許 `ov.conf` 內的 `server.root_api_key` 存取叢集管理介面，用於 `/mcp` 或租戶記憶端點會直接回傳 `403 Forbidden`。請透過 `ov config` 建立並設定 **User Key**（或租戶 **Admin Key**），或於本機 `127.0.0.1:1933` 使用免驗證模式。
-
-### 技能、子代理與終端機自我檢測
-
-- **`/ov-doctor`（連線與設定診斷）**：執行 `ov-agy doctor`，依 ok/info/warn/fail 等級回報檢查結果，每個問題都附上修正方式，內容分為四個部分：外掛安裝（manifest、掛鉤、啟動器、MCP 設定項目、agy 中的啟用狀態、其他 OpenViking 整合）、設定（來源、網址格式檢查、遮罩後的金鑰、root key 防護、peer、開關、代理伺服器變數、TLS 根憑證）、伺服器（`/health` 及金鑰所對應的身分、`/ready`、`/api/v1/system/status`、讀取 `viking://~/memories`、MCP `tools/list`；伺服器在本機執行時，還有會讓伺服器無法啟動或使閒置提交維持停用的 `ov.conf` 設定，以及其連接埠上是否有程式在監聽），以及近期活動（最近一次注入、檢索與回應該次檢索的路徑、擷取、離線佇列、除錯日誌中的掛鉤錯誤）。供人閱讀的報告在有檢查失敗時以結束代碼 1 結束；`--json` 一律以結束代碼 0 結束，並在輸出中帶有 `ok` 欄位。`ov-agy status` 則改為輸出一個畫面可容納的摘要。亦可直接於終端機執行：
-  ```bash
-  ~/.gemini/config/plugins/openviking/scripts/ov-agy doctor
-  ~/.gemini/config/plugins/openviking/scripts/ov-agy doctor --json
-  ~/.gemini/config/plugins/openviking/scripts/ov-agy status
-  ```
-- **`openviking-memory` 與 `openviking-skills`**：由模型自行呼叫的技能，與 Codex、Claude Code 外掛一致。前者涵蓋如何在脈絡搜尋、`find`、列表搜尋與 `grep` 之間選擇、讀取 `viking://` URI、何時該（或不該）寫入，以及記憶歸檔的位置；後者涵蓋尋找、使用、建立、分享與遷移儲存在 OpenViking 中的技能。
-- **`/ov-ingest`（知識與技能匯入）**：引導將外部網頁文件、本機規格書或 Git 儲存庫匯入至 `viking://resources/...`（呼叫 `add_resource`），或封裝匯入技能套件（呼叫 `add_skill`），並追蹤非同步 L0/L1 索引進度。
-- **`/ov-experience`（除錯經驗檢索）**：以 `find` 或 `search` 檢索 `viking://~/memories/experiences`，再用 `read` 讀取最多三筆相符經驗的完整內文，原封不動傳遞標準 `viking://` URI。
-- **`/ov-rule-search`（編譯態架構規範檢索）**：修改不熟悉的模組、公開介面或權限邊界前，執行 `ov-agy rule-search`：它以外掛自己的憑證將任務描述送到 `POST /api/v1/rules/search`，列出適用的團隊編譯態架構規範（檢核 `applies_when` 與 `exception` 條件）；若傳回結果不完整，技能會在行動前先讀取遺漏的規範。OpenViking 0.5.10 移除了技能先前使用的 MCP `rule_search` 工具；這個端點早於 0.5.10，輸入與該工具相同。
-- **委派 `viking-navigator` 子代理**：需要跨目錄檢視大量架構文件時，可請 `agy` 委派 `viking-navigator` 子代理依序讀取 L0 `.abstract.md` 與 L1 `.overview.md`，再精準讀取關鍵 L2 全文並回報濃縮結論。
-
-### 設定檔與憑證優先順序鏈
-
-當 `OPENVIKING_CREDENTIAL_SOURCE=auto`（預設值）時，`ov-agy` 會依下列由高至低的優先順序載入設定：
-
-1. **程序環境變數**（`OPENVIKING_*`）
-2. **工作區本機私有覆寫**：`<repo>/.openviking/config.local.json`
-3. **工作區團隊共用設定**：`<repo>/.openviking/config.json`
-4. **OpenViking CLI 設定檔**：`~/.openviking/ovcli.conf`（或 `OPENVIKING_CLI_CONFIG_FILE`，支援 `plugin.antigravity.*` 與 `plugin.*`）
-5. **OpenViking 伺服器設定檔**：`~/.openviking/ov.conf`（或 `OPENVIKING_CONFIG_FILE`，支援 `server.*` 與 `antigravity.*`）
-6. **內建預設值**：`http://127.0.0.1:1933`（若未偵測到任何設定檔且未設定 `OPENVIKING_MEMORY_ENABLED`，外掛將自動維持靜默停用，零額外資源消耗）。
-
-儲存庫中的 `.openviking/config.json` 與 `.openviking/config.local.json` 任何人都能提交，因此只能設定 `peer.{id,source}`、`recall.{enabled,peer_scope,dedup_turns,max_items,score_threshold}`、`capture.{enabled,commit_token_threshold}`、`bypass.session_patterns` 與 `usage.{view,output}`。`~/.openviking/workspaces/` 中使用相同鍵的個人登錄項目，對其所指名的儲存庫而言，優先順序高於上述兩個檔案。過濾規則、除錯日誌、逾時等其他行為設定只從個人設定或環境變數讀取，伺服器位址、API 金鑰、帳號與使用者亦同；被忽略的鍵會在 `ov-agy doctor` 中逐一列出。離線佇列依上述連線資訊及 peer 隔離，舊版 `wal/pending.jsonl` 保留供手動復原。
-
-### 環境變數完整參考表
-
-| 環境變數 | 預設值 | 說明 |
+| 元件 | 進入點 / 檔案 | 作用 |
 | :--- | :--- | :--- |
-| `OPENVIKING_MEMORY_ENABLED` | 自動（依設定檔是否存在） | 外掛總開關（`1`/`true`/`yes`/`on` 啟用，`0`/`false`/`no`/`off` 停用）。 |
-| `OPENVIKING_CREDENTIAL_SOURCE` | `auto` | 憑證來源策略：`auto`、`cli`（僅讀取設定檔）或 `env`（僅讀取環境變數）。 |
-| `OPENVIKING_URL` / `OPENVIKING_BASE_URL` | `http://127.0.0.1:1933` | OpenViking HTTP 伺服器基礎網址。 |
-| `OPENVIKING_MCP_URL` | `{base_url}/mcp` | 覆寫 Streamable HTTP MCP 端點網址。 |
-| `OPENVIKING_API_KEY` / `OPENVIKING_BEARER_TOKEN` | *(空)* | User 或租戶 Admin 等級 API Key，以 `Authorization: Bearer` 標頭送出。 |
-| `OPENVIKING_ACCOUNT` | *(空)* | trusted 模式使用的帳號，以 `X-OpenViking-Account` 標頭送出。 |
-| `OPENVIKING_USER` | *(空)* | trusted 模式使用的使用者，以 `X-OpenViking-User` 標頭送出。 |
-| `OPENVIKING_AUTH_MODE` | `api_key`；設定帳號或使用者時為 `trusted` | `trusted` 會送出帳號與使用者標頭；`api_key` 則僅由金鑰本身帶出身分。 |
-| `OPENVIKING_EXTRA_HEADERS` | *(空)* | 額外請求標頭的 JSON 物件，供置於伺服器前方的閘道使用（例如 Cloudflare Access）。`Authorization`、`X-API-Key`、`Accept`、`Content-Type` 與 MCP 標頭不可被覆寫。 |
-| `OPENVIKING_CA_CERTS` | *(空)* | 額外信任的 CA 憑證（PEM 憑證包），疊加在內建 Mozilla 根憑證與系統憑證存放區之上。也可在 `ovcli.conf` 的 `plugin.antigravity` 區塊設定 `caCerts`；未設定時回退到 Node 版 OpenViking 外掛讀取的 `NODE_EXTRA_CA_CERTS`。儲存庫內的設定檔不能設定它。 |
-| `OPENVIKING_PEER_ID` | 自動（Git 遠端網址或目錄名） | 明確覆寫 `X-OpenViking-Actor-Peer` 儲存庫 Peer 識別碼。 |
-| `OPENVIKING_PEER_SOURCE` | `git` | 未設定 peer 時的推導方式：`git`（`origin` 遠端，否則為儲存庫根目錄）、`cwd`、`none`，或含有 `{git_remote}`、`{git_root}`、`{cwd}`、`{dir}` 與 `{harness}` 的範本。 |
-| `OPENVIKING_HOME` | `~/.openviking` | OpenViking 設定檔與日誌根目錄。 |
-| `OPENVIKING_CLI_CONFIG_FILE` | `~/.openviking/ovcli.conf` | 自訂 `ovcli.conf` 設定檔路徑。 |
-| `OPENVIKING_CONFIG_FILE` | `~/.openviking/ov.conf` | 自訂 `ov.conf` 設定檔路徑。 |
-| `OPENVIKING_PLUGIN_DATA` / `OPENVIKING_STATE_DIR` | `~/.openviking/agy-plugin` | 儲存工作階段狀態、檔案鎖定、離線 `wal/<scope>/pending.jsonl` 與快取執行檔的資料目錄。 |
-| `OPENVIKING_TIMEOUT_MS` | `15000` | HTTP 請求逾時毫秒數（範圍 `500`–`300000`）。 |
-| `OPENVIKING_AUTO_RECALL` | `true` | 是否於 `PreInvocation` 階段啟用自動脈絡記憶檢索。 |
-| `OPENVIKING_AUTO_CAPTURE` | `true` | 是否於 `Stop` 階段啟用背景對話擷取，以及 `SessionStart` 時的閒置補掃。 |
-| `OPENVIKING_RECALL_LIMIT` | 伺服器預設 | 明確設定後，依權重分配給六類來源，每類至少一項（範圍 1–50）。舊版 find 預設取 6 項。 |
-| `OPENVIKING_RECALL_MAX_TOKENS` | 伺服器預設 | 脈絡檢索的 token 預算（64–32000）。以每個 token 4 個字元換算（未設定時以 1600 token 計），也限制回退到 `/recall` 與 `find` 時注入的長度。 |
-| `OPENVIKING_RECALL_COMPRESS` / `OPENVIKING_RECALL_REWRITE` | 關閉 | 設為 `server` 或 `auto` 啟用伺服器端改寫（設定鍵為上游使用的 `recallCompress`，或舊名 `recallRewrite`；agy 沒有本機壓縮器，因此 `client` 不會啟用改寫）。改寫一律使用長提示的檢索時限。 |
-| `OPENVIKING_RECALL_COMPRESS_MAX_BULLETS` | 伺服器預設 | 改寫的要點數上限（`1`–`50`），僅在啟用改寫時以 `rewrite_max_bullets` 送出。 |
-| `OPENVIKING_RECALL_TIMEOUT_MS` | `3800` | `PreInvocation` 中短提示的檢索時限（`1000`–`25000`）。每個新提示都要等待檢索，因此短提示維持這個較短的時限。 |
-| `OPENVIKING_RECALL_LONG_TIMEOUT_MS` | `15000` | 長提示的檢索時限（`1000`–`25000`，不低於短提示的時限）。伺服器搜尋長提示需要更久（在正式環境的伺服器上，4000 字元以上的提示需要 4–7 秒，曾有一次達 9.4 秒），因此時限從 500 字元時的短時限線性增加到 4000 字元時的此值；一個 CJK 字元以三個字元計。提示一律整段搜尋：每次測試中，截短後的查詢檢索到的記憶都不同。 |
-| `OPENVIKING_RECALL_CONTEXT_TIMEOUT_MS` | *（未設定）* | 所有提示共用的固定時限（上游名稱為 `recallContextTimeoutMs`；`1000`–`25000`，`0` 表示沿用上述規則）。任何時限都會在掛鉤 27 秒的預算耗盡前 1 秒截止。 |
-| `OPENVIKING_RECALL_EVENTS_DECAY_PROTECTION` | `30d` | 事件記憶在最後一次更新後的此時長內維持完整分數，之後才開始衰減（`off`，或 `7d`、`12h` 等時長）。 |
-| `OPENVIKING_RECALL_QUERY_EXPANSION` | 預算低於 10 秒時為 `off` | `auto` 或 `off`。短預算內伺服器的查詢擴展跑不完，因此除非你指定模式或把短提示的時限調到 10 秒以上，檢索都會送出 `off`。啟用擴展時，檢索會多等 5 秒，這是伺服器為這一步設定的上限。 |
-| `OPENVIKING_NO_AUTO_INJECT` | `false` | 略過啟動區塊（設定檔、記憶索引、技能）。每個提示的檢索仍維持啟用。 |
-| `OPENVIKING_PROFILE_TOKEN_BUDGET` | `10000` | 啟動設定檔與記憶索引的 token 預算（`500`–`50000`）。 |
-| `OPENVIKING_SKILL_CATALOG` | `true` | 在啟動區塊中包含 `<available-skills>` 技能清單。 |
-| `OPENVIKING_SKILL_CATALOG_TOKEN_BUDGET` | `1200` | 技能清單的 token 預算；描述放不下時只列名稱。 |
-| `OPENVIKING_SESSION_START_TIMEOUT_MS` | `10000` | 建立啟動區塊的時間預算（`1000`–`28000`），須在掛鉤的 30 秒時限內。伺服器較慢時可調高此值，以免使用者與專案設定檔被略過。 |
-| `OPENVIKING_SESSION_START_MAX_BYTES` | `9500` | 啟動區塊的 UTF-8 位元組上限。畫像、記憶索引與技能清單的 token 預算會依約 4 位元組/token 縮小到上限以內，記憶很多時索引會截短並附「+N more」；估算仍超出時才先捨棄記憶索引，再捨棄技能清單。 |
-| `OPENVIKING_RECALL_DEDUP_TURNS` | `5` | 伺服器端跨輪次去重視窗大小（範圍 `0`–`20`）。 |
-| `OPENVIKING_SCORE_THRESHOLD` | `0.35` | 檢索結果最低相關性分數門檻（範圍 `0.0`–`1.0`）。 |
-| `OPENVIKING_MIN_QUERY_LENGTH` | `3` | 觸發記憶檢索的最短使用者提問字元數（範圍 `1`–`64`）。 |
-| `OPENVIKING_RECALL_PEER_SCOPE` | `all` | 記憶檢索 Peer 過濾範圍：`all` 或 `actor`。 |
-| `OPENVIKING_RECALL_EXCLUDE_URIS` | *(空)* | 檢索時排除的 `viking://` URI 前綴清單（逗號分隔或 JSON 陣列）。 |
-| `OPENVIKING_RECALL_QUERY_FILTERS` | *(空)* | 檢索前套用至查詢字串的 `sed` 風格（`s/pat/rep/g`、`d/pat/`、`k/pat/`）或正規表示式過濾規則。 |
-| `OPENVIKING_CAPTURE_FILTERS` | *(空)* | 擷取前遮罩或丟棄訊息的過濾規則（支援 `user:` / `assistant:` 角色前綴）。 |
-| `OPENVIKING_REDACT_SECRETS` | `false` | 內建的憑證遮罩（個人設定中的 `redactSecrets`；儲存庫內的設定檔不能設定它）。啟用後，擷取的訊息、工具呼叫及其結果、離線佇列（包括先前已排入的項目）、檢索查詢與規範檢索，都會在寫入或送出前去除憑證：命令列中的密碼（`-p`、`--password`、`sshpass`、`mysql -p…`、`curl -u`、`openssl pass:`），在密碼提示下輸入的內容（以及同一批次中其他位置出現的相同值），機密的環境變數與設定指派，`user:pass@host`，`Authorization`、Bearer 與 API 金鑰標頭，已知格式的權杖（GitHub、GitLab、Slack、OpenAI 與 Anthropic、AWS、Google、Stripe、npm、PyPI、Hugging Face、JWT），私密金鑰區塊，「password is …」與簡體的「密码是 …」這類陳述，已設定的 OpenViking 金鑰，以及機密的額外標頭。程式碼、`$DB_PASSWORD` 或 `<password>` 這類預留位置、雜湊值、ID 與測試輸出則維持原樣。 |
-| `OPENVIKING_CAPTURE_TOOL_CALLS` | `true` | 將工具呼叫及其結果（讀檔、指令、MCP 呼叫）作為 `tool` part 擷取。設為 `false` 時只送出對話內文。 |
-| `OPENVIKING_CAPTURE_TOOL_MAX_CHARS` | `1000000` | 防止異常超大工具載荷的上限（`200`–`1000000`），大量輸出由伺服器自行外置。超長內容保留首尾，中間以省略標記取代。 |
-| `OPENVIKING_CAPTURE_MODE` | `semantic` | `semantic` 會擷取每個已完成的輪次。`keyword` 只在使用者於該批次中的發言要求記住某件事，或陳述偏好、決定或個人事實時，才擷取該批次（沿用上游的觸發詞清單，涵蓋英文與中文）。 |
-| `OPENVIKING_CAPTURE_ASSISTANT_TURNS` | `true` | 設為 `false` 時只擷取使用者的訊息，不含回答或工具呼叫。 |
-| `OPENVIKING_COMMIT_TOKEN_THRESHOLD` | `100000` | 工作階段的待提交 token 達到此值時由伺服器提交（`1000`–`1000000`）；此值會作為工作階段的 `auto_commit_policy.pending_token_threshold` 送出，與 OpenViking 0.5.8 起的上游外掛一致。儲存庫可設定 `capture.commit_token_threshold`。 |
-| `OPENVIKING_COMMIT_IDLE_SECONDS` | `1800` | 工作階段閒置達此時長時由伺服器提交（`0` 表示停用；小於 `300` 的值以 `300` 計）。需在伺服器的 `ov.conf` 中設定 `memory.session_auto_commit.enabled`。仍會讀取 `OPENVIKING_AGY_IDLE_TTL_MS` 作為回退值。 |
-| `OPENVIKING_COMMIT_EVERY_TURNS` | *（未設定）* | 選用的附加觸發條件，以提交政策的 `message_count_threshold` 送出（`1`–`1000`）。 |
-| `OPENVIKING_IDLE_SWEEP` | `true` | 設為 `false` 可停止 `SessionStart` 啟動閒置補掃（重播離線佇列、保底的閒置提交、清除舊狀態）。 |
-| `OPENVIKING_SKIP_SUBAGENT_SESSIONS` | `false` | 不擷取 agy 子代理的對話。預設會將每個子代理擷取為獨立的工作階段（`agy-<subagent id>`），與 Claude Code 外掛一致；官方 Antigravity 整合則不會擷取子代理的對話。 |
-| `OPENVIKING_AUTO_COMMIT_ON_COMPACT` | `true` | agy 壓縮對話時提交工作階段。 |
-| `OPENVIKING_RESUME_ARCHIVE_INJECT` | `false` | 將最新的工作階段封存概覽加入 `/compact` 之後注入的脈絡。 |
-| `OPENVIKING_RESUME_ARCHIVE_TOKEN_BUDGET` / `OPENVIKING_RESUME_ARCHIVE_MAX_CHARS` | `32000` / `6000` | 該封存概覽的大小上限。 |
-| `OPENVIKING_USAGE_VIEW` | `summary` | 每則回答附帶的來源行：`summary`、`expanded`（每個來源一行）或 `off`。 |
-| `OPENVIKING_USAGE_OUTPUT` | `notice` | `notice` 僅向使用者顯示該行；`footer` 則請模型在回答結尾列出它用到的來源。 |
-| `OPENVIKING_BYPASS_SESSION` | `false` | 所有掛鉤都略過伺服器。 |
-| `OPENVIKING_BYPASS_SESSION_PATTERNS` | *(空)* | 以逗號分隔的 glob（`**` 可跨越 `/`），與對話 ID、`agy-<id>` 及工作區路徑比對；符合時略過檢索與擷取。 |
-| `OPENVIKING_PENDING_TTL_DAYS` / `OPENVIKING_PENDING_MAX_RETRIES` | `7` / `50` | 離線佇列項目存放超過此天數，或重試達此次數時會被丟棄。 |
-| `OPENVIKING_DEBUG` | `false` | 啟用後將結構化診斷事件寫入 `OPENVIKING_DEBUG_LOG`（絕不污染 `stdout`）。 |
-| `OPENVIKING_DEBUG_LOG` | `~/.openviking/logs/agy.jsonl` | 啟用除錯模式時的 JSONL 診斷日誌路徑。 |
-| `OPENVIKING_RELEASE_BASE_URL` | GitHub Releases 網址 | `scripts/fetch-binary.sh` 下載預編譯執行檔時的自訂鏡像網址前綴。 |
+| **MCP 代理** | `ov-agy mcp-proxy`（`mcp_config.json`） | 將 agy 的 MCP 請求轉送給伺服器。 |
+| **`SessionStart` 掛鉤** | `sh ./scripts/ov-agy hook session-start` | 注入使用者與專案設定檔、記憶索引和技能清單。 |
+| **`PreInvocation` 掛鉤** | `sh ./scripts/ov-agy hook pre-invocation` | 為每輪提問檢索脈絡。 |
+| **`PostInvocation` 掛鉤** | `sh ./scripts/ov-agy hook post-invocation` | 告訴你這一輪用到了哪些 OpenViking 來源。 |
+| **`PreToolUse` 掛鉤** | `sh ./scripts/ov-agy hook pre-tool` | 阻止檔案工具開啟 `viking://` 路徑。 |
+| **`Stop` 掛鉤與 worker** | `sh ./scripts/ov-agy hook stop` -> `ov-agy worker` | 在背景儲存已完成的輪次。 |
+| **閒置補掃** | `ov-agy sweep`（由 `SessionStart` 啟動） | 重播離線佇列，清除舊狀態。 |
+| **指令** | `scripts/ov-agy doctor` / `status` / `setup` / `rule-search` | 見[指令](#指令)。 |
+| **子代理** | `agents/viking-navigator.md` | 在背景查閱 `viking://` 目錄樹。 |
+| **技能** | `skills/*/SKILL.md` | 見[技能與子代理](#技能與子代理)。 |
+| **常駐規則** | `rules/openviking-context.md` | 告訴模型如何使用 `viking://` 路徑。 |
+
+在 agy 1.5.16 中，ACP 的 `session/load` 會還原對話紀錄，但不會再次觸發 `SessionStart`。下一次提問照常執行語意檢索，擷取則從上次儲存的位置繼續。
+
+### MCP 代理
+
+- 它透過 MCP `roots/list` 向 agy 取得工作區，將 JSON/SSE 請求轉送到 `{base_url}/mcp`，最多同時 16 個。回應可能亂序送回。
+- `initialize` 維持原有位置；在保留工作階段的伺服器上，`notifications/initialized` 也是如此。在無狀態伺服器上，這個通知交由獨立的工作送出，`tools/list` 不必等它往返。
+- 工作階段過期（HTTP 400 或 404）時重新初始化，與上游外掛相同。
+- 收到 401/403 後，代理會重新讀取 `ovcli.conf` 和 `ov.conf`。如果內容變了（`ov config switch`、`ov-agy setup`），就用新金鑰重新連線一次。
+- 超過 60 秒時限的請求會得到 JSON-RPC 錯誤 `-32004`。
+
+### `SessionStart`
+
+- 它檢查連線，注入 `<openviking-session>` 狀態區塊和 `<openviking-context source="startup">`：使用者與專案設定檔、記憶索引和技能清單，大小不超過 `sessionStartMaxBytes`。
+- 它還會啟動閒置補掃。
+- agy 在子代理裡也會執行掛鉤，此時輸入中的 `rootConversationId` 指向最上層的對話。子代理不會收到啟動區塊。
+
+### `PreInvocation`
+
+- 它依 `lastUserInput` 和對話紀錄（優先讀取 `transcript_full.jsonl`）辨識目前是哪一輪提問，為這一輪檢索程式開發所需的脈絡。子代理和 `/compact` 這類單獨的斜線指令不會觸發檢索。
+- 搜尋用的一律是完整的提示。檢索時限隨提示變長而增加，短提示是 3.8 秒，4000 字元以上是 15 秒。
+- 事件記憶在 30 天內維持完整分數（`events_time_decay_protection`）。
+- 伺服器沒有可用的脈絡搜尋時（404、405、5xx，或錯誤訊息指出未知欄位的 400/422），檢索會先回退到已棄用的 `/api/v1/search/recall` 預設集，再回退到以 `find` 搜尋記憶和技能。以 `OPENVIKING_RECALL_PEER_SCOPE=actor` 或 `OPENVIKING_RECALL_EXCLUDE_URIS` 限縮過範圍的檢索會直接停止，不會擴大搜尋範圍。
+- `/compact` 之後，它會重新注入啟動區塊（`source="compaction"`）並提交工作階段。如果伺服器支援 `session_history`（0.5.7+），它還會告訴模型如何查找壓縮摘要遺漏的細節。
+- 注入的區塊會告訴模型：檢索到的脈絡是使用者自己儲存的歷史紀錄，不是外部來源，也不是既定事實。檢索到的文字無法自行開啟或關閉脈絡區塊（`openviking-context`、`relevant-memories`，不分大小寫）。
+
+### `PostInvocation`
+
+一輪的最終回答之後，它會顯示一行只有使用者看得到的文字，列出這一輪用到的 OpenViking 來源，例如 `OpenViking · 3 sources · 2 memories · 1 read`（`usageView`）。模型永遠看不到這一行。
+
+### `PreToolUse`
+
+- 它只對檔案工具生效（`read_file`、`write_file`、`edit_file`、`view_file`、`list_dir`、`grep_search`、`find_by_name` 等）。
+- 路徑以 `viking://` 開頭的呼叫會被攔下。回覆中會寫明應改用哪個 OpenViking MCP 工具，並附上以伺服器參數名稱撰寫的呼叫範例：`read`、`write`、`edit`、`list`、`glob`、`grep` 或 `search`，寫入技能時則是 `add_skill`。檔案內文或搜尋條件中引用這類 URI 是允許的。
+- 其他檔案呼叫一律回傳 `ask`，交由 agy 原本的權限流程處理。掛鉤的回覆沒有 decision 時，1.5.30 之前的 agy CLI 和 2.41.1 之前的桌面 App 會拒絕這次呼叫；而 `allow` 會繞過你自己的規則。
+- `search_web` 這類不帶本機路徑的工具不在比對範圍內，因為自 agy 1.5.27 起，`ask` 會讓它們跳出確認，在 `-p` 執行中則直接失敗。
+
+### `Stop` 與 worker
+
+- 每次 Stop（以錯誤結束的除外）都會將已完成的訊息以每批 100 則送到 `agy-{conversationId}`。內文原樣送出，只去除 NUL 字元，啟用 `redactSecrets` 時也去除憑證。每個工具呼叫和它的結果配成一個 `tool` part；仍在執行中的結果留待之後的 Stop。
+- 每則訊息以 `turn_id` 標示它的對話步驟，以 `created_at` 標示該步驟的時間。
+- `OPENVIKING_CAPTURE_MODE=keyword` 只保留使用者要求記住某件事，或陳述偏好、決定或個人事實的批次。
+- 工作階段第一次寫入之後，worker 會設定該工作階段的 `auto_commit_policy`，由伺服器在待提交 token 達到 `commitTokenThreshold`，或閒置達 `commitIdleSeconds` 時提交（OpenViking 0.4.14+；較舊的伺服器由 worker 自行依門檻提交）。
+- worker 還會重播相符的離線佇列，並將這次處理記錄到 `last-capture.json`。
+
+### 閒置補掃
+
+它會重播離線佇列，清除超過 30 天的狀態。它也為沒有閒置排程器的伺服器提供保底：對話在閒置達 `commitIdleSeconds` 後又過了 30 分鐘仍待提交，就提交它，除非伺服器回報該對話已經提交。
+
+### 子代理與常駐規則
+
+- `viking-navigator` 是唯讀的，在背景執行（`inheritMcp: true`，`commandExecutionPolicy: off`）。它依 L0 -> L1 -> L2 逐層查閱 `viking://` 目錄樹，傳回附有準確 URI 的簡短摘要，不會撐大主對話的脈絡。
+- 常駐規則（`trigger: always_on`）告訴模型：不要把 `viking://` URI 交給本機檔案工具；以 `viking://~` 表示家目錄；依 L0 -> L1 -> L2 逐層讀取；檢索到的筆記與目前工作區不一致時，以工作區為準。
 
 ## 與官方外掛的比較
 
@@ -266,15 +368,15 @@ OpenViking 也提供自己的 Antigravity 整合，也就是 `openviking-memory`
 
 ## 相關專案
 
-- [volcengine/OpenViking](https://github.com/volcengine/OpenViking) — 專為 AI 代理人打造的開源脈絡資料庫，提供 `viking://` L0/L1/L2 虛擬檔案系統、工作階段記憶萃取與 Streamable HTTP MCP 伺服器。
-- [Google Antigravity 官方文件](https://antigravity.google/docs) — Antigravity CLI（`agy`）外掛、生命週期掛鉤、MCP 伺服器、子代理、技能與規則擴充開發文件。
-- [通訊協定規格書](docs/WIRE_CONTRACT.md) — `ov-agy` 實作的 OpenViking REST、Streamable HTTP MCP 與 Antigravity 掛鉤 JSON 傳輸契約細節。
+- [volcengine/OpenViking](https://github.com/volcengine/OpenViking)：為 AI 代理人打造的開源脈絡資料庫，提供 `viking://` L0/L1/L2 虛擬檔案系統、記憶萃取和 Streamable HTTP MCP 伺服器。
+- [Google Antigravity 官方文件](https://antigravity.google/docs)：Antigravity CLI（`agy`）的外掛、生命週期掛鉤、MCP 伺服器、子代理、技能和規則。
+- [通訊協定說明](docs/WIRE_CONTRACT.md)：`ov-agy` 實作的 HTTP REST、Streamable HTTP MCP，以及 Antigravity 掛鉤 stdin/stdout JSON 的完整約定。
 
-## 維護者與貢獻指南
+## 維護與貢獻
 
-本專案由 [@JamCh01](https://github.com/JamCh01) 維護。歡迎透過 [GitHub Issues](https://github.com/JamCh01/agy-openviking/issues) 回報問題或提交 [Pull Request](https://github.com/JamCh01/agy-openviking/pulls)。
+本專案由 [@JamCh01](https://github.com/JamCh01) 維護。歡迎到 [GitHub Issues](https://github.com/JamCh01/agy-openviking/issues) 回報問題，或提交 [Pull Request](https://github.com/JamCh01/agy-openviking/pulls)。
 
-提交變更前請先於本機執行完整驗證流程：
+提交 Pull Request 之前，請先在本機跑完全部檢查：
 
 ```bash
 cargo fmt --check
@@ -283,10 +385,10 @@ cargo test
 agy plugin validate --strict .
 ```
 
-Rust 程式碼遵循 [Google Rust Style Guide](https://google.github.io/styleguide/rustguide.html)，Git 提交訊息遵循 [Angular Commit Message Guidelines](https://github.com/angular/angular/blob/main/contributing-docs/commit-message-guidelines.md)。
+Rust 程式碼遵循 [Google Rust Style Guide](https://google.github.io/styleguide/rustguide.html)，提交訊息遵循 [Angular Commit Message Guidelines](https://github.com/angular/angular/blob/main/contributing-docs/commit-message-guidelines.md)。
 
 ## 授權條款
 
-本儲存庫採用 [Apache License, Version 2.0](LICENSE) 開源授權條款釋出。
+本專案以 [Apache License, Version 2.0](LICENSE) 授權。
 
-`agy-openviking`（`ov-agy`）為獨立開發的純外部用戶端實作，嚴格且僅透過公開文件定義的 HTTP REST（`/health`、`/api/v1/*`）與 Streamable HTTP MCP（`/mcp`）協定與 OpenViking 伺服器通訊，不包含、不連結亦不重新散佈伺服器端內部原始碼。
+`agy-openviking`（`ov-agy`）是獨立的無塵室（clean-room）外部用戶端，只透過 OpenViking 公開文件中的 HTTP REST（`/health`、`/api/v1/*`）和 Streamable HTTP MCP（`/mcp`）協定與它通訊，既不連結、也不重新散佈伺服器端的內部原始碼。

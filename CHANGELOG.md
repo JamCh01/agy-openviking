@@ -15,12 +15,17 @@ that section as the GitHub release notes.
 
 - `ov-agy doctor` names the agy product each plugin data directory belongs to (`cli`,
   `desktop` or `ide`), also as `host` in the JSON report.
+- The README is rewritten in plainer language, in all four languages. Installing comes
+  before the architecture, commands and credential redaction have sections of their own, and
+  what each hook does is a list instead of one long table cell.
 
 ### Fixed
 
 - After a compaction, the model is told that OpenViking keeps the full conversation only
   when it does. With `autoCapture` off there was no record, and the note sent the model
   looking for one.
+- The README says which agy versions fail a tool call whose `PreToolUse` hook times out:
+  the CLI before 1.5.25 and the desktop app before 2.39.0, not every version.
 
 ## [0.4.1] - 2026-12-23
 
