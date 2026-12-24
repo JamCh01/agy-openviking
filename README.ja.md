@@ -131,6 +131,7 @@ printf '%s\n' "$OV_KEY" | ~/.gemini/config/plugins/openviking/scripts/ov-agy set
 | `ov-agy status` | プラグインが今何をしているかを 1 画面で表示します。 |
 | `ov-agy statusline` | agy のステータスバーに表示する 1 行を出力します（後述）。 |
 | `ov-agy setup` | 確認済みの URL とキーを `ovcli.conf` に書き込みます（前述）。 |
+| `ov-agy recall [質問]` | 自動リコールと同じ方法で検索し、結果を説明します（[リコールと抽出の確認](#リコールと抽出の確認)を参照）。 |
 | `ov-agy forget [id]` | ある会話について OpenViking が保持している内容を表示します。`--yes` を付けると削除します（[保存済みの会話の削除](#保存済みの会話の削除)を参照）。 |
 | `ov-agy redact <ファイル>` | テキストを、認証情報をマスクした後の形で出力します。 |
 | `ov-agy rule-search` | タスクに適用されるチームルール（コンパイル済み）を表示します。`/ov-rule-search` スキルが使います。 |
@@ -166,6 +167,10 @@ agy は CLI、デスクトップアプリ、IDE ごとに別々のプラグイ�
   }
 }
 ```
+
+### リコールと抽出の確認
+
+`ov-agy recall "<質問>"` は、その文を agy に送ったときの自動リコールと同じ検索を、現在のディレクトリの設定で行います。送ったクエリ、各結果のスコアと出どころ（このプロジェクト、別のプロジェクト、共有）、省いたもの、かかった時間を表示します。自動リコールが検索しないメッセージなら、その理由を示します。`--show` を付けると、agy に渡すテキストも出力します。リコールを無効にしているときも使えます。この検索はどの会話にも属しません。サーバーにセッションを残さず、手元のファイルも書き換えません。会話ですでに渡したメモリも除きません。
 
 ### スキルとサブエージェント
 
@@ -336,7 +341,7 @@ flowchart LR
 | **`PreToolUse` フック** | `sh ./scripts/ov-agy hook pre-tool` | ファイルツールが `viking://` パスを開くのを止めます。 |
 | **`Stop` フックと worker** | `sh ./scripts/ov-agy hook stop` -> `ov-agy worker` | 完了したターンをバックグラウンドで保存します。 |
 | **アイドル掃除** | `ov-agy sweep`（`SessionStart` が起動） | オフラインキューを再送し、古い状態を削除します。 |
-| **コマンド** | `scripts/ov-agy doctor` / `status` / `statusline` / `setup` / `forget` / `redact` / `rule-search` | [コマンド](#コマンド)を参照。 |
+| **コマンド** | `scripts/ov-agy doctor` / `status` / `statusline` / `setup` / `recall` / `forget` / `redact` / `rule-search` | [コマンド](#コマンド)を参照。 |
 | **サブエージェント** | `agents/viking-navigator.md` | `viking://` のツリーをバックグラウンドで調べます。 |
 | **スキル** | `skills/*/SKILL.md` | [スキルとサブエージェント](#スキルとサブエージェント)を参照。 |
 | **常駐ルール** | `rules/openviking-context.md` | `viking://` パスの扱い方をモデルに伝えます。 |

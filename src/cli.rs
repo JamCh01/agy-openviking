@@ -55,6 +55,10 @@ pub enum Command {
     /// Shows what `OpenViking` keeps of one conversation; with `--yes` deletes it and stops
     /// capturing the conversation. Exits 1 when a step failed and 2 for a wrong id.
     Forget(ForgetArgs),
+    /// Runs the recall for a message by hand and explains it: what is sent, how the hits score
+    /// and what the hook would inject. Names no conversation and writes nothing. Exits 1 when
+    /// the search failed and 2 without a question.
+    Recall(RecallArgs),
 }
 
 /// Lifecycle hook events invoked by `agy`.
@@ -252,4 +256,24 @@ pub struct ForgetArgs {
     /// Also deletes the memories the conversation created and nobody changed since.
     #[arg(long)]
     pub memories: bool,
+}
+
+/// Arguments for `ov-agy recall`.
+#[derive(Args, Debug, Clone, Default)]
+pub struct RecallArgs {
+    /// The message to recall for, as it would be typed in agy. Read from stdin when left out.
+    #[arg(value_name = "QUESTION")]
+    pub question: Option<String>,
+
+    /// Also prints the text the hook would inject.
+    #[arg(long)]
+    pub show: bool,
+
+    /// Prints one JSON object instead.
+    #[arg(long)]
+    pub json: bool,
+
+    /// Workspace directory to evaluate (defaults to the current working directory).
+    #[arg(long)]
+    pub cwd: Option<PathBuf>,
 }

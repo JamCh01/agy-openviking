@@ -236,7 +236,9 @@ fn resolve_relative_or_abs(base: &Path, raw_target: &str) -> PathBuf {
     fs::canonicalize(&joined).unwrap_or_else(|_| lexical_clean(&joined))
 }
 
-fn lexical_clean(path: &Path) -> PathBuf {
+/// `path` without `.`, `..` and a slash at the end, whether it exists or not.
+#[must_use]
+pub fn lexical_clean(path: &Path) -> PathBuf {
     let mut out = PathBuf::new();
     for comp in path.components() {
         match comp {

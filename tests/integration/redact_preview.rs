@@ -13,7 +13,7 @@ fn redact(file: &str, stdin: &str, envs: &[(String, String)]) -> CommandOutput {
 }
 
 /// Every file under `dir` with its content.
-fn snapshot(dir: &Path) -> Vec<(PathBuf, Vec<u8>)> {
+pub(super) fn snapshot(dir: &Path) -> Vec<(PathBuf, Vec<u8>)> {
     let mut files = Vec::new();
     for entry in fs::read_dir(dir).unwrap().flatten() {
         let path = entry.path();

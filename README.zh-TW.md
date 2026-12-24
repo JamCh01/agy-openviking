@@ -131,6 +131,7 @@ printf '%s\n' "$OV_KEY" | ~/.gemini/config/plugins/openviking/scripts/ov-agy set
 | `ov-agy status` | 用一個畫面顯示外掛目前在做什麼。 |
 | `ov-agy statusline` | 輸出一行文字，供 agy 的狀態列顯示（見下文）。 |
 | `ov-agy setup` | 將驗證過的網址和金鑰寫入 `ovcli.conf`（見上文）。 |
+| `ov-agy recall [問題]` | 依自動檢索的方式搜尋一次，並說明結果（見[檢查檢索與萃取](#檢查檢索與萃取)）。 |
 | `ov-agy forget [id]` | 顯示 OpenViking 儲存了一個對話的哪些內容；加上 `--yes` 就刪除它們（見[刪除已儲存的對話](#刪除已儲存的對話)）。 |
 | `ov-agy redact <檔案>` | 輸出一段文字經過憑證遮罩後的樣子。 |
 | `ov-agy rule-search` | 列出適用於某個任務的團隊規範（編譯後的），供 `/ov-rule-search` 技能使用。 |
@@ -166,6 +167,10 @@ agy 的 CLI、桌面 App 和 IDE 各有一份外掛資料。`doctor` 和 `status
   }
 }
 ```
+
+### 檢查檢索與萃取
+
+`ov-agy recall "<問題>"` 以目前目錄的設定搜尋一次，方式與你在 agy 裡送出這段文字時的自動檢索相同。它會輸出實際送出的查詢、每筆結果的分數和來源（本專案、其他專案或共用）、捨棄了什麼，以及花費的時間。如果自動檢索不會為這則訊息搜尋，它會說明原因。加上 `--show`，還會輸出 agy 會收到的文字。檢索關閉時也可以用這個指令。這次搜尋不屬於任何對話：不在伺服器留下工作階段，也不寫入本機檔案，對話中已經提供過的記憶也不會被排除。
 
 ### 技能與子代理
 
@@ -336,7 +341,7 @@ flowchart LR
 | **`PreToolUse` 掛鉤** | `sh ./scripts/ov-agy hook pre-tool` | 阻止檔案工具開啟 `viking://` 路徑。 |
 | **`Stop` 掛鉤與 worker** | `sh ./scripts/ov-agy hook stop` -> `ov-agy worker` | 在背景儲存已完成的輪次。 |
 | **閒置補掃** | `ov-agy sweep`（由 `SessionStart` 啟動） | 重播離線佇列，清除舊狀態。 |
-| **指令** | `scripts/ov-agy doctor` / `status` / `statusline` / `setup` / `forget` / `redact` / `rule-search` | 見[指令](#指令)。 |
+| **指令** | `scripts/ov-agy doctor` / `status` / `statusline` / `setup` / `recall` / `forget` / `redact` / `rule-search` | 見[指令](#指令)。 |
 | **子代理** | `agents/viking-navigator.md` | 在背景查閱 `viking://` 目錄樹。 |
 | **技能** | `skills/*/SKILL.md` | 見[技能與子代理](#技能與子代理)。 |
 | **常駐規則** | `rules/openviking-context.md` | 告訴模型如何使用 `viking://` 路徑。 |
