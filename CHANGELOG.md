@@ -90,6 +90,13 @@ that section as the GitHub release notes.
 
 ### Fixed
 
+- A large memory index no longer disappears from the startup block. An estimate that was
+  slightly too low made the block exceed `sessionStartMaxBytes`, and then the index was left
+  out as a whole: with English memories at some numbers of skills, and always in Cyrillic,
+  Thai and other scripts whose letters have several bytes. Now it is shortened until the
+  block fits.
+- A profile or an abstract with a tag such as `</openviking-context>` in it no longer ends
+  the startup block early.
 - An environment variable that is not UTF-8 no longer aborts the hooks and commands. With
   one set, nothing was recalled or captured.
 - After a compaction, the model is told that OpenViking keeps the full conversation only
