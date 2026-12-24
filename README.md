@@ -1,7 +1,7 @@
 <div align="center">
   <img src="assets/logo.svg" alt="agy-openviking logo" width="96" height="96" />
   <h1>agy-openviking</h1>
-  <p>Zero-Node-dependency Rust plugin bridging OpenViking's <code>viking://</code> hierarchical context filesystem and long-term memory into Google Antigravity CLI (<code>agy</code>).</p>
+  <p>A Rust plugin that gives Google Antigravity CLI (<code>agy</code>) OpenViking's long-term memory and its hierarchical <code>viking://</code> context filesystem. No Node.js needed.</p>
 
   <p>
     <a href="https://github.com/JamCh01/agy-openviking/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/JamCh01/agy-openviking/ci.yml?branch=main&label=CI&logo=github" alt="CI Status" /></a>
@@ -20,9 +20,9 @@
 ## Table of Contents
 
 - [Background](#background)
-- [Architecture and Components](#architecture-and-components)
 - [Install](#install)
 - [Usage and Configuration](#usage-and-configuration)
+- [Architecture and Components](#architecture-and-components)
 - [Compared with the Official Plugin](#compared-with-the-official-plugin)
 - [Related Efforts](#related-efforts)
 - [Maintainers and Contributing](#maintainers-and-contributing)
@@ -30,32 +30,232 @@
 
 ## Background
 
-[OpenViking](https://github.com/volcengine/OpenViking) organizes agent memories, team documentation, reusable skills, and compiled architectural rules inside a unified `viking://` virtual filesystem with progressive **L0 (abstract) -> L1 (overview) -> L2 (full body)** context tiers.
+[OpenViking](https://github.com/volcengine/OpenViking) keeps an agent's memories, team documentation, reusable skills and compiled architecture rules in one virtual filesystem, `viking://`. Its content is tiered, so that an agent can read step by step: **L0 (abstract) -> L1 (overview) -> L2 (full body)**.
 
-`agy-openviking` (`ov-agy`) integrates OpenViking into all five customization pillars of Google Antigravity CLI (`agy`)—**MCP Server, Lifecycle Hooks, Subagent, Skills, and Rules**—as a single native Rust binary with **zero Node.js or Python runtime dependencies**:
+`agy-openviking` (`ov-agy`) connects OpenViking to Google Antigravity CLI (`agy`) through all five of agy's extension points: an **MCP server, lifecycle hooks, a subagent, skills and rules**. It is a single native Rust binary and needs **neither Node.js nor Python at run time**.
 
-- **Sub-Millisecond Fast Path & Fail-Open Safety**: Hot-path hooks (`PreToolUse` and `Stop`) execute synchronously in `< 1 ms` without initializing an async runtime. Every hook catches network timeouts and configuration errors, emitting safe fallback JSON with exit code `0` so `agy` never stalls when OpenViking is offline.
-- **Turn deduplication.** The first model call uses the current user input and transcript step. Tool iterations (`invocationNum > 0`) and wakeups after a model response skip recall.
-- **Git Worktree Peer Normalization**: Resolves linked `.git` worktree pointers (`gitdir:` + `commondir`) back to the shared `.git/config`, normalizing SSH (`git@github.com:Org/Repo.git`) and HTTPS (`https://github.com/Org/Repo.git`) remotes into an identical repository `peer` identifier.
-- **Anti-Poisoning Capture & Offline WAL**: Strips injected `<openviking-context>`, `<openviking-session>`, and `<available-skills>` blocks before archiving conversation turns in a detached background worker, buffering unsent payloads in an `fs4`-locked JSONL Write-Ahead Log (`wal/<scope>/pending.jsonl`, up to `10 MiB`) during server outages.
+- **It keeps out of agy's way.** `PreToolUse` runs before every file operation and `Stop` after every turn. Both run synchronously, start no async runtime and do `< 1 ms` of work. Every hook catches network timeouts and configuration errors and answers with safe fallback JSON and exit code `0`, so `agy` keeps working when OpenViking is offline.
+- **It recalls once per user turn.** The first model call of a turn uses the current user input and transcript step. Tool iterations (`invocationNum > 0`) and wakeups after a model response skip recall.
+- **It treats every checkout of a repository as the same one.** A linked Git worktree is followed back to the shared `.git/config` (`gitdir:` + `commondir`), and SSH (`git@github.com:Org/Repo.git`) and HTTPS (`https://github.com/Org/Repo.git`) remotes give the same repository `peer` identifier.
+- **It does not save recalled memories as new ones.** Before a detached background worker saves a turn, it strips the injected `<openviking-context>`, `<openviking-session>` and `<available-skills>` blocks.
+- **It queues messages while the server is down.** Unsent messages wait in a JSONL write-ahead log, `wal/<scope>/pending.jsonl` (locked with `fs4`, up to `10 MiB`), and are sent when the server is back.
+
+## Install
+
+### Prerequisites
+
+1. **Google Antigravity CLI (`agy`)** on macOS or Linux. Windows is untested: the hooks and the MCP server start `sh ./scripts/ov-agy`, so `sh` from Git for Windows must be on `PATH` (choose "Use Git and optional Unix tools from the Command Prompt" when installing it).
+2. **OpenViking Server**, running locally (`http://127.0.0.1:1933`) or reachable over HTTPS.
+   - **Idle commits**: agy has no session-end event, so let the server commit quiet conversations. This takes OpenViking 0.4.14 or later with `"memory": {"session_auto_commit": {"enabled": true}}` in its `ov.conf`.
+   - **TLS**: `ov-agy` uses rustls and trusts the bundled Mozilla roots plus the operating system's trust store (macOS keychain, the Linux CA bundle, the Windows store; `SSL_CERT_FILE` / `SSL_CERT_DIR` replace that store when set). For a private CA outside the store, point `OPENVIKING_CA_CERTS` at its PEM file.
+
+### One-Line Remote Install
+
+```bash
+agy plugin install https://github.com/JamCh01/agy-openviking
+```
+
+agy's `/plugin` marketplaces list only the catalogs Google curates, so the plugin installs from its GitHub repository, or from a local directory (see below).
+
+> [!NOTE]
+> OpenViking also ships an official Antigravity integration, the `openviking-memory` plugin (`curl -fsSL https://openviking.ai/install | bash -s -- --harness antigravity`). Install only one of the two. With both, every turn is recalled and captured twice, into `agy-…` and `ag-…` sessions, and agy lists every OpenViking tool twice. `ov-agy doctor` reports a second integration, including an OpenViking server in your own `~/.gemini/config/mcp_config.json`.
+>
+> - Remove the official plugin: `curl -fsSL https://openviking.ai/install | bash -s -- --uninstall --yes --harness antigravity`
+> - Remove this one: `agy plugin uninstall openviking`
+
+If there is no local Cargo build, the first start of `./scripts/ov-agy` downloads a prebuilt binary:
+
+1. It reads the plugin `version` from `.antigravity-plugin/plugin.json`.
+2. It downloads the archive for that version and your platform (`aarch64-apple-darwin`, `x86_64-apple-darwin`, `x86_64-unknown-linux-musl`, `aarch64-unknown-linux-musl` or `x86_64-pc-windows-msvc`) into a temporary directory of its own.
+3. It checks the archive's **SHA-256** digest against `checksums.txt`.
+4. It puts the executable at `${PLUGIN_DATA}/bin/ov-agy-v<version>` with an atomic rename (`mv -f`), so `mcp-proxy` and `SessionStart` can start at the same time without a conflict.
+
+The MCP server waits for this download. Hooks do not, because older versions of agy (CLI before 1.5.25, desktop app before 2.39.0) fail a tool call whose `PreToolUse` hook times out. Until the binary is cached, each hook answers at once (`ask` for `PreToolUse`, `{}` otherwise) and starts a single background download.
+
+### Restricted Networks and Mirrors
+
+In mainland China, on a corporate intranet or in an air-gapped environment, set `OPENVIKING_RELEASE_BASE_URL` to a mirror or proxy of the GitHub release files. It must serve `ov-agy-v<version>-<target>.tar.gz` / `.zip` and `checksums.txt`:
+
+```bash
+export OPENVIKING_RELEASE_BASE_URL="https://mirror.example.com/JamCh01/agy-openviking/releases/download/v0.4.1"
+```
+
+### Build from Source (Local Development)
+
+You need a stable Rust toolchain (`cargo`, Rust 2021 edition):
+
+```bash
+git clone https://github.com/JamCh01/agy-openviking.git
+cd agy-openviking
+cargo build --release
+agy plugin validate --strict .
+agy plugin install .
+```
+
+When the plugin directory contains `target/release/ov-agy` (or `target/debug/ov-agy`), `./scripts/ov-agy` runs that binary and downloads nothing.
+
+## Usage and Configuration
+
+### Quick Configuration (`~/.openviking/ovcli.conf`)
+
+The plugin's setup command asks for the url and key, checks them against the server (reachable, key accepted, not the root key), and merges them into `~/.openviking/ovcli.conf`. The previous file is kept as `ovcli.conf.bak-<time>`; both are mode 0600:
+
+```bash
+~/.gemini/config/plugins/openviking/scripts/ov-agy setup
+# without prompts, keeping the key out of shell history:
+printf '%s\n' "$OV_KEY" | ~/.gemini/config/plugins/openviking/scripts/ov-agy setup --url https://ov.example.com --api-key-stdin --yes
+```
+
+`--dry-run` shows the merged file with the key masked, and `--no-verify` skips the server check. The OpenViking CLI's `ov config` writes the same file. To write it by hand, create `~/.openviking/ovcli.conf` (`chmod 600`):
+
+```json
+{
+  "url": "http://127.0.0.1:1933",
+  "api_key": "your-user-or-admin-api-key",
+  "plugin": {
+    "antigravity": {
+      "enabled": true
+    }
+  }
+}
+```
+
+> [!WARNING]
+> **Never use `server.root_api_key` for `/mcp`.** OpenViking accepts that key (from `ov.conf`) for cluster administration only, and rejects it with `403 Forbidden` on `/mcp` and the tenant memory endpoints. Set up a **User** (or tenant **Admin**) API key with `ov config`, or connect to a local OpenViking without authentication on `127.0.0.1:1933`.
+
+### Commands
+
+| Command | What it does |
+| :--- | :--- |
+| `ov-agy doctor` | Checks the install, configuration, server and recent activity, and gives a fix for each problem. It also flags a second OpenViking integration in the same agy. |
+| `ov-agy status` | Shows on one screen what the plugin is doing right now. |
+| `ov-agy setup` | Writes a verified url and key to `ovcli.conf` (see above). |
+| `ov-agy rule-search` | Prints the compiled team Rules that apply to a task, for the `/ov-rule-search` skill. |
+
+From a terminal, use the launcher's full path:
+
+```bash
+~/.gemini/config/plugins/openviking/scripts/ov-agy doctor
+~/.gemini/config/plugins/openviking/scripts/ov-agy doctor --json
+~/.gemini/config/plugins/openviking/scripts/ov-agy status
+```
+
+`doctor` reports ok/info/warn/fail findings in four sections:
+
+- **Plugin install**: manifest, hooks, launcher, MCP entry, enablement in agy, other OpenViking integrations.
+- **Configuration**: sources, url lint, masked key, root-key guard, peer, toggles, proxy variables, TLS roots.
+- **Server**: `/health` with the identity the key resolves to, `/ready`, `/api/v1/system/status`, a read of `viking://~/memories`, and MCP `tools/list`. For a server on this machine, also `ov.conf` settings that stop it from starting or leave idle commits off, and whether anything listens on its port.
+- **Recent activity**: last injection, recall and the path that answered it, capture, offline queues, and hook errors in the debug log.
+
+The text report exits 1 when a check fails. `--json` always exits 0 and carries `ok`.
+
+### Skills and Subagent
+
+- **`/ov-doctor`** runs `ov-agy doctor` to check the plugin's health and configuration.
+- **`openviking-memory` and `openviking-skills`** are called by the model itself, as in the Codex and Claude Code plugins. The first covers choosing between context search, `find`, list search and `grep`, reading `viking://` URIs, when (not) to write, and where memories are filed. The second covers finding, using, creating, sharing and migrating skills stored in OpenViking.
+- **`/ov-ingest`** imports web docs, local specifications or Git repositories into `viking://resources/...` (`add_resource`) or packages reusable skills (`add_skill`), and follows the asynchronous L0/L1 indexing tasks until they finish.
+- **`/ov-experience`** helps with troubleshooting. It searches `viking://~/memories/experiences` with `find` or `search`, then reads the full bodies of at most three matching Experiences with `read`, passing canonical `viking://` URIs verbatim.
+- **`/ov-rule-search`** looks up the team's rules before unfamiliar modules, public contracts or security boundaries are modified. It runs `ov-agy rule-search`, which sends the task to `POST /api/v1/rules/search` with the plugin's credentials and prints the compiled team constraints that apply (`applies_when` / `exception` predicates). If the delivery is incomplete, the skill reads the Rules that were left out before acting. OpenViking 0.5.10 removed the MCP `rule_search` tool that the skill used before; this endpoint is older and takes the same input.
+- **The `viking-navigator` subagent** takes over broad surveys of `viking://resources` or `viking://~/memories` when you ask `agy` to delegate them. It sorts candidates by their L0 `.abstract.md` and L1 `.overview.md` summaries, then reads only selected L2 source documents.
+
+### Credential Redaction
+
+This is off by default. Turn it on with `OPENVIKING_REDACT_SECRETS=true` or with `redactSecrets` in your personal settings; repository files cannot set it. These credentials are then removed from captured messages, tool calls and results, the offline queue (also entries queued earlier), recall queries and rule searches, before anything is written or sent:
+
+- passwords on command lines (`-p`, `--password`, `sshpass`, `mysql -p…`, `curl -u`, `openssl pass:`);
+- what you type at a password prompt, and the same value anywhere else in the batch;
+- secret environment and setting assignments, and `user:pass@host`;
+- `Authorization`/Bearer/API-key headers;
+- known token formats (GitHub, GitLab, Slack, OpenAI and Anthropic, AWS, Google, Stripe, npm, PyPI, Hugging Face, JWT);
+- private key blocks;
+- "password is …"/"密码是 …" statements;
+- the configured OpenViking key and secret extra headers.
+
+Code, placeholders such as `$DB_PASSWORD` or `<password>`, hashes, ids and test output stay as they are.
+
+### Configuration Priority
+
+With `OPENVIKING_CREDENTIAL_SOURCE=auto` (the default), `ov-agy` resolves settings in this order, highest priority first:
+
+1. **Process environment variables** (`OPENVIKING_*`)
+2. **Workspace local override**: `<repo>/.openviking/config.local.json`
+3. **Workspace shared config**: `<repo>/.openviking/config.json`
+4. **OpenViking CLI config**: `~/.openviking/ovcli.conf` (or `OPENVIKING_CLI_CONFIG_FILE`), including `plugin.antigravity.*` and `plugin.*`
+5. **OpenViking server config**: `~/.openviking/ov.conf` (or `OPENVIKING_CONFIG_FILE`), including `server.*` and `antigravity.*`
+6. **Built-in defaults**: `http://127.0.0.1:1933`. If neither config file nor `OPENVIKING_MEMORY_ENABLED` exists, the plugin stays silently disabled with no overhead.
+
+Anyone can commit a repository's `.openviking/config.json` and `.openviking/config.local.json`. These two files may therefore set only `peer.{id,source}`, `recall.{enabled,peer_scope,dedup_turns,max_items,score_threshold}`, `capture.{enabled,commit_token_threshold}`, `bypass.session_patterns` and `usage.{view,output}`. A personal registry entry in `~/.openviking/workspaces/` with the same keys outranks both for the repository it names.
+
+Filters, debug logging, timeouts and other behavior come from your personal configuration or environment, and so do the server URL, API key, account and user. `ov-agy doctor` lists every ignored key. Offline queues are scoped to those connection details and the peer. The legacy `wal/pending.jsonl` is retained for manual recovery.
+
+### Environment Variables Reference
+
+| Variable | Default | Description |
+| :--- | :--- | :--- |
+| `OPENVIKING_MEMORY_ENABLED` | Auto (by config presence) | Master switch (`1`/`true`/`yes`/`on` or `0`/`false`/`no`/`off`). |
+| `OPENVIKING_CREDENTIAL_SOURCE` | `auto` | Where credentials come from: `auto`, `cli` (config files only) or `env` (environment only). |
+| `OPENVIKING_URL` / `OPENVIKING_BASE_URL` | `http://127.0.0.1:1933` | Base URL of the OpenViking HTTP server. |
+| `OPENVIKING_MCP_URL` | `{base_url}/mcp` | Overrides the Streamable HTTP MCP endpoint URL. |
+| `OPENVIKING_API_KEY` / `OPENVIKING_BEARER_TOKEN` | *(empty)* | User or tenant Admin API key, sent as `Authorization: Bearer`. |
+| `OPENVIKING_ACCOUNT` | *(empty)* | Account for trusted mode, sent as `X-OpenViking-Account`. |
+| `OPENVIKING_USER` | *(empty)* | User for trusted mode, sent as `X-OpenViking-User`. |
+| `OPENVIKING_AUTH_MODE` | `api_key`, or `trusted` when an account or user is set | `trusted` sends the account and user headers; with `api_key` the key alone carries the identity. |
+| `OPENVIKING_EXTRA_HEADERS` | *(empty)* | JSON object of extra request headers for a gateway in front of the server (for example Cloudflare Access). `Authorization`, `X-API-Key`, `Accept`, `Content-Type` and the MCP headers cannot be overridden. |
+| `OPENVIKING_CA_CERTS` | *(empty)* | PEM bundle of extra trusted CA certificates, added to the bundled Mozilla roots and the system store. Also `caCerts` in the `plugin.antigravity` block of `ovcli.conf`; falls back to `NODE_EXTRA_CA_CERTS`, which the Node-based OpenViking plugins read. Repository files cannot set it. |
+| `OPENVIKING_PEER_ID` | Auto (Git remote / dir) | Sets the repository peer identifier (`X-OpenViking-Actor-Peer`) explicitly. |
+| `OPENVIKING_PEER_SOURCE` | `git` | How the peer is derived when none is set: `git` (the `origin` remote, else the repository root), `cwd`, `none`, or a template with `{git_remote}`, `{git_root}`, `{cwd}`, `{dir}` and `{harness}`. |
+| `OPENVIKING_HOME` | `~/.openviking` | Base directory for OpenViking configuration and logs. |
+| `OPENVIKING_CLI_CONFIG_FILE` | `~/.openviking/ovcli.conf` | Path of the OpenViking CLI config file (JSON). |
+| `OPENVIKING_CONFIG_FILE` | `~/.openviking/ov.conf` | Path of the OpenViking server config file (JSON). |
+| `OPENVIKING_PLUGIN_DATA` / `OPENVIKING_STATE_DIR` | `~/.openviking/agy-plugin` | Directory for turn state, locks, `wal/<scope>/pending.jsonl` and cached binaries. |
+| `OPENVIKING_TIMEOUT_MS` | `15000` | HTTP request timeout in milliseconds (`500`–`300000`). |
+| `OPENVIKING_AUTO_RECALL` | `true` | Recalls context automatically for each turn, in `PreInvocation`. |
+| `OPENVIKING_AUTO_CAPTURE` | `true` | Captures turns in the background on `Stop` and runs the idle sweep on `SessionStart`. |
+| `OPENVIKING_RECALL_LIMIT` | Server preset | An explicit value (1–50) is distributed across six coding sources, with at least one slot each. Legacy `find` defaults to 6. |
+| `OPENVIKING_RECALL_MAX_TOKENS` | Server default | Token budget for context recall (64–32000). At four characters a token (1600 tokens when unset), it also caps what the `/recall` and `find` fallbacks inject. |
+| `OPENVIKING_RECALL_COMPRESS` / `OPENVIKING_RECALL_REWRITE` | Off | Request server rewriting with `server` or `auto` (`recallCompress`, upstream's name, or the older `recallRewrite`; agy has no local compressor, so `client` leaves it off). A rewrite always gets the long recall deadline. |
+| `OPENVIKING_RECALL_COMPRESS_MAX_BULLETS` | Server default | Bullet limit for a rewrite (`1`–`50`), sent as `rewrite_max_bullets` only with one. |
+| `OPENVIKING_RECALL_TIMEOUT_MS` | `3800` | Recall deadline for a short prompt in `PreInvocation` (`1000`–`25000`). Every new prompt waits for recall, so a short prompt keeps this short deadline. |
+| `OPENVIKING_RECALL_LONG_TIMEOUT_MS` | `15000` | Deadline for a long prompt (`1000`–`25000`, never below the short one). The deadline rises in a straight line from the short one at 500 characters to this one at 4000; a CJK character counts as three. The server needs the time: against a production server, prompts of 4000 characters and more took 4–7 s, once 9.4 s. The prompt is always searched whole, because a shortened query returned different memories in every test. |
+| `OPENVIKING_RECALL_CONTEXT_TIMEOUT_MS` | *(unset)* | One fixed deadline for every prompt (`recallContextTimeoutMs`, upstream's name; `1000`–`25000`, `0` keeps the rule above). Any deadline stops 1 s before the hook's 27 s budget runs out. |
+| `OPENVIKING_RECALL_EVENTS_DECAY_PROTECTION` | `30d` | Event memories keep their full score this long after their last update, then decay (`off`, or a duration such as `7d` or `12h`). |
+| `OPENVIKING_RECALL_QUERY_EXPANSION` | `off` below 10 s | `auto` or `off`. The server's query expansion cannot finish inside a short budget, so recall sends `off` unless you choose a mode or raise the short deadline to 10 s or more. With expansion on, recall waits 5 s longer, the server's own limit for that step. |
+| `OPENVIKING_NO_AUTO_INJECT` | `false` | Skip the startup block (profiles, memory index, skills). Per-prompt recall stays on. |
+| `OPENVIKING_PROFILE_TOKEN_BUDGET` | `10000` | Tokens for the startup profiles and memory index (`500`–`50000`). |
+| `OPENVIKING_SKILL_CATALOG` | `true` | Include the `<available-skills>` catalog in the startup block. |
+| `OPENVIKING_SKILL_CATALOG_TOKEN_BUDGET` | `1200` | Tokens for the skill catalog; names only when descriptions do not fit. |
+| `OPENVIKING_SESSION_START_TIMEOUT_MS` | `10000` | Budget for building the startup block (`1000`–`28000`), inside the hook's 30 s limit. Raise it for a slow server whose profile would otherwise be skipped. |
+| `OPENVIKING_SESSION_START_MAX_BYTES` | `9500` | UTF-8 cap on the startup block. The profile, index and catalog budgets shrink to fit under it (about 4 bytes per token), so a large memory index is trimmed with "+N more" lines; only if an estimate still overshoots is the index dropped, then the catalog. |
+| `OPENVIKING_RECALL_DEDUP_TURNS` | `5` | For how many turns the server does not repeat a memory (`0`–`20`). |
+| `OPENVIKING_SCORE_THRESHOLD` | `0.35` | Minimum relevance score of a recalled entry (`0.0`–`1.0`). |
+| `OPENVIKING_MIN_QUERY_LENGTH` | `3` | Prompts shorter than this many characters trigger no recall (`1`–`64`). |
+| `OPENVIKING_RECALL_PEER_SCOPE` | `all` | Which peers recall searches: `all` or `actor`. |
+| `OPENVIKING_RECALL_EXCLUDE_URIS` | *(empty)* | `viking://` URI prefixes to exclude from recall, comma-separated or as a JSON array. |
+| `OPENVIKING_RECALL_QUERY_FILTERS` | *(empty)* | `sed`-style (`s/pat/rep/g`, `d/pat/`, `k/pat/`) or regex drop rules applied before recall. |
+| `OPENVIKING_CAPTURE_FILTERS` | *(empty)* | `sed`-style or regex redaction/drop rules (supports `user:` / `assistant:` prefixes) before capture. |
+| `OPENVIKING_REDACT_SECRETS` | `false` | Removes credentials before anything is written or sent; see [Credential Redaction](#credential-redaction). Repository files cannot set it. |
+| `OPENVIKING_CAPTURE_TOOL_CALLS` | `true` | Captures tool calls and their results (file reads, commands, MCP calls) as `tool` parts. Set `false` to send only the conversation text. |
+| `OPENVIKING_CAPTURE_TOOL_MAX_CHARS` | `1000000` | Upper limit for abnormally large tool payloads (`200`–`1000000`); the server externalizes large output itself. Longer values keep their head and tail around an omission marker. |
+| `OPENVIKING_CAPTURE_MODE` | `semantic` | `semantic` captures every finished turn. `keyword` captures a batch only when the user's words in it ask to remember something or state a preference, decision or personal fact (the upstream trigger list, in English and Chinese). |
+| `OPENVIKING_CAPTURE_ASSISTANT_TURNS` | `true` | Set `false` to capture only the user's messages, without answers or tool calls. |
+| `OPENVIKING_COMMIT_TOKEN_THRESHOLD` | `100000` | The server commits a session holding this many pending tokens (`1000`–`1000000`); sent as the session's `auto_commit_policy.pending_token_threshold`, as in the upstream plugins since OpenViking 0.5.8. A repository may set `capture.commit_token_threshold`. |
+| `OPENVIKING_COMMIT_IDLE_SECONDS` | `1800` | The server commits a session idle this long (`0` for none; values under `300` count as `300`). Needs `memory.session_auto_commit.enabled` in the server's `ov.conf`. `OPENVIKING_AGY_IDLE_TTL_MS` is still read as a fallback. |
+| `OPENVIKING_COMMIT_EVERY_TURNS` | *(unset)* | Optional extra trigger, sent as the policy's `message_count_threshold` (`1`–`1000`). |
+| `OPENVIKING_IDLE_SWEEP` | `true` | Set `false` to stop `SessionStart` from starting the idle sweep (offline-queue replay, the fallback idle commit, retiring old state). |
+| `OPENVIKING_SKIP_SUBAGENT_SESSIONS` | `false` | Do not capture agy subagent conversations. By default each subagent is captured as a session of its own (`agy-<subagent id>`), as the Claude Code plugin does; the official Antigravity integration does not capture them. |
+| `OPENVIKING_AUTO_COMMIT_ON_COMPACT` | `true` | Commit the session when agy compacts the conversation. |
+| `OPENVIKING_RESUME_ARCHIVE_INJECT` | `false` | Add the latest session archive overview to the context injected after `/compact`. |
+| `OPENVIKING_RESUME_ARCHIVE_TOKEN_BUDGET` / `OPENVIKING_RESUME_ARCHIVE_MAX_CHARS` | `32000` / `6000` | Size limits for that archive overview. |
+| `OPENVIKING_USAGE_VIEW` | `summary` | The per-answer source line: `summary`, `expanded` (one line per source) or `off`. |
+| `OPENVIKING_USAGE_OUTPUT` | `notice` | `notice` shows the line to the user only; `footer` asks the model to end its answer with the sources it used. |
+| `OPENVIKING_BYPASS_SESSION` | `false` | Every hook skips the server. |
+| `OPENVIKING_BYPASS_SESSION_PATTERNS` | *(empty)* | Comma-separated globs (`**` crosses `/`) matched against the conversation id, `agy-<id>` and the workspace path; a match skips recall and capture. |
+| `OPENVIKING_PENDING_TTL_DAYS` / `OPENVIKING_PENDING_MAX_RETRIES` | `7` / `50` | Offline-queue entries older than this, or retried this often, are dropped. |
+| `OPENVIKING_DEBUG` | `false` | Appends structured diagnostic events to `OPENVIKING_DEBUG_LOG` (never `stdout`). |
+| `OPENVIKING_DEBUG_LOG` | `~/.openviking/logs/agy.jsonl` | File path for JSONL diagnostic logs when `OPENVIKING_DEBUG=true`. |
+| `OPENVIKING_RELEASE_BASE_URL` | GitHub Releases URL | URL prefix from which `scripts/fetch-binary.sh` downloads prebuilt binaries. |
 
 ## Architecture and Components
-
-| Component | Entrypoint / File | Responsibility |
-| :--- | :--- | :--- |
-| **MCP Proxy** | `ov-agy mcp-proxy` (`mcp_config.json`) | Negotiates the workspace with agy using MCP `roots/list` and forwards JSON/SSE requests to `{base_url}/mcp`, up to 16 at once: replies may come back out of order. `initialize` keeps its place, and so does `notifications/initialized` on a server that keeps a session; on a stateless server it goes on a task of its own, so `tools/list` does not wait for its round trip. An expired session is reinitialized on HTTP 400 or 404, as in the upstream plugin. After a 401/403 the proxy rereads `ovcli.conf` and `ov.conf` and, if they changed (`ov config switch`, `ov-agy setup`), reconnects once with the new key. A request that outlives the 60 s timeout gets JSON-RPC error `-32004`. |
-| **`SessionStart` Hook** | `sh ./scripts/ov-agy hook session-start` | Checks connectivity and injects an `<openviking-session>` status block plus `<openviking-context source="startup">`: the user and project profiles, the memory index and the skill catalog, within `sessionStartMaxBytes`. It also starts the idle sweep. agy runs hooks inside subagents too, with a `rootConversationId` that names the top-level conversation; a subagent gets no startup block. |
-| **`PreInvocation` Hook** | `sh ./scripts/ov-agy hook pre-invocation` | Uses `lastUserInput` and the transcript (preferring `transcript_full.jsonl`) to identify the user turn for coding-context recall. After `/compact` it injects the startup block again (`source="compaction"`), commits the session, and, on a server with `session_history` (0.5.7+), tells the model how to look up details the compaction summary dropped. Recall keeps event memories at full score for 30 days (`events_time_decay_protection`) and skips subagents and bare slash commands such as `/compact`. When the server has no working context search (404, 405, 5xx, or a 400/422 naming a field it does not know), recall falls back to the deprecated `/api/v1/search/recall` preset and then to `find` over memories and skills; a recall narrowed by `OPENVIKING_RECALL_PEER_SCOPE=actor` or `OPENVIKING_RECALL_EXCLUDE_URIS` stops instead of searching wider. Its deadline grows with the prompt, from 3.8 s for a short one to 15 s for one of 4000 characters or more, and the prompt is searched whole. The injected block tells the model that recalled context is the user's own saved history, not an external source or established fact, and recalled text cannot open or close a context block of its own (`openviking-context`, `relevant-memories`, in any letter case). |
-| **`PostInvocation` Hook** | `sh ./scripts/ov-agy hook post-invocation` | After a turn's final answer, shows a user-only line naming the OpenViking sources the turn used, such as `OpenViking · 3 sources · 2 memories · 1 read` (`usageView`). The model never sees it. |
-| **`PreToolUse` Hook** | `sh ./scripts/ov-agy hook pre-tool` | Runs for file tools only (`read_file`, `write_file`, `edit_file`, `view_file`, `list_dir`, `grep_search`, `find_by_name` and the like). One whose path starts with `viking://` is blocked, with the OpenViking MCP tool to use instead and an example call in the server's parameter names: `read`, `write`, `edit`, `list`, `glob`, `grep` or `search`, and `add_skill` for a write into a skill. A URI quoted in the file body or search pattern is allowed. Every other file call gets `ask`, which leaves agy's normal permission flow in charge: the agy CLI before 1.5.30 and the desktop app before 2.41.1 deny a call whose hook replies without a decision, and `allow` would bypass your own rules. Tools without a local path, such as `search_web`, are not matched, because since agy 1.5.27 `ask` makes them prompt, or fail in `-p` runs. |
-| **`Stop` Hook & Worker** | `sh ./scripts/ov-agy hook stop` -> `ov-agy worker` | On every Stop that did not end in an error, sends finished messages to `agy-{conversationId}` in batches of 100: text verbatim (without NUL characters, and without credentials when `redactSecrets` is on), plus each tool call paired with its result as a `tool` part (a result still running waits for a later Stop). Each message carries its transcript step as `turn_id` and the step's time as `created_at`; `OPENVIKING_CAPTURE_MODE=keyword` keeps only batches in which the user asks to remember something or states a preference, decision or personal fact. After the session's first write it sets the session's `auto_commit_policy`, so the server commits it at `commitTokenThreshold` pending tokens or after `commitIdleSeconds` idle (OpenViking 0.4.14+; on older servers the worker commits at the threshold itself). It replays the matching offline queue and records the pass in `last-capture.json`. |
-| **Idle Sweep** | `ov-agy sweep` (started by `SessionStart`) | Replays offline queues and retires state older than 30 days. As a fallback for servers without the idle scheduler, it commits a conversation still pending 30 minutes after `commitIdleSeconds`, unless the server reports it already committed. |
-| **Commands** | `scripts/ov-agy doctor` / `status` / `setup` / `rule-search` | `doctor` checks the install, configuration, server and recent activity, and flags a second OpenViking integration in the same agy; `status` shows what the plugin is doing right now; `setup` writes a verified url and key to `ovcli.conf`; `rule-search` prints the compiled team Rules that apply to a task, for the `/ov-rule-search` skill. |
-| **Subagent** | `agents/viking-navigator.md` | Read-only background subagent (`inheritMcp: true`, `commandExecutionPolicy: off`) performing progressive L0 -> L1 -> L2 exploration of `viking://` trees without bloating the main context window. |
-| **Skills** | `skills/*/SKILL.md` | `openviking-memory` (choosing a retrieval tool, when to write), `openviking-skills` (stored skills), `/ov-doctor` (diagnostics), `/ov-ingest` (resource and skill ingestion), `/ov-experience` (Experience recall), and `/ov-rule-search` (compiled rules). |
-| **Always-On Rule** | `rules/openviking-context.md` | Enforces `viking://` virtual URI boundaries, `viking://~` home-alias addressing, L0 -> L1 -> L2 progressive retrieval, and live workspace provenance priority (`trigger: always_on`). |
-
-With agy 1.5.16, ACP `session/load` restores conversation history without a second `SessionStart`. The next prompt runs semantic recall and capture continues from the saved cursor.
 
 ```mermaid
 flowchart LR
@@ -75,170 +275,72 @@ flowchart LR
     WORKER <-->|"queue on outage / replay"| WAL
 ```
 
-## Install
-
-### Prerequisites
-
-1. **Google Antigravity CLI (`agy`)** installed on macOS or Linux. Windows is untested: the hooks and the MCP server start `sh ./scripts/ov-agy`, so `sh` from Git for Windows must be on `PATH` (choose "Use Git and optional Unix tools from the Command Prompt" when installing it).
-2. **OpenViking Server** running locally (`http://127.0.0.1:1933`) or reachable over HTTPS. `ov-agy` checks TLS with rustls against the bundled Mozilla roots and the operating system's trust store (macOS keychain, the Linux CA bundle, the Windows store; `SSL_CERT_FILE` / `SSL_CERT_DIR` replace that store when set). For a private CA outside the store, point `OPENVIKING_CA_CERTS` at its PEM file. agy has no session-end event, so let the server commit quiet conversations: OpenViking 0.4.14 or later, with `"memory": {"session_auto_commit": {"enabled": true}}` in its `ov.conf`.
-
-### One-Line Remote Install
-
-```bash
-agy plugin install https://github.com/JamCh01/agy-openviking
-```
-
-agy's `/plugin` marketplaces list only the catalogs Google curates, so the plugin installs from its GitHub repository (or a local directory, see below).
-
-> [!NOTE]
-> OpenViking also ships an official Antigravity integration, the `openviking-memory` plugin (`curl -fsSL https://openviking.ai/install | bash -s -- --harness antigravity`). Install only one of the two: with both, every turn is recalled and captured twice, into `agy-…` and `ag-…` sessions, and agy lists every OpenViking tool twice. `ov-agy doctor` reports a second integration, including an OpenViking server in your own `~/.gemini/config/mcp_config.json`. Remove the official plugin with `curl -fsSL https://openviking.ai/install | bash -s -- --uninstall --yes --harness antigravity`, or this one with `agy plugin uninstall openviking`.
-
-On the first invocation when no local Cargo build is present, `./scripts/ov-agy` reads the exact plugin `version` from `.antigravity-plugin/plugin.json`, downloads the matching prebuilt binary archive (`aarch64-apple-darwin`, `x86_64-apple-darwin`, `x86_64-unknown-linux-musl`, `aarch64-unknown-linux-musl`, or `x86_64-pc-windows-msvc`) into an isolated temporary directory, verifies its **SHA-256** digest against `checksums.txt`, and atomically places the executable into `${PLUGIN_DATA}/bin/ov-agy-v<version>`. The MCP server launch waits for this download. Hooks never do: agy fails a tool call whose `PreToolUse` hook times out, so until the binary is cached each hook answers at once (`ask` for `PreToolUse`, `{}` otherwise) and starts a single background download.
-
-### Mirror / Restricted Network Acceleration
-
-In Mainland China, corporate intranets, or air-gapped environments, set `OPENVIKING_RELEASE_BASE_URL` to mirror or proxy the GitHub Release asset prefix (hosting `ov-agy-v<version>-<target>.tar.gz` / `.zip` and `checksums.txt`):
-
-```bash
-export OPENVIKING_RELEASE_BASE_URL="https://mirror.example.com/JamCh01/agy-openviking/releases/download/v0.4.1"
-```
-
-### Build from Source (Local Development)
-
-Requires a stable Rust toolchain (`cargo`, Rust 2021 edition):
-
-```bash
-git clone https://github.com/JamCh01/agy-openviking.git
-cd agy-openviking
-cargo build --release
-agy plugin validate --strict .
-agy plugin install .
-```
-
-When `target/release/ov-agy` (or `target/debug/ov-agy`) exists inside the plugin directory, `./scripts/ov-agy` executes the local binary directly without network downloads.
-
-## Usage and Configuration
-
-### Quick Configuration (`~/.openviking/ovcli.conf`)
-
-The plugin's setup command asks for the url and key, checks them against the server (reachable, key accepted, not the root key), and merges them into `~/.openviking/ovcli.conf`, keeping the previous file as `ovcli.conf.bak-<time>`; both are mode 0600:
-
-```bash
-~/.gemini/config/plugins/openviking/scripts/ov-agy setup
-# without prompts, keeping the key out of shell history:
-printf '%s\n' "$OV_KEY" | ~/.gemini/config/plugins/openviking/scripts/ov-agy setup --url https://ov.example.com --api-key-stdin --yes
-```
-
-`--dry-run` shows the merged file with the key masked, and `--no-verify` skips the server check. The OpenViking CLI's `ov config` writes the same file. To write it by hand, create `~/.openviking/ovcli.conf` (`chmod 600`) pointing to your OpenViking server:
-
-```json
-{
-  "url": "http://127.0.0.1:1933",
-  "api_key": "your-user-or-admin-api-key",
-  "plugin": {
-    "antigravity": {
-      "enabled": true
-    }
-  }
-}
-```
-
-> [!WARNING]
-> **Never use `server.root_api_key` for `/mcp`**: OpenViking restricts `server.root_api_key` (defined in `ov.conf`) to cluster administration and rejects `/mcp` and tenant memory endpoints with `403 Forbidden`. Always provision a **User** (or tenant **Admin**) API key via `ov config`, or connect to a local unauthenticated OpenViking instance on `127.0.0.1:1933`.
-
-### Skills, Subagent, and CLI Diagnostics
-
-- **`/ov-doctor` (Health & Configuration Check)**: Runs `ov-agy doctor`, which reports ok/info/warn/fail findings with a fix for each problem in four sections: the plugin install (manifest, hooks, launcher, MCP entry, enablement in agy, other OpenViking integrations), the configuration (sources, url lint, masked key, root-key guard, peer, toggles, proxy variables, TLS roots), the server (`/health` with the identity the key resolves to, `/ready`, `/api/v1/system/status`, a read of `viking://~/memories`, MCP `tools/list`; for a server on this machine, `ov.conf` settings that stop it from starting or leave idle commits off, and whether anything listens on its port), and recent activity (last injection, recall and the path that answered it, capture, offline queues, hook errors in the debug log). The human report exits 1 when a check fails; `--json` always exits 0 and carries `ok`. `ov-agy status` prints a one-screen summary instead. From a terminal:
-  ```bash
-  ~/.gemini/config/plugins/openviking/scripts/ov-agy doctor
-  ~/.gemini/config/plugins/openviking/scripts/ov-agy doctor --json
-  ~/.gemini/config/plugins/openviking/scripts/ov-agy status
-  ```
-- **`openviking-memory` and `openviking-skills`**: model-invoked skills, as in the Codex and Claude Code plugins. The first covers choosing between context search, `find`, list search and `grep`, reading `viking://` URIs, when (not) to write, and where memories are filed; the second covers finding, using, creating, sharing and migrating skills stored in OpenViking.
-- **`/ov-ingest` (Knowledge & Skill Ingestion)**: Guided workflow for importing web docs, local specifications, or Git repositories into `viking://resources/...` (`add_resource`) and packaging reusable skills (`add_skill`) while tracking asynchronous L0/L1 indexing tasks.
-- **`/ov-experience` (Operational Troubleshooting Recall)**: Searches `viking://~/memories/experiences` with `find` or `search`, then reads the full bodies of at most three matching Experiences with `read`, passing canonical `viking://` URIs verbatim.
-- **`/ov-rule-search` (Architectural Compliance Search)**: Before modifying unfamiliar modules or public contracts, runs `ov-agy rule-search`, which sends the task to `POST /api/v1/rules/search` with the plugin's credentials and prints the compiled team constraints that apply (`applies_when` / `exception` predicates); the skill reads the Rules an incomplete delivery left out before acting. OpenViking 0.5.10 removed the MCP `rule_search` tool the skill used before; the endpoint is older and takes the same input.
-- **`viking-navigator` Subagent**: Ask `agy` to delegate broad `viking://resources` or `viking://~/memories` surveys to `viking-navigator`, which triages L0 `.abstract.md` and L1 `.overview.md` summaries before selectively reading L2 source documents.
-
-### Configuration Priority Waterfall
-
-When `OPENVIKING_CREDENTIAL_SOURCE=auto` (default), `ov-agy` resolves settings from highest to lowest priority:
-
-1. **Process Environment Variables** (`OPENVIKING_*`)
-2. **Workspace Local Override**: `<repo>/.openviking/config.local.json`
-3. **Workspace Shared Config**: `<repo>/.openviking/config.json`
-4. **OpenViking CLI Config**: `~/.openviking/ovcli.conf` (or `OPENVIKING_CLI_CONFIG_FILE`, including `plugin.antigravity.*` and `plugin.*`)
-5. **OpenViking Server Config**: `~/.openviking/ov.conf` (or `OPENVIKING_CONFIG_FILE`, including `server.*` and `antigravity.*`)
-6. **Built-in Defaults**: `http://127.0.0.1:1933` (if neither config files nor `OPENVIKING_MEMORY_ENABLED` exist, the plugin remains silently disabled with zero overhead).
-
-A repository's `.openviking/config.json` and `.openviking/config.local.json` may set only `peer.{id,source}`, `recall.{enabled,peer_scope,dedup_turns,max_items,score_threshold}`, `capture.{enabled,commit_token_threshold}`, `bypass.session_patterns` and `usage.{view,output}`, because anyone can commit them. A personal registry entry in `~/.openviking/workspaces/` with the same keys outranks both for the repository it names. Filters, debug logging, timeouts and other behavior come from your personal configuration or environment, and so do the server URL, API key, account and user; `ov-agy doctor` lists every ignored key. Offline queues are scoped to those connection details and the peer. The legacy `wal/pending.jsonl` is retained for manual recovery.
-
-### Environment Variables Reference
-
-| Variable | Default | Description |
+| Component | Entrypoint / File | What it does |
 | :--- | :--- | :--- |
-| `OPENVIKING_MEMORY_ENABLED` | Auto (by config presence) | Master switch (`1`/`true`/`yes`/`on` or `0`/`false`/`no`/`off`). |
-| `OPENVIKING_CREDENTIAL_SOURCE` | `auto` | Credential source policy: `auto`, `cli` (config files only), or `env` (environment only). |
-| `OPENVIKING_URL` / `OPENVIKING_BASE_URL` | `http://127.0.0.1:1933` | OpenViking HTTP server base URL. |
-| `OPENVIKING_MCP_URL` | `{base_url}/mcp` | Override endpoint URL for Streamable HTTP MCP. |
-| `OPENVIKING_API_KEY` / `OPENVIKING_BEARER_TOKEN` | *(empty)* | User or tenant Admin API key, sent as `Authorization: Bearer`. |
-| `OPENVIKING_ACCOUNT` | *(empty)* | Account for trusted mode, sent as `X-OpenViking-Account`. |
-| `OPENVIKING_USER` | *(empty)* | User for trusted mode, sent as `X-OpenViking-User`. |
-| `OPENVIKING_AUTH_MODE` | `api_key`, or `trusted` when an account or user is set | `trusted` sends the account and user headers; with `api_key` the key alone carries the identity. |
-| `OPENVIKING_EXTRA_HEADERS` | *(empty)* | JSON object of extra request headers for a gateway in front of the server (for example Cloudflare Access). `Authorization`, `X-API-Key`, `Accept`, `Content-Type` and the MCP headers cannot be overridden. |
-| `OPENVIKING_CA_CERTS` | *(empty)* | PEM bundle of extra trusted CA certificates, added to the bundled Mozilla roots and the system store. Also `caCerts` in the `plugin.antigravity` block of `ovcli.conf`; falls back to `NODE_EXTRA_CA_CERTS`, which the Node-based OpenViking plugins read. Repository files cannot set it. |
-| `OPENVIKING_PEER_ID` | Auto (Git remote / dir) | Explicit `X-OpenViking-Actor-Peer` repository peer identifier override. |
-| `OPENVIKING_PEER_SOURCE` | `git` | How the peer is derived when none is set: `git` (the `origin` remote, else the repository root), `cwd`, `none`, or a template with `{git_remote}`, `{git_root}`, `{cwd}`, `{dir}` and `{harness}`. |
-| `OPENVIKING_HOME` | `~/.openviking` | Base directory for OpenViking configuration and logs. |
-| `OPENVIKING_CLI_CONFIG_FILE` | `~/.openviking/ovcli.conf` | Path override for the OpenViking CLI JSON config file. |
-| `OPENVIKING_CONFIG_FILE` | `~/.openviking/ov.conf` | Path override for the OpenViking server JSON config file. |
-| `OPENVIKING_PLUGIN_DATA` / `OPENVIKING_STATE_DIR` | `~/.openviking/agy-plugin` | Persistent directory for turn state, locks, `wal/<scope>/pending.jsonl`, and cached binaries. |
-| `OPENVIKING_TIMEOUT_MS` | `15000` | HTTP request timeout in milliseconds (`500`–`300000`). |
-| `OPENVIKING_AUTO_RECALL` | `true` | Enables automatic turn-level context recall in `PreInvocation`. |
-| `OPENVIKING_AUTO_CAPTURE` | `true` | Enables detached conversation turn capture on `Stop` and the idle sweep on `SessionStart`. |
-| `OPENVIKING_RECALL_LIMIT` | Server preset | Distributes explicit values (1–50) across six coding sources with at least one slot each. Legacy find defaults to 6. |
-| `OPENVIKING_RECALL_MAX_TOKENS` | Server default | Token budget for context recall (64–32000). At four characters a token (1600 tokens when unset), it also caps what the `/recall` and `find` fallbacks inject. |
-| `OPENVIKING_RECALL_COMPRESS` / `OPENVIKING_RECALL_REWRITE` | Off | Request server rewriting with `server` or `auto` (`recallCompress`, upstream's name, or the older `recallRewrite`; agy has no local compressor, so `client` leaves it off). A rewrite always gets the long recall deadline. |
-| `OPENVIKING_RECALL_COMPRESS_MAX_BULLETS` | Server default | Bullet limit for a rewrite (`1`–`50`), sent as `rewrite_max_bullets` only with one. |
-| `OPENVIKING_RECALL_TIMEOUT_MS` | `3800` | Recall deadline for a short prompt in `PreInvocation` (`1000`–`25000`). Every new prompt waits for recall, so a short prompt keeps this short deadline. |
-| `OPENVIKING_RECALL_LONG_TIMEOUT_MS` | `15000` | Deadline for a long prompt (`1000`–`25000`, never below the short one). The server needs longer to search a long prompt (4–7 s from 4000 characters up against a production server, once 9.4 s), so the deadline rises in a straight line from the short one at 500 characters to this one at 4000; a CJK character counts as three. The prompt is always searched whole: a shortened query returned different memories in every test. |
-| `OPENVIKING_RECALL_CONTEXT_TIMEOUT_MS` | *(unset)* | One fixed deadline for every prompt (`recallContextTimeoutMs`, upstream's name; `1000`–`25000`, `0` keeps the rule above). Any deadline stops 1 s before the hook's 27 s budget runs out. |
-| `OPENVIKING_RECALL_EVENTS_DECAY_PROTECTION` | `30d` | Event memories keep their full score this long after their last update, then decay (`off`, or a duration such as `7d` or `12h`). |
-| `OPENVIKING_RECALL_QUERY_EXPANSION` | `off` below 10 s | `auto` or `off`. The server's query expansion cannot finish inside a short budget, so recall sends `off` unless you choose a mode or raise the short deadline to 10 s or more. With expansion on, recall waits 5 s longer, the server's own limit for that step. |
-| `OPENVIKING_NO_AUTO_INJECT` | `false` | Skip the startup block (profiles, memory index, skills). Per-prompt recall stays on. |
-| `OPENVIKING_PROFILE_TOKEN_BUDGET` | `10000` | Tokens for the startup profiles and memory index (`500`–`50000`). |
-| `OPENVIKING_SKILL_CATALOG` | `true` | Include the `<available-skills>` catalog in the startup block. |
-| `OPENVIKING_SKILL_CATALOG_TOKEN_BUDGET` | `1200` | Tokens for the skill catalog; names only when descriptions do not fit. |
-| `OPENVIKING_SESSION_START_TIMEOUT_MS` | `10000` | Budget for building the startup block (`1000`–`28000`), inside the hook's 30 s limit. Raise it for a slow server whose profile would otherwise be skipped. |
-| `OPENVIKING_SESSION_START_MAX_BYTES` | `9500` | UTF-8 cap on the startup block. The profile, index and catalog budgets shrink to fit under it (about 4 bytes per token), so a large memory index is trimmed with "+N more" lines; only if an estimate still overshoots is the index dropped, then the catalog. |
-| `OPENVIKING_RECALL_DEDUP_TURNS` | `5` | Server-side cross-turn deduplication window (`0`–`20`). |
-| `OPENVIKING_SCORE_THRESHOLD` | `0.35` | Minimum relevance score threshold for recalled entries (`0.0`–`1.0`). |
-| `OPENVIKING_MIN_QUERY_LENGTH` | `3` | Minimum user prompt character count required to trigger recall (`1`–`64`). |
-| `OPENVIKING_RECALL_PEER_SCOPE` | `all` | Recall peer filter scope: `all` or `actor`. |
-| `OPENVIKING_RECALL_EXCLUDE_URIS` | *(empty)* | Comma-separated or JSON array of `viking://` URI prefixes to exclude from recall. |
-| `OPENVIKING_RECALL_QUERY_FILTERS` | *(empty)* | `sed`-style (`s/pat/rep/g`, `d/pat/`, `k/pat/`) or regex drop rules applied before recall. |
-| `OPENVIKING_CAPTURE_FILTERS` | *(empty)* | `sed`-style or regex redaction/drop rules (supports `user:` / `assistant:` prefixes) before capture. |
-| `OPENVIKING_REDACT_SECRETS` | `false` | Built-in credential redaction (`redactSecrets` in your personal settings; repository files cannot set it). When on, captured messages, tool calls and results, the offline queue (also entries queued earlier), recall queries and rule searches lose credentials before they are written or sent: passwords on command lines (`-p`, `--password`, `sshpass`, `mysql -p…`, `curl -u`, `openssl pass:`), what you type at a password prompt (and the same value anywhere else in the batch), secret environment and setting assignments, `user:pass@host`, `Authorization`/Bearer/API-key headers, known token formats (GitHub, GitLab, Slack, OpenAI and Anthropic, AWS, Google, Stripe, npm, PyPI, Hugging Face, JWT), private key blocks, "password is …"/"密码是 …" statements, the configured OpenViking key and secret extra headers. Code, placeholders such as `$DB_PASSWORD` or `<password>`, hashes, ids and test output stay as they are. |
-| `OPENVIKING_CAPTURE_TOOL_CALLS` | `true` | Captures tool calls and their results (file reads, commands, MCP calls) as `tool` parts. Set `false` to send only the conversation text. |
-| `OPENVIKING_CAPTURE_TOOL_MAX_CHARS` | `1000000` | Guard for pathological tool payloads (`200`–`1000000`); the server externalizes large output itself. Longer values keep their head and tail around an omission marker. |
-| `OPENVIKING_CAPTURE_MODE` | `semantic` | `semantic` captures every finished turn. `keyword` captures a batch only when the user's words in it ask to remember something or state a preference, decision or personal fact (the upstream trigger list, in English and Chinese). |
-| `OPENVIKING_CAPTURE_ASSISTANT_TURNS` | `true` | Set `false` to capture only the user's messages, without answers or tool calls. |
-| `OPENVIKING_COMMIT_TOKEN_THRESHOLD` | `100000` | The server commits a session holding this many pending tokens (`1000`–`1000000`); sent as the session's `auto_commit_policy.pending_token_threshold`, as in the upstream plugins since OpenViking 0.5.8. A repository may set `capture.commit_token_threshold`. |
-| `OPENVIKING_COMMIT_IDLE_SECONDS` | `1800` | The server commits a session idle this long (`0` for none; values under `300` count as `300`). Needs `memory.session_auto_commit.enabled` in the server's `ov.conf`. `OPENVIKING_AGY_IDLE_TTL_MS` is still read as a fallback. |
-| `OPENVIKING_COMMIT_EVERY_TURNS` | *(unset)* | Optional extra trigger, sent as the policy's `message_count_threshold` (`1`–`1000`). |
-| `OPENVIKING_IDLE_SWEEP` | `true` | Set `false` to stop `SessionStart` from starting the idle sweep (offline-queue replay, the fallback idle commit, retiring old state). |
-| `OPENVIKING_SKIP_SUBAGENT_SESSIONS` | `false` | Do not capture agy subagent conversations. By default each subagent is captured as a session of its own (`agy-<subagent id>`), as the Claude Code plugin does; the official Antigravity integration does not capture them. |
-| `OPENVIKING_AUTO_COMMIT_ON_COMPACT` | `true` | Commit the session when agy compacts the conversation. |
-| `OPENVIKING_RESUME_ARCHIVE_INJECT` | `false` | Add the latest session archive overview to the context injected after `/compact`. |
-| `OPENVIKING_RESUME_ARCHIVE_TOKEN_BUDGET` / `OPENVIKING_RESUME_ARCHIVE_MAX_CHARS` | `32000` / `6000` | Size limits for that archive overview. |
-| `OPENVIKING_USAGE_VIEW` | `summary` | The per-answer source line: `summary`, `expanded` (one line per source) or `off`. |
-| `OPENVIKING_USAGE_OUTPUT` | `notice` | `notice` shows the line to the user only; `footer` asks the model to end its answer with the sources it used. |
-| `OPENVIKING_BYPASS_SESSION` | `false` | Every hook skips the server. |
-| `OPENVIKING_BYPASS_SESSION_PATTERNS` | *(empty)* | Comma-separated globs (`**` crosses `/`) matched against the conversation id, `agy-<id>` and the workspace path; a match skips recall and capture. |
-| `OPENVIKING_PENDING_TTL_DAYS` / `OPENVIKING_PENDING_MAX_RETRIES` | `7` / `50` | Offline-queue entries older than this, or retried this often, are dropped. |
-| `OPENVIKING_DEBUG` | `false` | Appends structured diagnostic events to `OPENVIKING_DEBUG_LOG` (never `stdout`). |
-| `OPENVIKING_DEBUG_LOG` | `~/.openviking/logs/agy.jsonl` | File path for JSONL diagnostic logs when `OPENVIKING_DEBUG=true`. |
-| `OPENVIKING_RELEASE_BASE_URL` | GitHub Releases URL | Custom base URL prefix used by `scripts/fetch-binary.sh` for prebuilt binary downloads. |
+| **MCP Proxy** | `ov-agy mcp-proxy` (`mcp_config.json`) | Forwards agy's MCP requests to the server. |
+| **`SessionStart` Hook** | `sh ./scripts/ov-agy hook session-start` | Injects profiles, the memory index and the skill catalog. |
+| **`PreInvocation` Hook** | `sh ./scripts/ov-agy hook pre-invocation` | Recalls context for each user turn. |
+| **`PostInvocation` Hook** | `sh ./scripts/ov-agy hook post-invocation` | Shows you which OpenViking sources a turn used. |
+| **`PreToolUse` Hook** | `sh ./scripts/ov-agy hook pre-tool` | Stops file tools from opening `viking://` paths. |
+| **`Stop` Hook & Worker** | `sh ./scripts/ov-agy hook stop` -> `ov-agy worker` | Saves finished turns in the background. |
+| **Idle Sweep** | `ov-agy sweep` (started by `SessionStart`) | Replays offline queues and retires old state. |
+| **Commands** | `scripts/ov-agy doctor` / `status` / `setup` / `rule-search` | See [Commands](#commands). |
+| **Subagent** | `agents/viking-navigator.md` | Explores `viking://` trees in the background. |
+| **Skills** | `skills/*/SKILL.md` | See [Skills and Subagent](#skills-and-subagent). |
+| **Always-On Rule** | `rules/openviking-context.md` | Tells the model how to work with `viking://` paths. |
+
+With agy 1.5.16, ACP `session/load` restores conversation history without a second `SessionStart`. The next prompt runs semantic recall, and capture continues from the saved cursor.
+
+### MCP Proxy
+
+- It negotiates the workspace with agy using MCP `roots/list` and forwards JSON/SSE requests to `{base_url}/mcp`, up to 16 at once. Replies may come back out of order.
+- `initialize` keeps its place, and so does `notifications/initialized` on a server that keeps a session. On a stateless server that notification goes on a task of its own, so `tools/list` does not wait for its round trip.
+- An expired session is reinitialized on HTTP 400 or 404, as in the upstream plugin.
+- After a 401/403 the proxy rereads `ovcli.conf` and `ov.conf`. If they changed (`ov config switch`, `ov-agy setup`), it reconnects once with the new key.
+- A request that outlives the 60 s timeout gets JSON-RPC error `-32004`.
+
+### `SessionStart`
+
+- It checks connectivity and injects an `<openviking-session>` status block plus `<openviking-context source="startup">`: the user and project profiles, the memory index and the skill catalog, within `sessionStartMaxBytes`.
+- It also starts the idle sweep.
+- agy runs hooks inside subagents too, with a `rootConversationId` that names the top-level conversation. A subagent gets no startup block.
+
+### `PreInvocation`
+
+- It identifies the user turn from `lastUserInput` and the transcript (preferring `transcript_full.jsonl`) and recalls coding context for it. Subagents and bare slash commands such as `/compact` get no recall.
+- The prompt is searched whole. The deadline grows with it, from 3.8 s for a short prompt to 15 s for one of 4000 characters or more.
+- Event memories keep their full score for 30 days (`events_time_decay_protection`).
+- When the server has no working context search (404, 405, 5xx, or a 400/422 naming a field it does not know), recall falls back to the deprecated `/api/v1/search/recall` preset and then to `find` over memories and skills. A recall narrowed by `OPENVIKING_RECALL_PEER_SCOPE=actor` or `OPENVIKING_RECALL_EXCLUDE_URIS` stops instead of searching wider.
+- After `/compact` it injects the startup block again (`source="compaction"`) and commits the session. On a server with `session_history` (0.5.7+) it also tells the model how to look up details the compaction summary dropped.
+- The injected block tells the model that recalled context is the user's own saved history, not an external source or established fact. Recalled text cannot open or close a context block of its own (`openviking-context`, `relevant-memories`, in any letter case).
+
+### `PostInvocation`
+
+After a turn's final answer, it shows a user-only line naming the OpenViking sources the turn used, such as `OpenViking · 3 sources · 2 memories · 1 read` (`usageView`). The model never sees it.
+
+### `PreToolUse`
+
+- It runs for file tools only (`read_file`, `write_file`, `edit_file`, `view_file`, `list_dir`, `grep_search`, `find_by_name` and the like).
+- A call whose path starts with `viking://` is blocked. The reply names the OpenViking MCP tool to use instead, with an example call in the server's parameter names: `read`, `write`, `edit`, `list`, `glob`, `grep` or `search`, and `add_skill` for a write into a skill. A URI quoted in the file body or search pattern is allowed.
+- Every other file call gets `ask`, which leaves agy's normal permission flow in charge. The agy CLI before 1.5.30 and the desktop app before 2.41.1 deny a call whose hook replies without a decision, and `allow` would bypass your own rules.
+- Tools without a local path, such as `search_web`, are not matched, because since agy 1.5.27 `ask` makes them prompt, or fail in `-p` runs.
+
+### `Stop` and the Worker
+
+- Every Stop that did not end in an error sends the finished messages to `agy-{conversationId}` in batches of 100. Text is sent verbatim, without NUL characters, and without credentials when `redactSecrets` is on. Each tool call is paired with its result as a `tool` part; a result still running waits for a later Stop.
+- Each message carries its transcript step as `turn_id` and the step's time as `created_at`.
+- `OPENVIKING_CAPTURE_MODE=keyword` keeps only batches in which the user asks to remember something or states a preference, decision or personal fact.
+- After the session's first write the worker sets the session's `auto_commit_policy`, so the server commits it at `commitTokenThreshold` pending tokens or after `commitIdleSeconds` idle (OpenViking 0.4.14+; on older servers the worker commits at the threshold itself).
+- The worker also replays the matching offline queue and records the pass in `last-capture.json`.
+
+### Idle Sweep
+
+It replays offline queues and retires state older than 30 days. As a fallback for servers without the idle scheduler, it commits a conversation still pending 30 minutes after `commitIdleSeconds`, unless the server reports it already committed.
+
+### Subagent and Always-On Rule
+
+- `viking-navigator` is read-only and runs in the background (`inheritMcp: true`, `commandExecutionPolicy: off`). It explores `viking://` trees from L0 to L1 to L2 and returns a short summary with exact URIs, so the main context window does not bloat.
+- The rule (`trigger: always_on`) tells the model to keep `viking://` URIs away from local file tools, to address the home directory as `viking://~`, to read from L0 to L1 to L2, and to trust the live workspace over recalled notes.
 
 ## Compared with the Official Plugin
 
@@ -266,15 +368,15 @@ OpenViking ships its own Antigravity integration, the `openviking-memory` plugin
 
 ## Related Efforts
 
-- [volcengine/OpenViking](https://github.com/volcengine/OpenViking) — The open-source context database for AI Agents providing the `viking://` L0/L1/L2 virtual filesystem, memory extraction, and Streamable HTTP MCP server.
-- [Google Antigravity Documentation](https://antigravity.google/docs) — Official documentation for Antigravity CLI (`agy`) plugins, lifecycle hooks, MCP servers, subagents, skills, and rules.
-- [Wire Contract Specification](docs/WIRE_CONTRACT.md) — Complete HTTP REST, Streamable HTTP MCP, and Antigravity hook stdin/stdout JSON contract implemented by `ov-agy`.
+- [volcengine/OpenViking](https://github.com/volcengine/OpenViking): the open-source context database for AI agents. It provides the `viking://` L0/L1/L2 virtual filesystem, memory extraction and a Streamable HTTP MCP server.
+- [Google Antigravity Documentation](https://antigravity.google/docs): the official documentation for Antigravity CLI (`agy`) plugins, lifecycle hooks, MCP servers, subagents, skills and rules.
+- [Wire Contract Specification](docs/WIRE_CONTRACT.md): the complete HTTP REST, Streamable HTTP MCP and Antigravity hook stdin/stdout JSON contract that `ov-agy` implements.
 
 ## Maintainers and Contributing
 
 Maintained by [@JamCh01](https://github.com/JamCh01). Issues and Pull Requests are welcome at [JamCh01/agy-openviking](https://github.com/JamCh01/agy-openviking/issues).
 
-Before submitting a Pull Request, run the full verification suite locally:
+Before submitting a Pull Request, run all the checks locally:
 
 ```bash
 cargo fmt --check
@@ -289,4 +391,4 @@ Rust code follows the [Google Rust Style Guide](https://google.github.io/stylegu
 
 Licensed under the [Apache License, Version 2.0](LICENSE).
 
-`agy-openviking` (`ov-agy`) is an independent, clean-room external client that communicates with OpenViking strictly over its documented public HTTP REST (`/health`, `/api/v1/*`) and Streamable HTTP MCP (`/mcp`) protocols without linking or redistributing internal server source code.
+`agy-openviking` (`ov-agy`) is an independent, clean-room external client. It talks to OpenViking only over its documented public HTTP REST (`/health`, `/api/v1/*`) and Streamable HTTP MCP (`/mcp`) protocols, and neither links nor redistributes internal server source code.

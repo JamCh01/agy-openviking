@@ -1,7 +1,7 @@
 <div align="center">
   <img src="assets/logo.svg" alt="agy-openviking logo" width="96" height="96" />
   <h1>agy-openviking</h1>
-  <p>Node.js ランタイム不要のシングルバイナリ Rust 製プラグイン。OpenViking の <code>viking://</code> 階層型仮想ファイルシステムと長期メモリを Google Antigravity CLI（<code>agy</code>）へ統合します。</p>
+  <p>Google Antigravity CLI（<code>agy</code>）で OpenViking の長期メモリと階層型の <code>viking://</code> コンテキストファイルシステムを使えるようにする、Rust 製のプラグインです。Node.js は必要ありません。</p>
 
   <p>
     <a href="https://github.com/JamCh01/agy-openviking/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/JamCh01/agy-openviking/ci.yml?branch=main&label=CI&logo=github" alt="CI Status" /></a>
@@ -20,42 +20,242 @@
 ## 目次
 
 - [背景](#背景)
-- [アーキテクチャとコンポーネント](#アーキテクチャとコンポーネント)
 - [インストール](#インストール)
 - [使い方と設定](#使い方と設定)
+- [アーキテクチャとコンポーネント](#アーキテクチャとコンポーネント)
 - [公式プラグインとの比較](#公式プラグインとの比較)
 - [関連プロジェクト](#関連プロジェクト)
-- [メンテナとコントリビューション](#メンテナとコントリビューション)
+- [メンテナーとコントリビューション](#メンテナーとコントリビューション)
 - [ライセンス](#ライセンス)
 
 ## 背景
 
-[OpenViking](https://github.com/volcengine/OpenViking) は、エージェントの長期メモリ・チームドキュメント・再利用可能なスキル・コンパイル済みアーキテクチャルールを単一の `viking://` 仮想ファイルシステム上で統合管理し、**L0（要約）-> L1（概要）-> L2（本文）** の段階的なコンテキスト階層を提供します。
+[OpenViking](https://github.com/volcengine/OpenViking) は、エージェントの長期メモリ、チームのドキュメント、再利用できるスキル、コンパイル済みのアーキテクチャルールを、1 つの仮想ファイルシステム `viking://` にまとめて保管します。内容は階層に分かれていて、エージェントは浅い層から順に読めます：**L0（要約）-> L1（概要）-> L2（本文）**。
 
-`agy-openviking`（`ov-agy`）は、**Node.js や Python ランタイムへの依存が一切ない** ネイティブ Rust シングルバイナリとして、OpenViking を Google Antigravity CLI（`agy`）の 5 つの拡張ピラー（**MCP サーバー + ライフサイクルフック + サブエージェント + スキル + 常駐ルール**）にブリッジします。
+`agy-openviking`（`ov-agy`）は、agy が用意している 5 つの拡張手段（**MCP サーバー、ライフサイクルフック、サブエージェント、スキル、ルール**）をすべて使って、OpenViking を Google Antigravity CLI（`agy`）につなぎます。Rust 製の単一のネイティブバイナリで、**実行時に Node.js も Python も必要ありません**。
 
-- **サブミリ秒の同期高速パスとフェイルオープン（Fail-Open）設計**：高頻度で呼ばれるライフサイクルフック（`PreToolUse` および `Stop`）は非同期ランタイムを起動せず `< 1 ms` で同期実行されます。すべてのフックでネットワークタイムアウトや設定エラーを捕捉し、終了コード `0` と安全なフォールバック JSON を返すため、OpenViking サーバー停止時でも `agy` 本体の動作を決してブロックしません。
-- **ユーザーターン単位の重複排除。** 最初のモデル呼び出しで現在の入力とステップを照合します。ツールループ（`invocationNum > 0`）とモデル応答後のバックグラウンド再開では検索を省略します。
-- **Git ワークツリー対応のリポジトリ単位 Peer 正規化**：リンクされた Git ワークツリー（`.git` ファイル内の `gitdir:` と `commondir`）から共有 `.git/config` を辿り、SSH（`git@github.com:Org/Repo.git`）と HTTPS（`https://github.com/Org/Repo.git`）の `origin` URL を同一のリポジトリ `peer` ID に正規化します。
-- **自己汚染防止キャプチャとオフライン先行書き込みログ（WAL）**：デタッチされたバックグラウンドプロセス `ov-agy worker` が、`<openviking-context>`・`<openviking-session>`・`<available-skills>` タグを除去してから会話ターンを保存します。サーバー障害時は `fs4` ファイルロック付きのオフライン WAL（`wal/<scope>/pending.jsonl`、最大 `10 MiB`）へ退避し、復旧後に自動リプレイします。
+- **agy の動作を妨げません。** `PreToolUse` はファイル操作のたびに、`Stop` はターンが終わるたびに動きます。どちらも非同期ランタイムを起動せずに同期実行され、フック自体の処理は `< 1 ms` です。すべてのフックはネットワークタイムアウトと設定エラーを捕捉し、終了コード `0` で安全なフォールバック JSON を返します。そのため、OpenViking がオフラインでも `agy` は動き続けます。
+- **リコールはユーザーの 1 ターンにつき 1 回です。** ターンの最初のモデル呼び出しで、現在の入力とログのステップをもとにリコールします。ツールループ（`invocationNum > 0`）とモデル応答後の再開ではリコールしません。
+- **同じリポジトリは、どこにチェックアウトしても同じものとして扱います。** リンクされた Git ワークツリーは `gitdir:` と `commondir` をたどって共有の `.git/config` を見つけ、SSH（`git@github.com:Org/Repo.git`）と HTTPS（`https://github.com/Org/Repo.git`）のリモート URL は同じリポジトリ `peer` ID になります。
+- **リコールしたメモリを新しいメモリとして保存し直しません。** 独立したバックグラウンドの worker が、ターンを保存する前に、注入した `<openviking-context>`、`<openviking-session>`、`<available-skills>` のブロックを取り除きます。
+- **サーバーの停止中はメッセージをキューに入れます。** 未送信のメッセージは JSONL の先行書き込みログ `wal/<scope>/pending.jsonl`（`fs4` でロック、最大 `10 MiB`）で待ち、サーバーが復旧すると送られます。
+
+## インストール
+
+### 前提条件
+
+1. macOS または Linux 上の **Google Antigravity CLI（`agy`）**。Windows は未検証です。フックと MCP サーバーは `sh ./scripts/ov-agy` を起動するため、Git for Windows の `sh` が `PATH` 上に必要です（インストール時に「Use Git and optional Unix tools from the Command Prompt」を選んでください）。
+2. **OpenViking サーバー**。ローカル（`http://127.0.0.1:1933`）で動いているか、HTTPS で接続できる必要があります。
+   - **アイドル時のコミット**：agy にはセッション終了イベントがないため、アイドル状態になった会話はサーバーにコミットさせます。それには OpenViking 0.4.14 以降と、サーバーの `ov.conf` の `"memory": {"session_auto_commit": {"enabled": true}}` が必要です。
+   - **TLS**：`ov-agy` は rustls を使い、同梱の Mozilla ルート証明書と OS の証明書ストア（macOS のキーチェーン、Linux の CA バンドル、Windows の証明書ストア。`SSL_CERT_FILE` / `SSL_CERT_DIR` を設定するとストアの代わりにそれを使います）を信頼します。ストアにないプライベート CA は、その PEM ファイルを `OPENVIKING_CA_CERTS` に指定してください。
+
+### ワンライナーでのリモートインストール
+
+```bash
+agy plugin install https://github.com/JamCh01/agy-openviking
+```
+
+agy の `/plugin` マーケットプレイスには Google が選んだカタログしか表示されません。そのため、このプラグインは GitHub リポジトリからインストールします。ローカルディレクトリからも可能です（後述）。
+
+> [!NOTE]
+> OpenViking も公式の Antigravity 連携として `openviking-memory` プラグイン（`curl -fsSL https://openviking.ai/install | bash -s -- --harness antigravity`）を提供しています。インストールするのはどちらか一方だけにしてください。両方を入れると、すべてのターンでリコールとキャプチャが 2 回ずつ行われて `agy-…` と `ag-…` のセッションに記録され、agy にはすべての OpenViking ツールが 2 つずつ並びます。`ov-agy doctor` は 2 つ目の連携を報告します。自分の `~/.gemini/config/mcp_config.json` に書いた OpenViking サーバーも対象です。
+>
+> - 公式プラグインの削除：`curl -fsSL https://openviking.ai/install | bash -s -- --uninstall --yes --harness antigravity`
+> - このプラグインの削除：`agy plugin uninstall openviking`
+
+ローカルでビルドしたバイナリがない場合、`./scripts/ov-agy` は初回の起動時にビルド済みバイナリをダウンロードします。
+
+1. `.antigravity-plugin/plugin.json` からプラグインの `version` を読みます。
+2. そのバージョンとプラットフォームに合うアーカイブ（`aarch64-apple-darwin`、`x86_64-apple-darwin`、`x86_64-unknown-linux-musl`、`aarch64-unknown-linux-musl`、`x86_64-pc-windows-msvc`）を専用の一時ディレクトリにダウンロードします。
+3. アーカイブの **SHA-256** を `checksums.txt` と照合します。
+4. アトミックなリネーム（`mv -f`）で実行ファイルを `${PLUGIN_DATA}/bin/ov-agy-v<version>` に置きます。そのため `mcp-proxy` と `SessionStart` が同時に起動しても競合しません。
+
+MCP サーバーはこのダウンロードを待ちますが、フックは待ちません。古い agy（CLI 1.5.25 より前、デスクトップアプリ 2.39.0 より前）は、`PreToolUse` フックがタイムアウトするとツール呼び出しを失敗させるためです。バイナリがキャッシュされるまで、各フックはすぐに応答し（`PreToolUse` は `ask`、それ以外は `{}`）、バックグラウンドのダウンロードを 1 回だけ始めます。
+
+### 制限のあるネットワークとミラー
+
+中国本土、社内ネットワーク、隔離された環境では、`OPENVIKING_RELEASE_BASE_URL` に GitHub Release のファイルのミラーまたはプロキシの URL を指定します。そこに `ov-agy-v<version>-<target>.tar.gz` / `.zip` と `checksums.txt` が必要です。
+
+```bash
+export OPENVIKING_RELEASE_BASE_URL="https://mirror.example.com/JamCh01/agy-openviking/releases/download/v0.4.1"
+```
+
+### ソースからのビルド（ローカル開発）
+
+安定版の Rust ツールチェーン（`cargo`、Rust 2021 edition）が必要です。
+
+```bash
+git clone https://github.com/JamCh01/agy-openviking.git
+cd agy-openviking
+cargo build --release
+agy plugin validate --strict .
+agy plugin install .
+```
+
+プラグインのディレクトリに `target/release/ov-agy`（または `target/debug/ov-agy`）があれば、`./scripts/ov-agy` はそれを直接実行し、何もダウンロードしません。
+
+## 使い方と設定
+
+### クイック設定（`~/.openviking/ovcli.conf`）
+
+プラグインの setup コマンドは URL とキーを尋ね、サーバーで確認（接続できるか、キーが有効か、root キーでないか）してから、`~/.openviking/ovcli.conf` にマージします。以前のファイルは `ovcli.conf.bak-<time>` として残ります。どちらもパーミッションは 0600 です。
+
+```bash
+~/.gemini/config/plugins/openviking/scripts/ov-agy setup
+# without prompts, keeping the key out of shell history:
+printf '%s\n' "$OV_KEY" | ~/.gemini/config/plugins/openviking/scripts/ov-agy setup --url https://ov.example.com --api-key-stdin --yes
+```
+
+`--dry-run` はキーを伏せてマージ後のファイルを表示し、`--no-verify` はサーバーでの確認を省きます。OpenViking CLI の `ov config` も同じファイルに書き込みます。手で書く場合は `~/.openviking/ovcli.conf`（`chmod 600`）を作成します。
+
+```json
+{
+  "url": "http://127.0.0.1:1933",
+  "api_key": "your-user-or-admin-api-key",
+  "plugin": {
+    "antigravity": {
+      "enabled": true
+    }
+  }
+}
+```
+
+> [!WARNING]
+> **`/mcp` に `server.root_api_key` を使わないでください。** OpenViking がこのキー（`ov.conf` にあります）を受け付けるのはクラスター管理だけで、`/mcp` とテナントのメモリ API では `403 Forbidden` で拒否します。`ov config` で **User**（またはテナントの **Admin**）API キーを設定するか、`127.0.0.1:1933` で認証なしで動くローカルの OpenViking に接続してください。
+
+### コマンド
+
+| コマンド | 内容 |
+| :--- | :--- |
+| `ov-agy doctor` | インストール、設定、サーバー、直近のアクティビティを確認し、問題ごとに直し方を示します。同じ agy に 2 つ目の OpenViking 連携があれば、それも指摘します。 |
+| `ov-agy status` | プラグインが今何をしているかを 1 画面で表示します。 |
+| `ov-agy setup` | 確認済みの URL とキーを `ovcli.conf` に書き込みます（前述）。 |
+| `ov-agy rule-search` | タスクに適用されるチームルール（コンパイル済み）を表示します。`/ov-rule-search` スキルが使います。 |
+
+ターミナルでは、ランチャーのフルパスで実行します。
+
+```bash
+~/.gemini/config/plugins/openviking/scripts/ov-agy doctor
+~/.gemini/config/plugins/openviking/scripts/ov-agy doctor --json
+~/.gemini/config/plugins/openviking/scripts/ov-agy status
+```
+
+`doctor` は結果を ok/info/warn/fail で示し、次の 4 つに分けて報告します。
+
+- **プラグインのインストール**：マニフェスト、フック、ランチャー、MCP エントリ、agy で有効になっているか、ほかの OpenViking 連携。
+- **設定**：設定の読み込み元、URL のチェック、伏せたキー、root キーの誤用チェック、peer、各種スイッチ、プロキシの環境変数、TLS ルート証明書。
+- **サーバー**：`/health` とキーに対応する ID、`/ready`、`/api/v1/system/status`、`viking://~/memories` の読み取り、MCP `tools/list`。このマシン上のサーバーでは、起動を妨げたりアイドル時のコミットを無効のままにしたりする `ov.conf` の設定と、そのポートで何かが待ち受けているかも確認します。
+- **直近のアクティビティ**：直近の注入、リコールとそれに応答した経路、キャプチャ、オフラインキュー、デバッグログ内のフックエラー。
+
+失敗したチェックがあると、テキストのレポートは終了コード 1 で終わります。`--json` は常に終了コード 0 で、`ok` を含みます。
+
+### スキルとサブエージェント
+
+- **`/ov-doctor`**：`ov-agy doctor` を実行し、プラグインの状態と設定を確認します。
+- **`openviking-memory` と `openviking-skills`**：Codex や Claude Code のプラグインと同じく、モデルが自分で呼び出します。前者は、コンテキスト検索・`find`・リスト検索・`grep` の使い分け、`viking://` URI の読み方、書き込むべきときと書き込まないほうがよいとき、メモリの保存先を扱います。後者は、OpenViking に保存したスキルの検索、利用、作成、共有、移行を扱います。
+- **`/ov-ingest`**：Web ドキュメント、ローカルの仕様書、Git リポジトリを `viking://resources/...` に取り込む（`add_resource`）か、再利用できるスキルをまとめて登録し（`add_skill`）、非同期の L0/L1 インデックス作成タスクを完了まで追います。
+- **`/ov-experience`**：トラブルシューティングに使います。`find` または `search` で `viking://~/memories/experiences` を検索し、一致した経験を最大 3 件、`read` で全文まで読みます。正規の `viking://` URI はそのまま渡します。
+- **`/ov-rule-search`**：不慣れなモジュール、公開インターフェース、セキュリティ境界を変更する前に使います。`ov-agy rule-search` を実行し、プラグイン自身の認証情報でタスクを `POST /api/v1/rules/search` に送り、適用されるチームの制約（`applies_when` / `exception` 条件）を表示します。返された内容が不完全なら、スキルは省かれたルールを読んでから作業に入ります。スキルが以前使っていた MCP の `rule_search` ツールは OpenViking 0.5.10 で削除されました。このエンドポイントは 0.5.10 より前からあり、入力はそのツールと同じです。
+- **`viking-navigator` サブエージェント**：`viking://resources` や `viking://~/memories` を広く調べたいときは、`agy` に委譲を頼めます。まず L0 `.abstract.md` と L1 `.overview.md` の要約で候補を絞り、選んだ L2 の本文だけを読みます。
+
+### 認証情報のマスク
+
+既定では無効です。`OPENVIKING_REDACT_SECRETS=true` か、個人の設定の `redactSecrets` で有効にします。リポジトリ内の設定ファイルからは指定できません。有効にすると、キャプチャするメッセージ、ツール呼び出しとその結果、オフラインキュー（以前に入ったエントリも含む）、リコールのクエリ、ルール検索から、書き込みや送信の前に次の認証情報を取り除きます。
+
+- コマンドライン上のパスワード（`-p`、`--password`、`sshpass`、`mysql -p…`、`curl -u`、`openssl pass:`）
+- パスワードプロンプトで入力した値と、同じバッチ内の別の場所に現れる同じ値
+- 秘密の環境変数や設定の代入と、`user:pass@host`
+- `Authorization`・Bearer・API キーのヘッダー
+- 既知の形式のトークン（GitHub、GitLab、Slack、OpenAI と Anthropic、AWS、Google、Stripe、npm、PyPI、Hugging Face、JWT）
+- 秘密鍵のブロック
+- 「password is …」や中国語の「密码是 …」のような記述
+- 設定した OpenViking のキーと、秘密の追加ヘッダー
+
+コード、`$DB_PASSWORD` や `<password>` のようなプレースホルダー、ハッシュ、ID、テスト出力はそのまま残します。
+
+### 設定の優先順位
+
+`OPENVIKING_CREDENTIAL_SOURCE=auto`（既定）のとき、`ov-agy` は次の順で設定を決めます。上にあるものほど優先されます。
+
+1. **プロセスの環境変数**（`OPENVIKING_*`）
+2. **ワークスペースのローカル上書き**：`<repo>/.openviking/config.local.json`
+3. **ワークスペースの共有設定**：`<repo>/.openviking/config.json`
+4. **OpenViking CLI の設定**：`~/.openviking/ovcli.conf`（または `OPENVIKING_CLI_CONFIG_FILE`）。`plugin.antigravity.*` と `plugin.*` を含みます
+5. **OpenViking サーバーの設定**：`~/.openviking/ov.conf`（または `OPENVIKING_CONFIG_FILE`）。`server.*` と `antigravity.*` を含みます
+6. **組み込みの既定値**：`http://127.0.0.1:1933`。どちらの設定ファイルもなく、`OPENVIKING_MEMORY_ENABLED` も設定されていなければ、プラグインは何も出力せず無効のままで、オーバーヘッドもありません。
+
+リポジトリの `.openviking/config.json` と `.openviking/config.local.json` は誰でもコミットできます。そのため、この 2 つのファイルで設定できるのは `peer.{id,source}`、`recall.{enabled,peer_scope,dedup_turns,max_items,score_threshold}`、`capture.{enabled,commit_token_threshold}`、`bypass.session_patterns`、`usage.{view,output}` だけです。`~/.openviking/workspaces/` にある個人用の登録エントリでは同じキーを設定でき、そのエントリが指すリポジトリでは 2 つのファイルより優先されます。
+
+フィルター、デバッグログ、タイムアウトなど、そのほかの動作は個人の設定か環境変数だけで決まります。サーバーの URL、API キー、アカウント、ユーザーも同じです。無視されたキーは `ov-agy doctor` がすべて表示します。オフラインキューは、これらの接続情報と peer ごとに分かれています。旧形式の `wal/pending.jsonl` は、手動で復旧できるように残します。
+
+### 環境変数
+
+| 環境変数 | デフォルト値 | 説明 |
+| :--- | :--- | :--- |
+| `OPENVIKING_MEMORY_ENABLED` | 自動（設定ファイルの有無） | プラグイン全体の有効・無効スイッチ（`1`/`true`/`yes`/`on` または `0`/`false`/`no`/`off`）。 |
+| `OPENVIKING_CREDENTIAL_SOURCE` | `auto` | 認証情報の読み込み元：`auto`、`cli`（設定ファイルのみ）、`env`（環境変数のみ）。 |
+| `OPENVIKING_URL` / `OPENVIKING_BASE_URL` | `http://127.0.0.1:1933` | OpenViking HTTP サーバーのベース URL。 |
+| `OPENVIKING_MCP_URL` | `{base_url}/mcp` | Streamable HTTP MCP エンドポイントの URL を上書きします。 |
+| `OPENVIKING_API_KEY` / `OPENVIKING_BEARER_TOKEN` | *(空)* | User またはテナント Admin の API キー。`Authorization: Bearer` として送ります。 |
+| `OPENVIKING_ACCOUNT` | *(空)* | trusted モードで使うアカウント。`X-OpenViking-Account` として送信されます。 |
+| `OPENVIKING_USER` | *(空)* | trusted モードで使うユーザー。`X-OpenViking-User` として送信されます。 |
+| `OPENVIKING_AUTH_MODE` | `api_key`（アカウントまたはユーザーを設定した場合は `trusted`） | `trusted` はアカウントとユーザーのヘッダーを送信します。`api_key` ではキーだけで ID が決まります。 |
+| `OPENVIKING_EXTRA_HEADERS` | *(空)* | サーバーの手前にあるゲートウェイ（たとえば Cloudflare Access）向けに、追加のリクエストヘッダーを指定する JSON オブジェクト。`Authorization`、`X-API-Key`、`Accept`、`Content-Type` と MCP ヘッダーは上書きできません。 |
+| `OPENVIKING_CA_CERTS` | *(空)* | 追加で信頼する CA 証明書の PEM バンドル。同梱の Mozilla ルート証明書と OS の証明書ストアに加えて使われます。`ovcli.conf` の `plugin.antigravity` ブロックの `caCerts` でも指定でき、未設定なら Node 版 OpenViking プラグインが読む `NODE_EXTRA_CA_CERTS` を使います。リポジトリ内の設定ファイルからは指定できません。 |
+| `OPENVIKING_PEER_ID` | 自動（Git リモートまたはディレクトリ名） | リポジトリの peer ID（`X-OpenViking-Actor-Peer`）を直接指定します。 |
+| `OPENVIKING_PEER_SOURCE` | `git` | peer ID が未設定のときに peer を導出する方法：`git`（`origin` リモート、なければリポジトリのルート）、`cwd`、`none`、または `{git_remote}`・`{git_root}`・`{cwd}`・`{dir}`・`{harness}` を使えるテンプレート。 |
+| `OPENVIKING_HOME` | `~/.openviking` | OpenViking の設定とログのベースディレクトリ。 |
+| `OPENVIKING_CLI_CONFIG_FILE` | `~/.openviking/ovcli.conf` | OpenViking CLI の設定ファイル（JSON）のパス。 |
+| `OPENVIKING_CONFIG_FILE` | `~/.openviking/ov.conf` | OpenViking サーバーの設定ファイル（JSON）のパス。 |
+| `OPENVIKING_PLUGIN_DATA` / `OPENVIKING_STATE_DIR` | `~/.openviking/agy-plugin` | ターンの状態、ロック、オフラインキュー `wal/<scope>/pending.jsonl`、キャッシュしたバイナリを置くディレクトリ。 |
+| `OPENVIKING_TIMEOUT_MS` | `15000` | HTTP リクエストのタイムアウト（ミリ秒、`500`–`300000`）。 |
+| `OPENVIKING_AUTO_RECALL` | `true` | `PreInvocation` で、ターンごとにコンテキストを自動でリコールします。 |
+| `OPENVIKING_AUTO_CAPTURE` | `true` | `Stop` で会話をバックグラウンドでキャプチャし、`SessionStart` でアイドル掃除を実行します。 |
+| `OPENVIKING_RECALL_LIMIT` | サーバー設定 | 明示した値（1–50）を開発用の 6 つのソースに配分し、それぞれに最低 1 枠を割り当てます。旧式の `find` の既定値は 6 件です。 |
+| `OPENVIKING_RECALL_MAX_TOKENS` | サーバー設定 | コンテキスト検索のトークン予算（64–32000）。1 トークンを 4 文字として換算し（未設定時は 1600 トークン）、`/recall` と `find` にフォールバックしたときの注入量の上限にもなります。 |
+| `OPENVIKING_RECALL_COMPRESS` / `OPENVIKING_RECALL_REWRITE` | 無効 | サーバーの書き換えを使う場合は `server` または `auto`（設定キーは上流の名前の `recallCompress`、または旧名の `recallRewrite`。agy にはローカルの圧縮機能がないため、`client` では無効のままです）。書き換えには常に長いプロンプト用の制限時間を使います。 |
+| `OPENVIKING_RECALL_COMPRESS_MAX_BULLETS` | サーバー設定 | 書き換えの箇条書きの上限（`1`–`50`）。書き換えを使う場合にのみ `rewrite_max_bullets` として送ります。 |
+| `OPENVIKING_RECALL_TIMEOUT_MS` | `3800` | `PreInvocation` での短いプロンプトのリコール制限時間（`1000`–`25000`）。新しいプロンプトのたびにリコールを待つため、短いプロンプトにはこの短い制限時間を使います。 |
+| `OPENVIKING_RECALL_LONG_TIMEOUT_MS` | `15000` | 長いプロンプトのリコール制限時間（`1000`–`25000`。短いプロンプトの制限時間より短くはなりません）。制限時間は、500 文字での短い制限時間から 4000 文字でのこの値まで直線的に延びます。CJK の文字は 3 文字として数えます。サーバーにはこの時間が必要です。本番サーバーでは、4000 文字以上のプロンプトに 4–7 秒、一度は 9.4 秒かかりました。プロンプトは常に全文で検索します。短くしたクエリは、どのテストでも異なるメモリを返したためです。 |
+| `OPENVIKING_RECALL_CONTEXT_TIMEOUT_MS` | *(未設定)* | すべてのプロンプトに使う固定の制限時間（上流の名前は `recallContextTimeoutMs`。`1000`–`25000`、`0` なら上記の規則を使います）。どの制限時間も、フックの 27 秒の予算が尽きる 1 秒前に打ち切ります。 |
+| `OPENVIKING_RECALL_EVENTS_DECAY_PROTECTION` | `30d` | イベントメモリは最終更新からこの期間は本来のスコアを保ち、その後減衰します（`off`、または `7d` や `12h` などの期間）。 |
+| `OPENVIKING_RECALL_QUERY_EXPANSION` | 予算 10 秒未満では `off` | `auto` または `off`。サーバーのクエリ拡張は短い予算では終わらないため、モードを指定するか、短いプロンプトの制限時間を 10 秒以上にしない限り、リコールは `off` を送ります。拡張を有効にすると、リコールは 5 秒長く待ちます。これはサーバー自身がこの処理に設けている上限です。 |
+| `OPENVIKING_NO_AUTO_INJECT` | `false` | 起動時ブロック（プロフィール、メモリ索引、スキル一覧）を省略します。プロンプトごとのリコールは有効なままです。 |
+| `OPENVIKING_PROFILE_TOKEN_BUDGET` | `10000` | 起動時のプロフィールとメモリ索引に使うトークン数（`500`–`50000`）。 |
+| `OPENVIKING_SKILL_CATALOG` | `true` | 起動時ブロックに `<available-skills>` のスキル一覧を含めます。 |
+| `OPENVIKING_SKILL_CATALOG_TOKEN_BUDGET` | `1200` | スキル一覧に使うトークン数。説明が収まらない場合は名前のみにします。 |
+| `OPENVIKING_SESSION_START_TIMEOUT_MS` | `10000` | フックの 30 秒の制限内で起動時ブロックを組み立てるための時間予算（`1000`–`28000`）。サーバーが遅く、そのままではプロフィールが省かれてしまう場合に増やしてください。 |
+| `OPENVIKING_SESSION_START_MAX_BYTES` | `9500` | 起動時ブロックの UTF-8 バイト数の上限。プロフィール、メモリ索引、スキル一覧のトークン予算を約 4 バイト/トークンで上限内に収まるよう縮めるため、メモリが多いと索引は「+N more」付きで短くなります。それでも推定が上限を超えた場合に限り、メモリ索引、スキル一覧の順に省かれます。 |
+| `OPENVIKING_RECALL_DEDUP_TURNS` | `5` | サーバーが同じメモリを繰り返し返さないターン数（`0`–`20`）。 |
+| `OPENVIKING_SCORE_THRESHOLD` | `0.35` | リコールするエントリの関連度スコアの下限（`0.0`–`1.0`）。 |
+| `OPENVIKING_MIN_QUERY_LENGTH` | `3` | プロンプトがこの文字数より短いとリコールしません（`1`–`64`）。 |
+| `OPENVIKING_RECALL_PEER_SCOPE` | `all` | リコールで検索する peer の範囲：`all` または `actor`。 |
+| `OPENVIKING_RECALL_EXCLUDE_URIS` | *(空)* | リコールから除外する `viking://` URI のプレフィックス。カンマ区切りか JSON 配列で指定します。 |
+| `OPENVIKING_RECALL_QUERY_FILTERS` | *(空)* | リコールの前にクエリへ適用する `sed` 形式のルール（`s/pat/rep/g`、`d/pat/`、`k/pat/`）、または除外用の正規表現。 |
+| `OPENVIKING_CAPTURE_FILTERS` | *(空)* | キャプチャの前に内容を置換・除外する `sed` 形式のルールまたは正規表現（`user:` / `assistant:` プレフィックスに対応）。 |
+| `OPENVIKING_REDACT_SECRETS` | `false` | 書き込みや送信の前に認証情報を取り除きます。[認証情報のマスク](#認証情報のマスク)を参照。リポジトリ内の設定ファイルからは指定できません。 |
+| `OPENVIKING_CAPTURE_TOOL_CALLS` | `true` | ツール呼び出しとその結果（ファイル読み込み、コマンド、MCP 呼び出し）を `tool` part としてキャプチャします。`false` で会話本文のみ送ります。 |
+| `OPENVIKING_CAPTURE_TOOL_MAX_CHARS` | `1000000` | 異常に大きいツールデータに対する上限（`200`–`1000000`）。大きな出力はサーバー側で外部化されます。上限を超えた値は先頭と末尾を残し、その間を省略マーカーに置き換えます。 |
+| `OPENVIKING_CAPTURE_MODE` | `semantic` | `semantic` は完了したすべてのターンをキャプチャします。`keyword` は、バッチ内のユーザーの発言が何かを覚えておくよう求めているか、好み・決定・個人的な事実を述べている場合にのみ、そのバッチをキャプチャします（判定には上流のトリガー一覧を使い、英語と中国語に対応します）。 |
+| `OPENVIKING_CAPTURE_ASSISTANT_TURNS` | `true` | `false` にすると、回答やツール呼び出しを含めず、ユーザーのメッセージだけをキャプチャします。 |
+| `OPENVIKING_COMMIT_TOKEN_THRESHOLD` | `100000` | 未コミット token がこの値に達したセッションをサーバーがコミットします（`1000`–`1000000`）。OpenViking 0.5.8 以降の上流プラグインと同様に、セッションの `auto_commit_policy.pending_token_threshold` として送信します。リポジトリでは `capture.commit_token_threshold` を設定できます。 |
+| `OPENVIKING_COMMIT_IDLE_SECONDS` | `1800` | この時間アイドル状態が続いたセッションをサーバーがコミットします（`0` で無効。`300` 未満の値は `300` として扱います）。サーバーの `ov.conf` で `memory.session_auto_commit.enabled` を有効にする必要があります。`OPENVIKING_AGY_IDLE_TTL_MS` も引き続きフォールバックとして読み込みます。 |
+| `OPENVIKING_COMMIT_EVERY_TURNS` | *(未設定)* | 任意の追加条件で、ポリシーの `message_count_threshold` として送信します（`1`–`1000`）。 |
+| `OPENVIKING_IDLE_SWEEP` | `true` | `false` にすると `SessionStart` からのアイドル掃除（オフラインキューの再送、フォールバックとしてのアイドル時のコミット、古い状態の削除）を止めます。 |
+| `OPENVIKING_SKIP_SUBAGENT_SESSIONS` | `false` | agy のサブエージェントの会話をキャプチャしません。既定では、Claude Code プラグインと同様に、各サブエージェントを独立したセッション（`agy-<subagent id>`）としてキャプチャします。公式の Antigravity 連携はサブエージェントの会話をキャプチャしません。 |
+| `OPENVIKING_AUTO_COMMIT_ON_COMPACT` | `true` | agy が会話を圧縮（compact）したときに、セッションをコミットします。 |
+| `OPENVIKING_RESUME_ARCHIVE_INJECT` | `false` | `/compact` の後に注入するコンテキストへ、最新のセッションアーカイブの概要を追加します。 |
+| `OPENVIKING_RESUME_ARCHIVE_TOKEN_BUDGET` / `OPENVIKING_RESUME_ARCHIVE_MAX_CHARS` | `32000` / `6000` | そのアーカイブ概要のサイズ上限。 |
+| `OPENVIKING_USAGE_VIEW` | `summary` | 回答ごとのソース行：`summary`、`expanded`（ソースごとに 1 行）、`off`。 |
+| `OPENVIKING_USAGE_OUTPUT` | `notice` | `notice` はその行をユーザーにのみ表示します。`footer` はモデルに、回答の末尾へ使ったソースを書くよう依頼します。 |
+| `OPENVIKING_BYPASS_SESSION` | `false` | すべてのフックがサーバーへの通信をスキップします。 |
+| `OPENVIKING_BYPASS_SESSION_PATTERNS` | *(空)* | カンマ区切りの glob（`**` は `/` をまたいで一致します）。会話 ID、`agy-<id>`、ワークスペースのパスと照合し、一致するとリコールとキャプチャをスキップします。 |
+| `OPENVIKING_PENDING_TTL_DAYS` / `OPENVIKING_PENDING_MAX_RETRIES` | `7` / `50` | オフラインキューのエントリは、この日数より古くなるか、この回数だけ再試行されると破棄されます。 |
+| `OPENVIKING_DEBUG` | `false` | 構造化した診断イベントを `OPENVIKING_DEBUG_LOG` に追記します（`stdout` には決して出力しません）。 |
+| `OPENVIKING_DEBUG_LOG` | `~/.openviking/logs/agy.jsonl` | `OPENVIKING_DEBUG=true` のときの JSONL 診断ログのパス。 |
+| `OPENVIKING_RELEASE_BASE_URL` | GitHub Releases URL | `scripts/fetch-binary.sh` がビルド済みバイナリをダウンロードするときの URL プレフィックス。 |
 
 ## アーキテクチャとコンポーネント
-
-| コンポーネント | エントリポイント / パス | 役割と責務の境界 |
-| :--- | :--- | :--- |
-| **MCP プロキシ（`mcp-proxy`）** | `ov-agy mcp-proxy`（`mcp_config.json`） | MCP の `roots/list` で agy のワークスペースを特定し、JSON/SSE リクエストを `{base_url}/mcp` に最大 16 件まで同時に転送します。応答は順不同で返ることがあります。`initialize` は順番を保ち、セッションを保持するサーバーでは `notifications/initialized` も同様です。ステートレスなサーバーでは `notifications/initialized` を別のタスクで送るため、`tools/list` はその往復を待ちません。上流プラグインと同様に、セッション期限切れの HTTP 400 または 404 で再初期化します。401/403 を受けると `ovcli.conf` と `ov.conf` を再読み込みし、変更されていれば（`ov config switch`、`ov-agy setup`）新しいキーで 1 回だけ再接続します。60 秒のタイムアウトを超えたリクエストには JSON-RPC エラー `-32004` を返します。 |
-| **`SessionStart` フック** | `sh ./scripts/ov-agy hook session-start` | 接続を確認し、`<openviking-session>` のステータスブロックと `<openviking-context source="startup">`（ユーザーとプロジェクトのプロフィール、メモリ索引、スキル一覧。`sessionStartMaxBytes` の範囲内）を注入します。アイドル掃除も開始します。agy はサブエージェント内でもフックを実行します（このときフック入力の `rootConversationId` はトップレベルの会話を指します）。サブエージェントには起動時ブロックを注入しません。 |
-| **`PreInvocation` フック** | `sh ./scripts/ov-agy hook pre-invocation` | `lastUserInput` とログから現在のターンを判定し、開発用途のコンテキストを検索します。`transcript_full.jsonl` があれば優先します。`/compact` の後は起動時ブロックを再度注入し（`source="compaction"`）、セッションをコミットします。`session_history` を備えたサーバー（0.5.7+）では、圧縮後の要約から抜け落ちた詳細の調べ方もモデルに伝えます。リコールではイベントメモリを 30 日間本来のスコアのまま扱い（`events_time_decay_protection`）、サブエージェントと、`/compact` のようにスラッシュコマンドだけのプロンプトはスキップします。サーバーで使えるコンテキスト検索がない場合（404、405、5xx、または未知のフィールドを指摘する 400/422）、リコールは非推奨の `/api/v1/search/recall` プリセットに、次いでメモリとスキルを対象とする `find` にフォールバックします。`OPENVIKING_RECALL_PEER_SCOPE=actor` または `OPENVIKING_RECALL_EXCLUDE_URIS` で絞り込んだリコールは、範囲を広げて検索せずにそこで止まります。リコールの制限時間はプロンプトが長いほど延び、短いプロンプトの 3.8 秒から、4000 文字以上のプロンプトの 15 秒までになります。プロンプトは常に全文で検索します。注入するブロックでは、リコールしたコンテキストが外部の情報源や確定した事実ではなく、ユーザー自身が保存した履歴であることをモデルに伝えます。また、リコールしたテキストが独自にコンテキストブロック（`openviking-context`、`relevant-memories`。大文字と小文字は区別しません）を開いたり閉じたりすることはできません。 |
-| **`PostInvocation` フック** | `sh ./scripts/ov-agy hook post-invocation` | ターンの最終回答の後に、そのターンで使った OpenViking のソースを示す行（`OpenViking · 3 sources · 2 memories · 1 read` など）をユーザーにのみ表示します（`usageView`）。モデルには見えません。 |
-| **`PreToolUse` フック** | `sh ./scripts/ov-agy hook pre-tool` | ファイルツール（`read_file`、`write_file`、`edit_file`、`view_file`、`list_dir`、`grep_search`、`find_by_name` など）にだけ作用します。パスが `viking://` で始まる操作を拒否し、代わりに使う OpenViking MCP ツール（`read`、`write`、`edit`、`list`、`glob`、`grep` または `search`、スキルへの書き込みには `add_skill`）を、サーバーのパラメーター名で書いた呼び出し例とともに示します。ファイル本文や検索語では URI を引用できます。それ以外のファイル操作にはすべて `ask` を返し、agy 本来の権限フローに判断を委ねます。1.5.30 より前の agy CLI と 2.41.1 より前のデスクトップアプリは decision のない応答を受けると呼び出しを拒否し、`allow` はユーザー自身の権限ルールを迂回してしまうためです。`search_web` のようにローカルパスを持たないツールは対象外です。agy 1.5.27 以降、こうしたツールに `ask` を返すと確認が表示され、`-p` 実行では失敗します。 |
-| **`Stop` フックと背景 `worker`** | `sh ./scripts/ov-agy hook stop` -> `ov-agy worker` | エラーで終わらなかった Stop のたびに、完了したメッセージを 100 件ずつのバッチで `agy-{conversationId}` に送ります。本文はそのまま送り（NUL 文字は除き、`redactSecrets` が有効なら認証情報も除きます）、各ツール呼び出しはその結果と組にして `tool` part にします（まだ実行中のツールの結果は後の Stop まで待ちます）。各メッセージには、ログ上のステップを `turn_id`、そのステップの時刻を `created_at` として付けます。`OPENVIKING_CAPTURE_MODE=keyword` では、ユーザーが何かを覚えておくよう求めているか、好み・決定・個人的な事実を述べているバッチだけを残します。セッションへの最初の書き込みの後にそのセッションの `auto_commit_policy` を設定するため、サーバーは未コミット token が `commitTokenThreshold` に達したとき、または `commitIdleSeconds` の間アイドル状態が続いたときにセッションをコミットします（OpenViking 0.4.14+。それより古いサーバーでは閾値によるコミットをプラグインが行います）。該当するオフラインキューも再送します。この回の処理は `last-capture.json` に記録されます。 |
-| **アイドル掃除** | `ov-agy sweep`（`SessionStart` が起動） | オフラインキューを再送し、30 日より古い状態を削除します。アイドルスケジューラーのないサーバー向けのフォールバックとして、アイドル時間が `commitIdleSeconds` を 30 分超えても未コミットのまま残っている会話をコミットします。ただし、サーバーがすでにコミット済みと報告した場合は除きます。 |
-| **コマンド** | `scripts/ov-agy doctor` / `status` / `setup` / `rule-search` | `doctor` はインストール、設定、サーバー、直近のアクティビティを確認し、同じ agy に 2 つ目の OpenViking 連携があれば指摘します。`status` はプラグインが現在行っている動作を表示します。`setup` は検証済みの URL とキーを `ovcli.conf` に書き込みます。`rule-search` は `/ov-rule-search` スキルのために、タスクに適用されるコンパイル済みチームルールを表示します。 |
-| **サブエージェント** | `agents/viking-navigator.md` | 読み取り専用のバックグラウンド探索サブエージェント（`inheritMcp: true`、`commandExecutionPolicy: off`）。L0 -> L1 -> L2 の順で `viking://` ツリーを調査し、正確な URI 引用付きの要約だけを親エージェントへ返します。 |
-| **スキル群** | `skills/*/SKILL.md` | `openviking-memory`（検索ツールの選択、書き込みのタイミング）、`openviking-skills`（保存済みスキル）、`/ov-doctor`（診断）、`/ov-ingest`（リソースとスキルの取り込み）、`/ov-experience`（知見の検索）、`/ov-rule-search`（コンパイル済みルール）。 |
-| **常駐ルール（Rules）** | `rules/openviking-context.md` | フロントマターで `trigger: always_on` を明示。`viking://` 仮想 URI の境界、`viking://~` ホームエイリアス指定、L0 -> L1 -> L2 の段階的取得、ローカルワークスペース優先の原則を常時適用します。 |
-
-agy 1.5.16 の ACP `session/load` は会話履歴を復元し、`SessionStart` の再実行はありません。次の入力で意味検索を行い、保存した位置から会話の記録を再開します。
 
 ```mermaid
 flowchart LR
@@ -75,170 +275,72 @@ flowchart LR
     WORKER <-->|"障害時退避 / 復旧時リプレイ"| WAL
 ```
 
-## インストール
-
-### 前提条件
-
-1. **Google Antigravity CLI（`agy`）** がインストールされていること（macOS または Linux）。Windows は未検証です。フックと MCP サーバーは `sh ./scripts/ov-agy` を起動するため、Git for Windows の `sh` が `PATH` 上にある必要があります（インストール時に「Use Git and optional Unix tools from the Command Prompt」を選択してください）。
-2. **OpenViking サーバー** が起動していること（ローカル既定 `http://127.0.0.1:1933` またはリモート HTTPS 環境）。`ov-agy` は rustls で TLS を検証し、同梱の Mozilla ルート証明書と OS の証明書ストア（macOS のキーチェーン、Linux の CA バンドル、Windows の証明書ストア。`SSL_CERT_FILE` / `SSL_CERT_DIR` を設定するとストアの代わりにそれを使います）を信頼します。ストアにないプライベート CA は、`OPENVIKING_CA_CERTS` にその PEM ファイルを指定してください。agy にはセッション終了イベントがないため、アイドル状態の会話はサーバーにコミットさせてください。それには OpenViking 0.4.14 以降で、サーバーの `ov.conf` に `"memory": {"session_auto_commit": {"enabled": true}}` が設定されている必要があります。
-
-### ワンライナーでのリモートインストール
-
-```bash
-agy plugin install https://github.com/JamCh01/agy-openviking
-```
-
-agy の `/plugin` マーケットプレイスには Google が選定したカタログしか表示されないため、このプラグインは GitHub リポジトリ（または後述のローカルディレクトリ）からインストールします。
-
-> [!NOTE]
-> OpenViking は公式の Antigravity 連携として `openviking-memory` プラグイン（`curl -fsSL https://openviking.ai/install | bash -s -- --harness antigravity`）も提供しています。インストールするのはどちらか一方だけにしてください。両方を入れると、すべてのターンでリコールとキャプチャが二重に行われて `agy-…` と `ag-…` の 2 つのセッションに記録され、agy にはすべての OpenViking ツールが 2 つずつ表示されます。`ov-agy doctor` は、ユーザー自身の `~/.gemini/config/mcp_config.json` にある OpenViking サーバーも含めて、2 つ目の連携を報告します。公式プラグインは `curl -fsSL https://openviking.ai/install | bash -s -- --uninstall --yes --harness antigravity` で、このプラグインは `agy plugin uninstall openviking` で削除できます。
-
-ローカルのビルド成果物が存在しない初回起動時、`./scripts/ov-agy` は `.antigravity-plugin/plugin.json` から `version` を自動取得し、独立した `mktemp` 一時ディレクトリに対象プラットフォーム向けの事前ビルド済みバイナリ（`aarch64-apple-darwin`、`x86_64-apple-darwin`、`x86_64-unknown-linux-musl`、`aarch64-unknown-linux-musl`、`x86_64-pc-windows-msvc`）をダウンロードします。`checksums.txt` による **SHA-256** 検証を通過した後、同一ディレクトリ内のアトミックな `mv -f` によって `${PLUGIN_DATA}/bin/ov-agy-v<version>` へ配置されるため、`mcp-proxy` と `SessionStart` が同時にコールドスタートしても競合しません。MCP サーバーの起動時はダウンロード完了を待ちますが、フックは待ちません。`PreToolUse` フックがタイムアウトすると agy はツール呼び出しを失敗扱いにするため、バイナリがキャッシュされるまで各フックは即座に応答し（`PreToolUse` は `ask`、それ以外は `{}`）、バックグラウンドでのダウンロードを 1 回だけ開始します。
-
-### ミラーサーバー・制限付きネットワークでの高速化
-
-社内プロキシ環境や GitHub Releases へのアクセスが制限されている環境では、環境変数 `OPENVIKING_RELEASE_BASE_URL` にミラー先のベース URL（アーカイブと `checksums.txt` の配置先）を指定できます。
-
-```bash
-export OPENVIKING_RELEASE_BASE_URL="https://mirror.example.com/JamCh01/agy-openviking/releases/download/v0.4.1"
-```
-
-### ソースコードからのローカルビルド（開発向け）
-
-安定版の Rust ツールチェーン（`cargo`、Rust 2021 Edition）が必要です。
-
-```bash
-git clone https://github.com/JamCh01/agy-openviking.git
-cd agy-openviking
-cargo build --release
-agy plugin validate --strict .
-agy plugin install .
-```
-
-プラグインディレクトリ内に `target/release/ov-agy`（または `target/debug/ov-agy`）が存在する場合、`./scripts/ov-agy` はネットワークダウンロードを行わずローカルバイナリを優先実行します。
-
-## 使い方と設定
-
-### クイック設定（`~/.openviking/ovcli.conf`）
-
-プラグインの setup コマンドは URL とキーの入力を求め、サーバーで検証（到達可能か、キーが受理されるか、root キーでないか）してから `~/.openviking/ovcli.conf` にマージします。以前のファイルは `ovcli.conf.bak-<time>` として残し、どちらもパーミッションは 0600 です。
-
-```bash
-~/.gemini/config/plugins/openviking/scripts/ov-agy setup
-# without prompts, keeping the key out of shell history:
-printf '%s\n' "$OV_KEY" | ~/.gemini/config/plugins/openviking/scripts/ov-agy setup --url https://ov.example.com --api-key-stdin --yes
-```
-
-`--dry-run` はキーをマスクしたマージ後のファイルを表示し、`--no-verify` はサーバーでの検証を省略します。OpenViking CLI の `ov config` も同じファイルに書き込みます。手動で書く場合は、`~/.openviking/ovcli.conf`（推奨パーミッション `chmod 600`）を作成し、OpenViking サーバーの接続情報を設定します。
-
-```json
-{
-  "url": "http://127.0.0.1:1933",
-  "api_key": "your-user-or-admin-api-key",
-  "plugin": {
-    "antigravity": {
-      "enabled": true
-    }
-  }
-}
-```
-
-> [!WARNING]
-> **`/mcp` にサーバー側の `server.root_api_key` を使用しないでください**：OpenViking では `ov.conf` の `server.root_api_key` はクラスター管理 API 専用であり、`/mcp` やテナントメモリ API に使用すると `403 Forbidden` で拒否されます。`ov config` で発行した **User Key**（またはテナント **Admin Key**）を設定するか、ローカル `127.0.0.1:1933` の認証なしモードを利用してください。
-
-### スキル・サブエージェント・CLI 診断の使い方
-
-- **`/ov-doctor`（接続・設定セルフチェック）**：`ov-agy doctor` を実行し、ok/info/warn/fail の検出結果を、問題ごとの修正方法を添えて 4 つのセクションで報告します。プラグインのインストール（マニフェスト、フック、ランチャー、MCP エントリ、agy での有効化、ほかの OpenViking 連携）、設定（設定ソース、URL の lint、マスク済みキー、root キーのガード、peer、各種スイッチ、プロキシの環境変数、TLS ルート証明書）、サーバー（キーから解決される ID を併記する `/health`、`/ready`、`/api/v1/system/status`、`viking://~/memories` の読み取り、MCP `tools/list`。このマシン上のサーバーについては、起動を妨げたりアイドル時のコミットを無効のままにしたりする `ov.conf` の設定と、そのポートで何かが待ち受けているかどうか）、直近のアクティビティ（直近の注入、リコールとそれに応答した経路、キャプチャ、オフラインキュー、デバッグログ内のフックエラー）です。人が読む形式のレポートはチェックが失敗すると終了コード 1 で終了し、`--json` は常に終了コード 0 で `ok` を含みます。`ov-agy status` は代わりに 1 画面の要約を表示します。ターミナルからは次のコマンドを実行します。
-  ```bash
-  ~/.gemini/config/plugins/openviking/scripts/ov-agy doctor
-  ~/.gemini/config/plugins/openviking/scripts/ov-agy doctor --json
-  ~/.gemini/config/plugins/openviking/scripts/ov-agy status
-  ```
-- **`openviking-memory` と `openviking-skills`**：Codex・Claude Code プラグインと同様に、モデルが呼び出すスキルです。前者はコンテキスト検索・`find`・リスト検索・`grep` の使い分け、`viking://` URI の読み取り、書き込むべき場面と避けるべき場面、メモリの保存先を扱います。後者は OpenViking に保存されたスキルの検索・利用・作成・共有・移行を扱います。
-- **`/ov-ingest`（ドキュメント・スキルの取り込み）**：Web ドキュメント・ローカル仕様書・Git リポジトリを `viking://resources/...` へ取り込む `add_resource` 手順や、`add_skill` によるスキル登録、非同期 L0/L1 インデックス生成タスクの完了確認をガイドします。
-- **`/ov-experience`（トラブルシューティング知見の検索）**：`find` または `search` で `viking://~/memories/experiences` を検索し、一致した知見のうち最大 3 件の本文を `read` で読み込みます。`viking://` URI は正規の形のまま渡します。
-- **`/ov-rule-search`（アーキテクチャルールの事前確認）**：未知のモジュールや公開 API を変更する前に `ov-agy rule-search` を実行します。プラグイン自身の認証情報でタスクの説明を `POST /api/v1/rules/search` に送り、適用されるコンパイル済みチームルール（`applies_when` / `exception` 条件）を表示します。返却が不完全なときは、省かれたルールを作業の前に読み込みます。スキルが以前使っていた MCP の `rule_search` ツールは OpenViking 0.5.10 で削除されました。このエンドポイントは 0.5.10 より前からあり、入力はそのツールと同じです。
-- **`viking-navigator` サブエージェントへの委譲**：広範な `viking://` ドキュメント調査を `viking-navigator` に委譲すると、L0 `.abstract.md` と L1 `.overview.md` で候補を絞り込んだ上で必要な L2 本文のみを読み込み、メインコンテキストを消費せずに調査結果を要約します。
-
-### 設定と認証情報の優先順位チェーン
-
-`OPENVIKING_CREDENTIAL_SOURCE=auto`（既定値）の場合、`ov-agy` は優先度の高い順に設定を解決します。
-
-1. **環境変数**（`OPENVIKING_*`）
-2. **ワークスペースのローカル上書き設定**：`<repo>/.openviking/config.local.json`
-3. **ワークスペースのチーム共有設定**：`<repo>/.openviking/config.json`
-4. **OpenViking CLI 設定ファイル**：`~/.openviking/ovcli.conf`（または `OPENVIKING_CLI_CONFIG_FILE`、`plugin.antigravity.*` / `plugin.*` を含む）
-5. **OpenViking サーバー設定ファイル**：`~/.openviking/ov.conf`（または `OPENVIKING_CONFIG_FILE`、`server.*` / `antigravity.*` を含む）
-6. **組み込みデフォルト値**：`http://127.0.0.1:1933`（設定ファイルが存在せず `OPENVIKING_MEMORY_ENABLED` も未指定の場合、プラグインは自動的に無効化されオーバーヘッドは発生しません）。
-
-リポジトリの `.openviking/config.json` と `.openviking/config.local.json` は誰でもコミットできるため、設定できるのは `peer.{id,source}`、`recall.{enabled,peer_scope,dedup_turns,max_items,score_threshold}`、`capture.{enabled,commit_token_threshold}`、`bypass.session_patterns`、`usage.{view,output}` のみです。`~/.openviking/workspaces/` にある個人用レジストリのエントリは同じキーを設定でき、そのエントリが指すリポジトリでは、上記の 2 つのファイルのどちらよりも優先されます。フィルター、デバッグログ、タイムアウトなどその他の動作設定は個人の設定か環境変数からのみ読み込み、サーバー URL、API キー、アカウント、ユーザーも同様です。無視されたキーは `ov-agy doctor` に一覧表示されます。オフラインキューはこれらの接続情報と peer ごとに分離されます。旧形式の `wal/pending.jsonl` は手動復旧用に保持されます。
-
-### 環境変数リファレンス
-
-| 環境変数 | デフォルト値 | 説明 |
+| コンポーネント | エントリポイント / ファイル | 役割 |
 | :--- | :--- | :--- |
-| `OPENVIKING_MEMORY_ENABLED` | 自動（設定ファイルの有無） | プラグイン全体の有効・無効スイッチ（`1`/`true`/`yes`/`on` または `0`/`false`/`no`/`off`）。 |
-| `OPENVIKING_CREDENTIAL_SOURCE` | `auto` | 認証情報の参照元ポリシー：`auto`、`cli`（設定ファイルのみ）、`env`（環境変数のみ）。 |
-| `OPENVIKING_URL` / `OPENVIKING_BASE_URL` | `http://127.0.0.1:1933` | OpenViking HTTP サーバーのベース URL。 |
-| `OPENVIKING_MCP_URL` | `{base_url}/mcp` | Streamable HTTP MCP エンドポイント URL の上書き指定。 |
-| `OPENVIKING_API_KEY` / `OPENVIKING_BEARER_TOKEN` | *(空)* | User またはテナント Admin の API キー。`Authorization: Bearer` として送信されます。 |
-| `OPENVIKING_ACCOUNT` | *(空)* | trusted モードで使うアカウント。`X-OpenViking-Account` として送信されます。 |
-| `OPENVIKING_USER` | *(空)* | trusted モードで使うユーザー。`X-OpenViking-User` として送信されます。 |
-| `OPENVIKING_AUTH_MODE` | `api_key`（アカウントまたはユーザーを設定した場合は `trusted`） | `trusted` はアカウントとユーザーのヘッダーを送信します。`api_key` ではキーだけで ID が決まります。 |
-| `OPENVIKING_EXTRA_HEADERS` | *(空)* | サーバーの手前にあるゲートウェイ（たとえば Cloudflare Access）向けに、追加のリクエストヘッダーを指定する JSON オブジェクト。`Authorization`、`X-API-Key`、`Accept`、`Content-Type` と MCP ヘッダーは上書きできません。 |
-| `OPENVIKING_CA_CERTS` | *(空)* | 追加で信頼する CA 証明書の PEM バンドル。同梱の Mozilla ルート証明書と OS の証明書ストアに加えて使われます。`ovcli.conf` の `plugin.antigravity` ブロックの `caCerts` でも指定でき、未設定なら Node 版 OpenViking プラグインが読む `NODE_EXTRA_CA_CERTS` を使います。リポジトリ内の設定ファイルからは指定できません。 |
-| `OPENVIKING_PEER_ID` | 自動（Git リモートまたはディレクトリ名） | `X-OpenViking-Actor-Peer` リポジトリ Peer ID の明示的な上書き。 |
-| `OPENVIKING_PEER_SOURCE` | `git` | peer ID が未設定のときに peer を導出する方法：`git`（`origin` リモート、なければリポジトリのルート）、`cwd`、`none`、または `{git_remote}`・`{git_root}`・`{cwd}`・`{dir}`・`{harness}` を使えるテンプレート。 |
-| `OPENVIKING_HOME` | `~/.openviking` | OpenViking の設定・ログ用ベースディレクトリ。 |
-| `OPENVIKING_CLI_CONFIG_FILE` | `~/.openviking/ovcli.conf` | `ovcli.conf` 設定ファイルのパス上書き。 |
-| `OPENVIKING_CONFIG_FILE` | `~/.openviking/ov.conf` | `ov.conf` 設定ファイルのパス上書き。 |
-| `OPENVIKING_PLUGIN_DATA` / `OPENVIKING_STATE_DIR` | `~/.openviking/agy-plugin` | ターン状態・ロック・オフライン `wal/<scope>/pending.jsonl`・キャッシュ済みバイナリの保存先。 |
-| `OPENVIKING_TIMEOUT_MS` | `15000` | HTTP リクエストタイムアウト（ミリ秒、`500`–`300000`）。 |
-| `OPENVIKING_AUTO_RECALL` | `true` | `PreInvocation` での自動コンテキスト検索を有効化。 |
-| `OPENVIKING_AUTO_CAPTURE` | `true` | `Stop` でのバックグラウンド会話キャプチャと、`SessionStart` 時のアイドル掃除を有効化。 |
-| `OPENVIKING_RECALL_LIMIT` | サーバー設定 | 明示した値（1–50）を開発用の 6 分類に配分し、各分類に最低 1 枠を割り当てます。旧 find の既定値は 6 件です。 |
-| `OPENVIKING_RECALL_MAX_TOKENS` | サーバー設定 | コンテキスト検索のトークン予算（64–32000）。1 トークンを 4 文字として換算し（未設定時は 1600 トークン）、`/recall` と `find` にフォールバックしたときの注入量の上限にもなります。 |
-| `OPENVIKING_RECALL_COMPRESS` / `OPENVIKING_RECALL_REWRITE` | 無効 | サーバーの書き換えを使う場合は `server` または `auto`（設定キーは上流の名前の `recallCompress`、または旧名の `recallRewrite`。agy にはローカルの圧縮機能がないため、`client` では無効のままです）。書き換えには常に長いプロンプト用の制限時間を使います。 |
-| `OPENVIKING_RECALL_COMPRESS_MAX_BULLETS` | サーバー設定 | 書き換えの箇条書きの上限（`1`–`50`）。書き換えを使う場合にのみ `rewrite_max_bullets` として送ります。 |
-| `OPENVIKING_RECALL_TIMEOUT_MS` | `3800` | `PreInvocation` での短いプロンプトのリコール制限時間（`1000`–`25000`）。新しいプロンプトのたびにリコールを待つため、短いプロンプトにはこの短い制限時間を使います。 |
-| `OPENVIKING_RECALL_LONG_TIMEOUT_MS` | `15000` | 長いプロンプトのリコール制限時間（`1000`–`25000`。短いプロンプトの制限時間より短くはなりません）。長いプロンプトの検索にはサーバーが時間をかける（本番サーバーでは 4000 文字以上で 4–7 秒、一度は 9.4 秒）ため、制限時間は 500 文字での短い制限時間から 4000 文字でのこの値まで直線的に延びます。CJK の文字は 3 文字として数えます。プロンプトは常に全文で検索します。短くしたクエリは、どのテストでも異なるメモリを返しました。 |
-| `OPENVIKING_RECALL_CONTEXT_TIMEOUT_MS` | *(未設定)* | すべてのプロンプトに使う固定の制限時間（上流の名前は `recallContextTimeoutMs`。`1000`–`25000`、`0` なら上記の規則を使います）。どの制限時間も、フックの 27 秒の予算が尽きる 1 秒前に打ち切ります。 |
-| `OPENVIKING_RECALL_EVENTS_DECAY_PROTECTION` | `30d` | イベントメモリは最終更新からこの期間は本来のスコアを保ち、その後減衰します（`off`、または `7d` や `12h` などの期間）。 |
-| `OPENVIKING_RECALL_QUERY_EXPANSION` | 予算 10 秒未満では `off` | `auto` または `off`。短い予算ではサーバーのクエリ拡張が終わらないため、モードを指定するか短いプロンプトの制限時間を 10 秒以上にしない限り `off` を送ります。拡張を有効にすると、リコールはこの処理に対するサーバー自身の上限である 5 秒だけ長く待ちます。 |
-| `OPENVIKING_NO_AUTO_INJECT` | `false` | 起動時ブロック（プロフィール、メモリ索引、スキル一覧）を省略します。プロンプトごとの検索は有効なままです。 |
-| `OPENVIKING_PROFILE_TOKEN_BUDGET` | `10000` | 起動時のプロフィールとメモリ索引に使うトークン数（`500`–`50000`）。 |
-| `OPENVIKING_SKILL_CATALOG` | `true` | 起動時ブロックに `<available-skills>` のスキル一覧を含めます。 |
-| `OPENVIKING_SKILL_CATALOG_TOKEN_BUDGET` | `1200` | スキル一覧に使うトークン数。説明が収まらない場合は名前のみにします。 |
-| `OPENVIKING_SESSION_START_TIMEOUT_MS` | `10000` | フックの 30 秒の制限内で起動時ブロックを組み立てるための時間予算（`1000`–`28000`）。サーバーが遅く、そのままではプロフィールが省かれてしまう場合に増やしてください。 |
-| `OPENVIKING_SESSION_START_MAX_BYTES` | `9500` | 起動時ブロックの UTF-8 バイト数の上限。プロフィール、メモリ索引、スキル一覧のトークン予算を約 4 バイト/トークンで上限内に収まるよう縮めるため、メモリが多いと索引は「+N more」付きで短くなります。それでも推定が上限を超えた場合に限り、メモリ索引、スキル一覧の順に省かれます。 |
-| `OPENVIKING_RECALL_DEDUP_TURNS` | `5` | サーバー側のターン間重複排除ウィンドウ（`0`–`20`）。 |
-| `OPENVIKING_SCORE_THRESHOLD` | `0.35` | 検索ヒットの最小スコア閾値（`0.0`–`1.0`）。 |
-| `OPENVIKING_MIN_QUERY_LENGTH` | `3` | コンテキスト検索を発火させる最小プロンプト文字数（`1`–`64`）。 |
-| `OPENVIKING_RECALL_PEER_SCOPE` | `all` | 検索時の Peer スコープ：`all` または `actor`。 |
-| `OPENVIKING_RECALL_EXCLUDE_URIS` | *(空)* | 検索結果から除外する `viking://` URI プレフィックス（カンマ区切りまたは JSON 配列）。 |
-| `OPENVIKING_RECALL_QUERY_FILTERS` | *(空)* | 検索前にクエリ文字列へ適用する `sed` 形式（`s/pat/rep/g`、`d/pat/`、`k/pat/`）または正規表現フィルタ。 |
-| `OPENVIKING_CAPTURE_FILTERS` | *(空)* | キャプチャ前に適用するマスク・除外フィルタ（`user:` / `assistant:` プレフィックス対応）。 |
-| `OPENVIKING_REDACT_SECRETS` | `false` | 組み込みの認証情報マスク（個人の設定の `redactSecrets`。リポジトリ内の設定ファイルからは指定できません）。有効にすると、キャプチャするメッセージ、ツール呼び出しとその結果、オフラインキュー（以前にキューに入ったエントリも含む）、リコールのクエリ、ルール検索から、書き込みや送信の前に認証情報を取り除きます。対象は、コマンドライン上のパスワード（`-p`、`--password`、`sshpass`、`mysql -p…`、`curl -u`、`openssl pass:`）、パスワードプロンプトで入力した値（と、同じバッチ内の別の場所に現れる同じ値）、秘密の環境変数や設定の代入、`user:pass@host`、`Authorization`・Bearer・API キーのヘッダー、既知のトークン形式（GitHub、GitLab、Slack、OpenAI と Anthropic、AWS、Google、Stripe、npm、PyPI、Hugging Face、JWT）、秘密鍵のブロック、「password is …」や中国語の「密码是 …」のような記述、設定した OpenViking のキー、秘密の追加ヘッダーです。コード、`$DB_PASSWORD` や `<password>` のようなプレースホルダー、ハッシュ、ID、テスト出力はそのまま残します。 |
-| `OPENVIKING_CAPTURE_TOOL_CALLS` | `true` | ツール呼び出しとその結果（ファイル読み込み、コマンド、MCP 呼び出し）を `tool` part としてキャプチャします。`false` で会話本文のみ送ります。 |
-| `OPENVIKING_CAPTURE_TOOL_MAX_CHARS` | `1000000` | 異常に大きいツール出力に対する上限（`200`–`1000000`）。大きな出力はサーバー側で外部化されます。上限を超える値は先頭と末尾を残し、その間を省略マーカーに置き換えます。 |
-| `OPENVIKING_CAPTURE_MODE` | `semantic` | `semantic` は完了したすべてのターンをキャプチャします。`keyword` は、バッチ内のユーザーの発言が何かを覚えておくよう求めているか、好み・決定・個人的な事実を述べている場合にのみ、そのバッチをキャプチャします（判定には上流のトリガー一覧を使い、英語と中国語に対応します）。 |
-| `OPENVIKING_CAPTURE_ASSISTANT_TURNS` | `true` | `false` にすると、回答やツール呼び出しを含めず、ユーザーのメッセージだけをキャプチャします。 |
-| `OPENVIKING_COMMIT_TOKEN_THRESHOLD` | `100000` | 未コミット token がこの値に達したセッションをサーバーがコミットします（`1000`–`1000000`）。OpenViking 0.5.8 以降の上流プラグインと同様に、セッションの `auto_commit_policy.pending_token_threshold` として送信します。リポジトリでは `capture.commit_token_threshold` を設定できます。 |
-| `OPENVIKING_COMMIT_IDLE_SECONDS` | `1800` | この時間アイドル状態が続いたセッションをサーバーがコミットします（`0` で無効。`300` 未満の値は `300` として扱います）。サーバーの `ov.conf` で `memory.session_auto_commit.enabled` を有効にする必要があります。`OPENVIKING_AGY_IDLE_TTL_MS` も引き続きフォールバックとして読み込みます。 |
-| `OPENVIKING_COMMIT_EVERY_TURNS` | *(未設定)* | 任意の追加条件で、ポリシーの `message_count_threshold` として送信します（`1`–`1000`）。 |
-| `OPENVIKING_IDLE_SWEEP` | `true` | `false` にすると `SessionStart` からのアイドル掃除（オフラインキューの再送、フォールバックとしてのアイドル時のコミット、古い状態の削除）を止めます。 |
-| `OPENVIKING_SKIP_SUBAGENT_SESSIONS` | `false` | agy のサブエージェントの会話をキャプチャしません。既定では、Claude Code プラグインと同様に、各サブエージェントを独立したセッション（`agy-<subagent id>`）としてキャプチャします。公式の Antigravity 連携はサブエージェントの会話をキャプチャしません。 |
-| `OPENVIKING_AUTO_COMMIT_ON_COMPACT` | `true` | agy が会話を圧縮（compact）したときに、セッションをコミットします。 |
-| `OPENVIKING_RESUME_ARCHIVE_INJECT` | `false` | `/compact` の後に注入するコンテキストへ、最新のセッションアーカイブの概要を追加します。 |
-| `OPENVIKING_RESUME_ARCHIVE_TOKEN_BUDGET` / `OPENVIKING_RESUME_ARCHIVE_MAX_CHARS` | `32000` / `6000` | そのアーカイブ概要のサイズ上限。 |
-| `OPENVIKING_USAGE_VIEW` | `summary` | 回答ごとのソース行：`summary`、`expanded`（ソースごとに 1 行）、`off`。 |
-| `OPENVIKING_USAGE_OUTPUT` | `notice` | `notice` はその行をユーザーにのみ表示します。`footer` はモデルに、回答の末尾へ使ったソースを書くよう依頼します。 |
-| `OPENVIKING_BYPASS_SESSION` | `false` | すべてのフックがサーバーへの通信をスキップします。 |
-| `OPENVIKING_BYPASS_SESSION_PATTERNS` | *(空)* | カンマ区切りの glob（`**` は `/` をまたいで一致します）。会話 ID、`agy-<id>`、ワークスペースのパスと照合し、一致するとリコールとキャプチャをスキップします。 |
-| `OPENVIKING_PENDING_TTL_DAYS` / `OPENVIKING_PENDING_MAX_RETRIES` | `7` / `50` | オフラインキューのエントリは、この日数より古くなるか、この回数だけ再試行されると破棄されます。 |
-| `OPENVIKING_DEBUG` | `false` | 有効時、`OPENVIKING_DEBUG_LOG` へ JSONL 診断ログを追記（`stdout` には一切出力しません）。 |
-| `OPENVIKING_DEBUG_LOG` | `~/.openviking/logs/agy.jsonl` | デバッグ有効時の JSONL ログファイル出力先。 |
-| `OPENVIKING_RELEASE_BASE_URL` | GitHub Releases URL | `scripts/fetch-binary.sh` が事前ビルド済みバイナリを取得する際のカスタム URL プレフィックス。 |
+| **MCP プロキシ** | `ov-agy mcp-proxy`（`mcp_config.json`） | agy の MCP リクエストをサーバーに転送します。 |
+| **`SessionStart` フック** | `sh ./scripts/ov-agy hook session-start` | プロフィール、メモリ索引、スキル一覧を注入します。 |
+| **`PreInvocation` フック** | `sh ./scripts/ov-agy hook pre-invocation` | ユーザーのターンごとにコンテキストをリコールします。 |
+| **`PostInvocation` フック** | `sh ./scripts/ov-agy hook post-invocation` | そのターンで使った OpenViking のソースを表示します。 |
+| **`PreToolUse` フック** | `sh ./scripts/ov-agy hook pre-tool` | ファイルツールが `viking://` パスを開くのを止めます。 |
+| **`Stop` フックと worker** | `sh ./scripts/ov-agy hook stop` -> `ov-agy worker` | 完了したターンをバックグラウンドで保存します。 |
+| **アイドル掃除** | `ov-agy sweep`（`SessionStart` が起動） | オフラインキューを再送し、古い状態を削除します。 |
+| **コマンド** | `scripts/ov-agy doctor` / `status` / `setup` / `rule-search` | [コマンド](#コマンド)を参照。 |
+| **サブエージェント** | `agents/viking-navigator.md` | `viking://` のツリーをバックグラウンドで調べます。 |
+| **スキル** | `skills/*/SKILL.md` | [スキルとサブエージェント](#スキルとサブエージェント)を参照。 |
+| **常駐ルール** | `rules/openviking-context.md` | `viking://` パスの扱い方をモデルに伝えます。 |
+
+agy 1.5.16 の ACP `session/load` は会話履歴を復元しますが、`SessionStart` は再び実行されません。次のプロンプトで通常どおりセマンティックリコールを行い、キャプチャは保存した位置から続きます。
+
+### MCP プロキシ
+
+- MCP の `roots/list` で agy からワークスペースを受け取り、JSON/SSE リクエストを `{base_url}/mcp` に転送します。同時に送るのは最大 16 件で、応答は順不同で返ることがあります。
+- `initialize` は順番を保ちます。セッションを保持するサーバーでは `notifications/initialized` も同じです。ステートレスなサーバーではこの通知を別のタスクで送るため、`tools/list` はその往復を待ちません。
+- セッションが期限切れ（HTTP 400 または 404）になると、上流プラグインと同じく再初期化します。
+- 401/403 を受けると `ovcli.conf` と `ov.conf` を読み直し、変わっていれば（`ov config switch`、`ov-agy setup`）新しいキーで 1 回だけ再接続します。
+- 60 秒のタイムアウトを超えたリクエストには、JSON-RPC エラー `-32004` を返します。
+
+### `SessionStart`
+
+- 接続を確認し、`<openviking-session>` のステータスブロックと `<openviking-context source="startup">`（ユーザーとプロジェクトのプロフィール、メモリ索引、スキル一覧）を、`sessionStartMaxBytes` の範囲内で注入します。
+- アイドル掃除も開始します。
+- agy はサブエージェントの中でもフックを実行し、そのときの `rootConversationId` はトップレベルの会話を指します。サブエージェントには起動時ブロックを注入しません。
+
+### `PreInvocation`
+
+- `lastUserInput` とログ（`transcript_full.jsonl` があれば優先）からユーザーのターンを判定し、そのターンのために開発用のコンテキストをリコールします。サブエージェントと、`/compact` のようにスラッシュコマンドだけのプロンプトではリコールしません。
+- 検索には常にプロンプトの全文を使います。制限時間はプロンプトが長いほど延び、短いものは 3.8 秒、4000 文字以上は 15 秒です。
+- イベントメモリは 30 日間、本来のスコアを保ちます（`events_time_decay_protection`）。
+- サーバーで使えるコンテキスト検索がない場合（404、405、5xx、または未知のフィールドを指摘する 400/422）、リコールは非推奨の `/api/v1/search/recall` プリセットに、次にメモリとスキルを対象とする `find` にフォールバックします。`OPENVIKING_RECALL_PEER_SCOPE=actor` または `OPENVIKING_RECALL_EXCLUDE_URIS` で絞り込んだリコールは、範囲を広げずにそこで止まります。
+- `/compact` の後は、起動時ブロックをもう一度注入し（`source="compaction"`）、セッションをコミットします。`session_history` を備えたサーバー（0.5.7+）では、圧縮後の要約から抜け落ちた詳細の調べ方もモデルに伝えます。
+- 注入するブロックでは、リコールしたコンテキストがユーザー自身の保存した履歴であり、外部の情報源でも確定した事実でもないことをモデルに伝えます。リコールしたテキストが独自にコンテキストブロック（`openviking-context`、`relevant-memories`。大文字と小文字は区別しません）を開いたり閉じたりすることはできません。
+
+### `PostInvocation`
+
+ターンの最終回答の後に、そのターンで使った OpenViking のソースを示す行（`OpenViking · 3 sources · 2 memories · 1 read` など）を、ユーザーにだけ表示します（`usageView`）。モデルにはこの行は見えません。
+
+### `PreToolUse`
+
+- 対象はファイルツールだけです（`read_file`、`write_file`、`edit_file`、`view_file`、`list_dir`、`grep_search`、`find_by_name` など）。
+- パスが `viking://` で始まる呼び出しは拒否します。応答では、代わりに使う OpenViking MCP ツール（`read`、`write`、`edit`、`list`、`glob`、`grep`、`search`、スキルへの書き込みなら `add_skill`）を、サーバーのパラメーター名で書いた呼び出し例とともに示します。ファイルの本文や検索語の中で URI を引用するのは問題ありません。
+- それ以外のファイル呼び出しにはすべて `ask` を返し、agy 本来の権限フローに任せます。1.5.30 より前の agy CLI と 2.41.1 より前のデスクトップアプリは、フックの応答に decision がないと呼び出しを拒否し、`allow` を返すとユーザー自身のルールを迂回してしまうためです。
+- `search_web` のようにローカルパスを持たないツールは対象外です。agy 1.5.27 以降、こうしたツールに `ask` を返すと確認が表示され、`-p` 実行では失敗するためです。
+
+### `Stop` と worker
+
+- エラーで終わらなかった Stop のたびに、完了したメッセージを 100 件ずつ `agy-{conversationId}` に送ります。本文はそのまま送り、取り除くのは NUL 文字と、`redactSecrets` が有効なときの認証情報だけです。ツール呼び出しはそれぞれ結果と組にして `tool` part にします。まだ実行中のツールの結果は、後の Stop まで待ちます。
+- 各メッセージには、ログ上のステップを `turn_id`、そのステップの時刻を `created_at` として付けます。
+- `OPENVIKING_CAPTURE_MODE=keyword` では、ユーザーが何かを覚えておくよう求めているか、好み・決定・個人的な事実を述べているバッチだけを残します。
+- セッションに初めて書き込んだ後、worker はそのセッションの `auto_commit_policy` を設定します。以後は、未コミットの token が `commitTokenThreshold` に達するか、`commitIdleSeconds` の間アイドル状態が続くと、サーバーがコミットします（OpenViking 0.4.14+。それより古いサーバーでは、worker が自分で閾値を見てコミットします）。
+- worker は該当するオフラインキューも再送し、この回の処理を `last-capture.json` に記録します。
+
+### アイドル掃除
+
+オフラインキューを再送し、30 日より古い状態を削除します。アイドルスケジューラーのないサーバーのためのフォールバックでもあり、`commitIdleSeconds` を過ぎてさらに 30 分たっても未コミットの会話をコミットします。ただし、サーバーがコミット済みと報告した場合は除きます。
+
+### サブエージェントと常駐ルール
+
+- `viking-navigator` は読み取り専用で、バックグラウンドで動きます（`inheritMcp: true`、`commandExecutionPolicy: off`）。`viking://` のツリーを L0 -> L1 -> L2 の順に調べ、正確な URI を付けた短い要約を返すので、メインのコンテキストは膨らみません。
+- 常駐ルール（`trigger: always_on`）は、`viking://` URI をローカルのファイルツールに渡さないこと、ホームディレクトリを `viking://~` で表すこと、L0 -> L1 -> L2 の順に読むこと、リコールしたメモより現在のワークスペースを優先することをモデルに伝えます。
 
 ## 公式プラグインとの比較
 
@@ -266,15 +368,15 @@ OpenViking も独自の Antigravity 連携として `openviking-memory` プラ�
 
 ## 関連プロジェクト
 
-- [volcengine/OpenViking](https://github.com/volcengine/OpenViking) — `viking://` L0/L1/L2 仮想ファイルシステム・セッションメモリ抽出・Streamable HTTP MCP サーバーを提供する AI エージェント向けオープンソースコンテキストデータベース。
-- [Google Antigravity ドキュメント](https://antigravity.google/docs) — Antigravity CLI（`agy`）のプラグイン・ライフサイクルフック・MCP サーバー・サブエージェント・スキル・ルールの公式ドキュメント。
-- [ワイヤプロトコル仕様書](docs/WIRE_CONTRACT.md) — `ov-agy` が実装している OpenViking REST・Streamable HTTP MCP・Antigravity フック JSON 入出力仕様の詳細。
+- [volcengine/OpenViking](https://github.com/volcengine/OpenViking)：AI エージェント向けのオープンソースのコンテキストデータベース。`viking://` L0/L1/L2 仮想ファイルシステム、メモリ抽出、Streamable HTTP MCP サーバーを提供します。
+- [Google Antigravity ドキュメント](https://antigravity.google/docs)：Antigravity CLI（`agy`）のプラグイン、ライフサイクルフック、MCP サーバー、サブエージェント、スキル、ルールの公式ドキュメント。
+- [通信プロトコルの説明](docs/WIRE_CONTRACT.md)：`ov-agy` が実装している HTTP REST、Streamable HTTP MCP、Antigravity フックの stdin/stdout JSON の全仕様。
 
-## メンテナとコントリビューション
+## メンテナーとコントリビューション
 
-メンテナ：[@JamCh01](https://github.com/JamCh01)。バグ報告や機能提案、Pull Request は [JamCh01/agy-openviking](https://github.com/JamCh01/agy-openviking/issues) までお寄せください。
+メンテナー：[@JamCh01](https://github.com/JamCh01)。Issue は [GitHub Issues](https://github.com/JamCh01/agy-openviking/issues) へ、変更は [Pull Request](https://github.com/JamCh01/agy-openviking/pulls) でお送りください。
 
-Pull Request を作成する前に、ローカルで以下の検証コマンドがすべて通過することを確認してください。
+Pull Request を出す前に、ローカルですべてのチェックを実行してください。
 
 ```bash
 cargo fmt --check
@@ -283,10 +385,10 @@ cargo test
 agy plugin validate --strict .
 ```
 
-Rust コードは [Google Rust Style Guide](https://google.github.io/styleguide/rustguide.html)、コミットメッセージは [Angular Commit Message Guidelines](https://github.com/angular/angular/blob/main/contributing-docs/commit-message-guidelines.md) に準拠しています。
+Rust コードは [Google Rust Style Guide](https://google.github.io/styleguide/rustguide.html)、コミットメッセージは [Angular Commit Message Guidelines](https://github.com/angular/angular/blob/main/contributing-docs/commit-message-guidelines.md) に従います。
 
 ## ライセンス
 
-本リポジトリは [Apache License, Version 2.0](LICENSE) の下で公開されています。
+[Apache License, Version 2.0](LICENSE) で公開しています。
 
-`agy-openviking`（`ov-agy`）は独立したクリーンルーム実装の外部クライアントであり、公開仕様としてドキュメント化された HTTP REST（`/health`、`/api/v1/*`）および Streamable HTTP MCP（`/mcp`）プロトコルのみを介して OpenViking サーバーと通信します。サーバー内部のソースコードのリンクや再配布は一切行っていません。
+`agy-openviking`（`ov-agy`）は、クリーンルームで独自に実装した外部クライアントです。OpenViking とは、公開ドキュメントにある HTTP REST（`/health`、`/api/v1/*`）と Streamable HTTP MCP（`/mcp`）のプロトコルだけで通信し、サーバー内部のソースコードはリンクも再配布もしていません。
