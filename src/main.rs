@@ -24,6 +24,7 @@ mod startup;
 mod status;
 mod statusline;
 mod sweep;
+mod update;
 mod wal;
 mod wire;
 mod worker;
@@ -98,6 +99,7 @@ fn main() {
         Command::Learned(args) => exit_with("learned", learned::run(args)),
         Command::Retry(args) => exit_with("retry", retry::run(args)),
         Command::Import(args) => exit_with("import", import::run(args)),
+        Command::Update(args) => exit_with("update", update::run(args)),
     }
 }
 

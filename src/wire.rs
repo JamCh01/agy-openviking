@@ -995,6 +995,22 @@ pub struct DoctorSection {
     pub findings: Vec<DoctorFinding>,
 }
 
+/// Where this installation stands with updates, in `status` and `doctor`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct UpdateReport {
+    /// `off`, `notify` or `auto`.
+    pub mode: String,
+    /// `newest`, `available`, `failed` (installing the newer version did), `unusable` (it has
+    /// nothing for this installation), `check_failed`, `unknown` before the first check,
+    /// `not_checked` for an installation that is never checked, or `off`.
+    pub standing: String,
+    /// The newest release, as of `checked_at_ms`.
+    pub latest: Option<String>,
+    pub checked_at_ms: Option<u64>,
+    /// The same in words.
+    pub summary: String,
+}
+
 /// Diagnostic report emitted by `ov-agy doctor [--json]`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DoctorReport {
@@ -1071,6 +1087,8 @@ pub struct DoctorReport {
     /// Version in the installed plugin manifest, when an installation was found.
     pub installed_plugin_version: Option<String>,
     pub installed_plugin_path: Option<String>,
+    #[serde(default)]
+    pub updates: UpdateReport,
     /// No finding is a failure.
     pub ok: bool,
     pub sections: Vec<DoctorSection>,

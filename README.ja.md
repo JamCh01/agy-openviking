@@ -72,13 +72,33 @@ agy の `/plugin` マーケットプレイスには Google が選んだカタロ
 
 MCP サーバーはこのダウンロードを待ちますが、フックは待ちません。古い agy（CLI 1.5.25 より前、デスクトップアプリ 2.39.0 より前）は、`PreToolUse` フックがタイムアウトするとツール呼び出しを失敗させるためです。バイナリがキャッシュされるまで、各フックはすぐに応答し（`PreToolUse` は `ask`、それ以外は `{}`）、バックグラウンドのダウンロードを 1 回だけ始めます。
 
-### 制限のあるネットワークとミラー
+### 更新
 
-中国本土、社内ネットワーク、隔離された環境では、`OPENVIKING_RELEASE_BASE_URL` に GitHub Release のファイルのミラーまたはプロキシの URL を指定します。そこに `ov-agy-v<version>-<target>.tar.gz` / `.zip` と `checksums.txt` が必要です。
+agy はプラグインを更新しません。そこで `ov-agy` は、新しい会話が始まるときに、最新のリリースをバックグラウンドで GitHub に問い合わせます。問い合わせは 1 日に 1 回まで、失敗している間は 1 時間に 1 回までです。新しいバージョンがあれば、会話の最初に 1 行で知らせます（1 日に 1 回まで）。この行はユーザーにだけ見え、モデルには渡りません。`ov-agy status`、`ov-agy doctor`、ステータスバーにも表示します。インストールするには次を実行します。
 
 ```bash
-export OPENVIKING_RELEASE_BASE_URL="https://mirror.example.com/JamCh01/agy-openviking/releases/download/v0.4.1"
+~/.gemini/config/plugins/openviking/scripts/ov-agy update
 ```
+
+このコマンドは、新しいバイナリをダウンロードし、SHA-256 を照合して試しに実行してから、agy にそのリリースをインストールさせます。agy はプラグインのディレクトリを丸ごと置き換えます。そのため、そこに自分で変更または追加したものがあると、コマンドは中止します。途中で失敗しても、インストール済みのバージョンは残ります。開いている会話では、終わるまで古い MCP サーバーが使われることがあります。`--check` を付けると、最新のバージョンを表示するだけです。
+
+自動で何をするかは、個人の設定の `updates` か環境変数 `OPENVIKING_UPDATES` で決まります。
+
+- `notify`（デフォルト）：新しいバージョンを知らせます。
+- `auto`：バックグラウンドでインストールもして、次の会話の最初に知らせます。新しいリリースのコードは、内容を確かめる前に手元のマシンで動くことになります。メジャーバージョンが変わるときは知らせるだけです。
+- `off`：新しいバージョンを問い合わせません。`ov-agy update` は使えます。
+
+リポジトリ内の設定ファイルからは指定できません。問い合わせで GitHub に伝えるのは、今のバージョンだけです。ソースからビルドしたプラグインでは問い合わせず、`update` も置き換えません。0.4.1 以前のバージョンは自分を更新できないので、上のインストールコマンドをもう一度実行してください。古いバージョンに戻すには、`agy plugin install https://github.com/JamCh01/agy-openviking/tree/v0.4.1` のようにタグを指定します。`auto` を使っている場合は先に変えてください。そのままだと、また最新のバージョンになります。
+
+### 制限のあるネットワークとミラー
+
+中国本土、社内ネットワーク、隔離された環境では、`OPENVIKING_RELEASE_BASE_URL` に GitHub Release のファイルのミラーまたはプロキシの URL を指定します。URL の中の `{version}` はバージョンを表します。そこに `ov-agy-v<version>-<target>.tar.gz` / `.zip` と `checksums.txt` が必要です。
+
+```bash
+export OPENVIKING_RELEASE_BASE_URL="https://mirror.example.com/JamCh01/agy-openviking/releases/download/v{version}"
+```
+
+URL に決まったバージョンを書くと、`ov-agy` は新しいバージョンのファイルを見つけられず、更新も知らせません。新しいバージョンの問い合わせと agy によるインストールには、github.com への接続が必要です。
 
 ### ソースからのビルド（ローカル開発）
 
@@ -131,6 +151,7 @@ printf '%s\n' "$OV_KEY" | ~/.gemini/config/plugins/openviking/scripts/ov-agy set
 | `ov-agy status` | プラグインが今何をしているかを 1 画面で表示します。 |
 | `ov-agy statusline` | agy のステータスバーに表示する 1 行を出力します（後述）。 |
 | `ov-agy setup` | 確認済みの URL とキーを `ovcli.conf` に書き込みます（前述）。 |
+| `ov-agy update` | プラグインの最新のリリースをインストールします。`--check` を付けると、最新のバージョンを表示するだけです（[更新](#更新)を参照）。 |
 | `ov-agy recall [質問]` | 自動リコールと同じ方法で検索し、結果を説明します（[リコールと抽出の確認](#リコールと抽出の確認)を参照）。 |
 | `ov-agy learned [id]` | 会話の各コミットがどのメモリを追加、変更、削除したかを表示します（[リコールと抽出の確認](#リコールと抽出の確認)を参照）。 |
 | `ov-agy retry [id]` | メモリを抽出できなかったコミットを一覧表示します。`--yes` を付けると、サーバーに抽出をやり直させます。 |
@@ -152,7 +173,7 @@ agy は CLI、デスクトップアプリ、IDE ごとに別々のプラグイ�
 
 `doctor` は結果を ok/info/warn/fail で示し、次の 5 つに分けて報告します。
 
-- **プラグインのインストール**：マニフェスト、フック、ランチャー、MCP エントリ、agy で有効になっているか、ほかの OpenViking 連携。
+- **プラグインのインストール**：マニフェスト、直近の更新の問い合わせ、フック、ランチャー、MCP エントリ、agy で有効になっているか、ほかの OpenViking 連携。
 - **設定**：設定の読み込み元、URL のチェック、伏せたキー、root キーの誤用チェック、peer、各種スイッチ、プロキシの環境変数、TLS ルート証明書。
 - **サーバー**：`/health` とキーに対応する ID、`/ready`、`/api/v1/system/status`、`viking://~/memories` の読み取り、MCP `tools/list`。このマシン上のサーバーでは、プラグインだけが読む `ov.conf` の設定、アイドル時のコミットを無効のままにする設定、そのポートで何かが待ち受けているかも確認します。
 - **メモリの抽出**：直近 7 日間のコミットのうち、抽出に成功したもの、失敗したもの、実行中のものの件数と、失敗の理由。
@@ -160,7 +181,7 @@ agy は CLI、デスクトップアプリ、IDE ごとに別々のプラグイ�
 
 失敗したチェックがあると、テキストのレポートは終了コード 1 で終わります。`--json` は終了コード 0 で、`ok` を含みます。
 
-`statusline` は agy CLI のステータスバー用です。`OpenViking capturing · recall 4 memories, 0.8 s` のような 1 行を出力し、この会話をキャプチャしているか、直近のリコールで何が見つかったか、オフラインキューで何件が送信を待っているかを示します。読み取るのはローカルファイルだけです。有効にするには、次の内容を `~/.gemini/antigravity-cli/settings.json` に追加します。
+`statusline` は agy CLI のステータスバー用です。`OpenViking capturing · recall 4 memories, 0.8 s` のような 1 行を出力し、この会話をキャプチャしているか、直近のリコールで何が見つかったか、オフラインキューで何件が送信を待っているか、インストールできるプラグインの新しいバージョンがあるかを示します。読み取るのはローカルファイルだけです。有効にするには、次の内容を `~/.gemini/antigravity-cli/settings.json` に追加します。
 
 ```json
 {
@@ -335,7 +356,8 @@ OpenViking 0.6.0 以降は、数日間使われていないセッションを削
 | `OPENVIKING_PENDING_TTL_DAYS` / `OPENVIKING_PENDING_MAX_RETRIES` | `7` / `50` | オフラインキューのエントリは、この日数より古くなるか、この回数だけ再試行されると破棄されます。 |
 | `OPENVIKING_DEBUG` | `false` | 構造化した診断イベントを `OPENVIKING_DEBUG_LOG` に追記します（`stdout` には決して出力しません）。 |
 | `OPENVIKING_DEBUG_LOG` | `~/.openviking/logs/agy.jsonl` | `OPENVIKING_DEBUG=true` のときの JSONL 診断ログのパス。 |
-| `OPENVIKING_RELEASE_BASE_URL` | GitHub Releases URL | `scripts/fetch-binary.sh` がビルド済みバイナリをダウンロードするときの URL プレフィックス。 |
+| `OPENVIKING_UPDATES` | `notify` | プラグインに新しいバージョンがあるときの動作（個人の設定の `updates`。リポジトリ内の設定ファイルからは指定できません）。`notify` は知らせ、`auto` はインストールもし、`off` は問い合わせません（[更新](#更新)を参照）。 |
+| `OPENVIKING_RELEASE_BASE_URL` | GitHub Releases URL | ビルド済みバイナリをダウンロードするときの URL プレフィックス。`{version}` はバージョンを表します（[制限のあるネットワークとミラー](#制限のあるネットワークとミラー)を参照）。 |
 
 ## アーキテクチャとコンポーネント
 
@@ -366,7 +388,7 @@ flowchart LR
 | **`PreToolUse` フック** | `sh ./scripts/ov-agy hook pre-tool` | ファイルツールが `viking://` パスを開くのを止めます。 |
 | **`Stop` フックと worker** | `sh ./scripts/ov-agy hook stop` -> `ov-agy worker` | 完了したターンをバックグラウンドで保存します。 |
 | **アイドル掃除** | `ov-agy sweep`（`SessionStart` が起動） | オフラインキューを再送し、古い状態を削除します。 |
-| **コマンド** | `scripts/ov-agy doctor` / `status` / `statusline` / `setup` / `recall` / `learned` / `retry` / `forget` / `import` / `redact` / `rule-search` | [コマンド](#コマンド)を参照。 |
+| **コマンド** | `scripts/ov-agy doctor` / `status` / `statusline` / `setup` / `update` / `recall` / `learned` / `retry` / `forget` / `import` / `redact` / `rule-search` | [コマンド](#コマンド)を参照。 |
 | **サブエージェント** | `agents/viking-navigator.md` | `viking://` のツリーをバックグラウンドで調べます。 |
 | **スキル** | `skills/*/SKILL.md` | [スキルとサブエージェント](#スキルとサブエージェント)を参照。 |
 | **常駐ルール** | `rules/openviking-context.md` | `viking://` パスの扱い方をモデルに伝えます。 |
@@ -384,7 +406,7 @@ agy 1.5.16 の ACP `session/load` は会話履歴を復元しますが、`Sessio
 ### `SessionStart`
 
 - 接続を確認し、`<openviking-session>` のステータスブロックと `<openviking-context source="startup">`（ユーザーとプロジェクトのプロフィール、メモリ索引、スキル一覧）を、`sessionStartMaxBytes` の範囲内で注入します。`OPENVIKING_RESOURCE_INDEX` を有効にすると、インデックス済みのドキュメントとリポジトリの一覧が続きます。
-- サーバーが応答しないとき、キーを拒否したとき、エラーを返したときは、会話の最初にその旨を 1 行で表示します。この行はユーザーにだけ見え、モデルには渡りません。再開した会話では表示しません。
+- サーバーが応答しないとき、キーを拒否したとき、エラーを返したときは、会話の最初にその旨を 1 行で表示します。この行はユーザーにだけ見え、モデルには渡りません。プラグインに新しいバージョンがあるときも、同じように 1 行で知らせます（[更新](#更新)を参照）。再開した会話ではどちらも表示しません。
 - アイドル掃除も開始します。
 - agy はサブエージェントの中でもフックを実行し、そのときの `rootConversationId` はトップレベルの会話を指します。サブエージェントには起動時ブロックを注入しません。
 

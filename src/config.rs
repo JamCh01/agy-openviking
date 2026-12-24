@@ -70,6 +70,28 @@ pub enum CredentialMode {
     Env,
 }
 
+/// What happens when a newer version of the plugin is out (`updates`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UpdateMode {
+    /// Nobody looks for one.
+    Off,
+    /// A new conversation says so.
+    Notify,
+    /// It is installed in the background, and a new conversation says so afterwards.
+    Auto,
+}
+
+impl UpdateMode {
+    #[must_use]
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Notify => "notify",
+            Self::Auto => "auto",
+        }
+    }
+}
+
 /// Fully resolved runtime configuration for hooks, worker, MCP proxy, and doctor.
 #[derive(Debug, Clone)]
 pub struct ResolvedConfig {
@@ -201,6 +223,9 @@ pub struct ResolvedConfig {
     /// Search for experiences with a skill after the model opened its file. Off unless
     /// `skillExperience` (personal settings) or `OPENVIKING_SKILL_EXPERIENCE` turns it on.
     pub skill_experience: bool,
+    /// What to do about newer versions of the plugin. Personal settings and the environment only
+    /// (`updates`), so that no repository can make it install something.
+    pub updates: UpdateMode,
     pub cli_config_path: Option<PathBuf>,
     pub ov_config_path: Option<PathBuf>,
     pub workspace_config_paths: Vec<PathBuf>,
@@ -907,12 +932,7 @@ impl ResolvedConfig {
         let private_marker = parse_private_marker(
             env.get("OPENVIKING_PRIVATE_MARKER")
                 .map(|raw| Value::String(raw.clone()))
-                .or_else(|| {
-                    layers
-                        .iter()
-                        .find_map(|layer| layer.get("privateMarker").filter(|v| !v.is_null()))
-                        .cloned()
-                }),
+                .or_else(|| layer_value(&layers, "privateMarker").cloned()),
             &mut warnings,
         );
         let event_tags = env_list(env, "OPENVIKING_EVENT_TAGS")
@@ -934,6 +954,12 @@ impl ResolvedConfig {
         let skill_experience = env_bool(env, "OPENVIKING_SKILL_EXPERIENCE")
             .or_else(|| layer_bool(&layers, &["skillExperience"]))
             .unwrap_or(false);
+        let updates = parse_update_mode(
+            env_non_empty(env, "OPENVIKING_UPDATES")
+                .map(Value::String)
+                .or_else(|| layer_value(&layers, "updates").cloned()),
+            &mut warnings,
+        );
 
         let recall_query_expansion = env_non_empty(env, "OPENVIKING_RECALL_QUERY_EXPANSION")
             .or_else(|| layer_str(&layers, &["recallQueryExpansion"]))
@@ -1019,6 +1045,7 @@ impl ResolvedConfig {
             recall_on_error,
             resource_index,
             skill_experience,
+            updates,
             cli_config_path: cli_path,
             ov_config_path: ov_path,
             workspace_config_paths,
@@ -1258,6 +1285,29 @@ fn parse_private_marker(raw: Option<Value>, warnings: &mut Vec<String>) -> Optio
         "Ignored privateMarker {raw}: use a word of at least 3 characters without whitespace, or off. Using {DEFAULT_PRIVATE_MARKER}."
     ));
     default()
+}
+
+/// `updates`. A value nobody knows keeps the default and says so. That includes `true`, which
+/// does not tell whether new versions may be installed.
+fn parse_update_mode(raw: Option<Value>, warnings: &mut Vec<String>) -> UpdateMode {
+    let Some(raw) = raw else {
+        return UpdateMode::Notify;
+    };
+    let text = match &raw {
+        Value::String(text) => text.trim().to_ascii_lowercase(),
+        other => other.to_string(),
+    };
+    match text.as_str() {
+        "" | "notify" => UpdateMode::Notify,
+        "auto" => UpdateMode::Auto,
+        "off" | "none" | "never" | "false" | "no" | "0" => UpdateMode::Off,
+        _ => {
+            warnings.push(format!(
+                "Ignored updates {raw}: use notify, auto or off. Using notify."
+            ));
+            UpdateMode::Notify
+        }
+    }
 }
 
 /// `eventTags` as the server gets them. A tag that breaks a rule is dropped with a warning; one
@@ -2344,6 +2394,12 @@ fn registry_entry_path(
     (ov_home.join("workspaces").join(name), key)
 }
 
+/// The first value set for `key`, of any type.
+fn layer_value<'a>(layers: &[&'a Map<String, Value>], key: &str) -> Option<&'a Value> {
+    let mut values = layers.iter().filter_map(|layer| layer.get(key));
+    values.find(|value| !value.is_null())
+}
+
 fn layer_str(layers: &[&Map<String, Value>], keys: &[&str]) -> Option<String> {
     for layer in layers {
         for key in keys {
@@ -2662,6 +2718,64 @@ mod tests {
         }
         let cfg = load(temp.path(), &repo, &[("OPENVIKING_PRIVATE_MARKER", "#env")]);
         assert_eq!(cfg.private_marker.as_deref(), Some("#env"));
+    }
+
+    #[test]
+    fn updates_are_a_personal_setting() {
+        let personal = |value: Value| plugin_config(&json!({"updates": value}), &[]);
+        let env = |value: &str| {
+            plugin_config(
+                &json!({"updates": "auto"}),
+                &[("OPENVIKING_UPDATES", value)],
+            )
+        };
+        let told = |cfg: &ResolvedConfig| {
+            let about = |warning: &&String| warning.contains("updates");
+            cfg.warnings.iter().filter(about).count()
+        };
+        let unset = plugin_config(&json!({}), &[]);
+        assert_eq!((unset.updates, told(&unset)), (UpdateMode::Notify, 0));
+        for (cfg, expected) in [
+            (personal(json!("notify")), UpdateMode::Notify),
+            (personal(json!(" Auto ")), UpdateMode::Auto),
+            (personal(json!("off")), UpdateMode::Off),
+            (personal(json!("Never")), UpdateMode::Off),
+            (personal(json!(false)), UpdateMode::Off),
+            (personal(json!(0)), UpdateMode::Off),
+            (personal(json!("")), UpdateMode::Notify),
+            (personal(Value::Null), UpdateMode::Notify),
+            (env("off"), UpdateMode::Off),
+            (env("notify"), UpdateMode::Notify),
+            (env(""), UpdateMode::Auto),
+        ] {
+            assert_eq!((cfg.updates, told(&cfg)), (expected, 0));
+        }
+        // Whoever writes this may mean that new versions are to be installed, or only named.
+        for unclear in [json!(true), json!("on"), json!("weekly"), json!(["auto"])] {
+            let cfg = personal(unclear.clone());
+            assert_eq!(
+                (cfg.updates, told(&cfg)),
+                (UpdateMode::Notify, 1),
+                "{unclear}"
+            );
+        }
+
+        // A repository can neither have something installed nor switch the notice off.
+        let temp = TempDir::new().unwrap();
+        let repo = temp.path().join("repo");
+        fs::create_dir_all(repo.join(".openviking")).unwrap();
+        for (name, value) in [("config.json", "auto"), ("config.local.json", "off")] {
+            let body = json!({"peer": {"id": "project"}, "updates": value,
+                "plugin": {"updates": value, "antigravity": {"updates": value}}});
+            fs::write(repo.join(".openviking").join(name), body.to_string()).unwrap();
+        }
+        let cfg = load(temp.path(), &repo, &[]);
+        assert_eq!(cfg.peer_id, "project", "the workspace files were read");
+        assert_eq!(cfg.updates, UpdateMode::Notify);
+        for name in ["config.json", "config.local.json"] {
+            let warning = format!("Ignoring updates in workspace {name}");
+            assert!(cfg.warnings.iter().any(|w| w.contains(&warning)), "{name}");
+        }
     }
 
     #[test]

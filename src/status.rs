@@ -12,8 +12,9 @@ use crate::client::OvClient;
 use crate::config::{self, ResolvedConfig};
 use crate::data_dirs::{self, Host};
 use crate::doctor::describe_age;
+use crate::update;
 use crate::wal::WalStore;
-use crate::wire::{LastCaptureSnapshot, LastRecallSnapshot};
+use crate::wire::{LastCaptureSnapshot, LastRecallSnapshot, UpdateReport};
 
 /// Short enough to answer at once when the server is down.
 const STATUS_PROBE_TIMEOUT: Duration = Duration::from_millis(1500);
@@ -82,6 +83,7 @@ struct StatusReport {
     last_inject: Option<LastInject>,
     last_recall: Option<LastRecallSnapshot>,
     last_capture: Option<LastCaptureSnapshot>,
+    updates: UpdateReport,
 }
 
 /// What `--host all --json` prints.
@@ -168,6 +170,7 @@ fn build_report(
         last_inject: last_inject(cfg),
         last_recall: config::read_json_optional(&cfg.last_recall_path()),
         last_capture: config::read_json_optional(&cfg.last_capture_path()),
+        updates: update::report(cfg),
     }
 }
 
@@ -357,6 +360,10 @@ fn render(r: &StatusReport) -> String {
         on_off(r.idle_sweep),
         r.private_marker.as_deref().unwrap_or("off")
     ));
+    lines.push(format!(
+        "  updates   {} · {}",
+        r.updates.mode, r.updates.summary
+    ));
     lines.join("\n")
 }
 
@@ -431,6 +438,11 @@ mod tests {
                 commit_policy: Some("kept".into()),
                 error: None,
             }),
+            updates: UpdateReport {
+                mode: "notify".into(),
+                summary: "not checked yet".into(),
+                ..UpdateReport::default()
+            },
         };
         let text = render(&report);
         assert!(text.contains("UNREACHABLE: connection refused"), "{text}");
@@ -451,6 +463,10 @@ mod tests {
         );
         assert!(
             text.contains("last: failed 0s ago, 0 chars, 3801 ms of 3800"),
+            "{text}"
+        );
+        assert!(
+            text.ends_with("\n  updates   notify · not checked yet"),
             "{text}"
         );
         let _: Value = serde_json::to_value(&report).unwrap();

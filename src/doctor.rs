@@ -21,10 +21,11 @@ use crate::cli::{DoctorArgs, HostArg};
 use crate::client::{build_ov_headers, server_at_least, ActorPeer, OvClient};
 use crate::config::{self, ResolvedConfig};
 use crate::data_dirs::{self, DataDir};
+use crate::update;
 use crate::wal::{self, WalStore};
 use crate::wire::{
     DataDirReport, DoctorFinding, DoctorLevel, DoctorReport, DoctorSection, ExtractionReason,
-    ExtractionReport, LastCaptureSnapshot, LastRecallSnapshot, WalScopeReport,
+    ExtractionReport, LastCaptureSnapshot, LastRecallSnapshot, UpdateReport, WalScopeReport,
 };
 
 /// Hook events the plugin registers; a missing one silently disables a feature.
@@ -147,7 +148,7 @@ async fn build_report(args: &DoctorArgs) -> Result<DoctorReport, String> {
     }
     let mut f = Findings::default();
 
-    let install = check_install(&mut f);
+    let install = check_install(&mut f, &cfg);
     check_config(&mut f, &cfg, args);
 
     let mut facts = ServerFacts {
@@ -263,6 +264,7 @@ async fn build_report(args: &DoctorArgs) -> Result<DoctorReport, String> {
         extraction,
         installed_plugin_version: install.version,
         installed_plugin_path: install.root.map(|p| p.display().to_string()),
+        updates: install.updates,
         ok,
         sections: f.sections,
         warnings,
@@ -275,6 +277,7 @@ async fn build_report(args: &DoctorArgs) -> Result<DoctorReport, String> {
 struct Install {
     root: Option<PathBuf>,
     version: Option<String>,
+    updates: UpdateReport,
 }
 
 /// Where the plugin is installed: what agy tells a process it starts, else agy's plugin folder.
@@ -290,12 +293,24 @@ pub fn plugin_root() -> Option<PathBuf> {
         })
 }
 
-fn check_install(f: &mut Findings) -> Install {
+/// The version of the plugin in this folder, by its manifest.
+#[must_use]
+pub fn manifest_version(root: &Path) -> Option<String> {
+    let manifest = [".antigravity-plugin/plugin.json", "plugin.json"]
+        .iter()
+        .map(|name| root.join(name))
+        .find(|path| path.is_file())?;
+    let manifest = config::read_json_optional::<Value>(&manifest)?;
+    manifest["version"].as_str().map(str::to_string)
+}
+
+fn check_install(f: &mut Findings, cfg: &ResolvedConfig) -> Install {
     f.section("Plugin install");
     let exe = std::env::current_exe()
         .map(|p| p.display().to_string())
         .unwrap_or_default();
     f.ok(format!("ov-agy {} ({exe})", env!("CARGO_PKG_VERSION")));
+    let updates = check_updates(f, cfg);
 
     let home = dirs::home_dir();
     let Some(root) = plugin_root() else {
@@ -304,7 +319,10 @@ fn check_install(f: &mut Findings) -> Install {
             "no ~/.gemini/config/plugins/openviking",
             "agy plugin install https://github.com/JamCh01/agy-openviking",
         );
-        return Install::default();
+        return Install {
+            updates,
+            ..Install::default()
+        };
     };
     let resolved = fs::canonicalize(&root).unwrap_or_else(|_| root.clone());
     let shown = if resolved == root {
@@ -312,12 +330,7 @@ fn check_install(f: &mut Findings) -> Install {
     } else {
         format!("{} -> {}", root.display(), resolved.display())
     };
-    let version = [".antigravity-plugin/plugin.json", "plugin.json"]
-        .iter()
-        .map(|name| resolved.join(name))
-        .find(|path| path.is_file())
-        .and_then(|path| config::read_json_optional::<Value>(&path))
-        .and_then(|manifest| manifest["version"].as_str().map(str::to_string));
+    let version = manifest_version(&resolved);
     match version.as_deref() {
         Some(v) if v == env!("CARGO_PKG_VERSION") => f.ok(format!("plugin v{v} at {shown}")),
         Some(v) => f.warn(
@@ -358,7 +371,24 @@ fn check_install(f: &mut Findings) -> Install {
     Install {
         root: Some(root),
         version,
+        updates,
     }
+}
+
+/// What the last check for a newer version found. The doctor does not look for one itself.
+fn check_updates(f: &mut Findings, cfg: &ResolvedConfig) -> UpdateReport {
+    let updates = update::report(cfg);
+    let title = format!("updates ({}): {}", updates.mode, updates.summary);
+    match updates.standing.as_str() {
+        "newest" => f.ok(title),
+        "failed" => f.warn(
+            title,
+            "",
+            "run `ov-agy update` in a terminal; it says what to do when it fails again",
+        ),
+        _ => f.info(title, ""),
+    }
+    updates
 }
 
 fn check_hooks(f: &mut Findings, root: &Path) {

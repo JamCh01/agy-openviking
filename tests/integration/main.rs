@@ -48,6 +48,7 @@ mod server_conf;
 mod session_config;
 mod skill_experience;
 mod statusline;
+mod updates;
 
 fn ov_agy_bin() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_ov-agy"))

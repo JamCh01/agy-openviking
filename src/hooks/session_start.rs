@@ -1,5 +1,6 @@
 //! `SessionStart` hook injecting `<openviking-session>` status and the startup context
-//! (profiles, memory index, skills catalog). When memory does not work, it tells the user.
+//! (profiles, memory index, skills catalog). It tells the user when memory does not work, and
+//! when there is a newer version of the plugin.
 
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -10,6 +11,7 @@ use serde_json::json;
 use crate::client::{ClientError, OvClient};
 use crate::config::{self, ResolvedConfig};
 use crate::startup;
+use crate::update;
 use crate::wire::{CommonHookInput, InjectOutput};
 
 /// Executes `SessionStart` within `sessionStartTimeoutMs` (default 10 s, below the 30 s hook
@@ -55,6 +57,7 @@ async fn run_inner(parsed: CommonHookInput, cfg: ResolvedConfig) -> InjectOutput
         cfg.log_debug("hook.session_start", "bypassed", json!({}));
         return InjectOutput::empty();
     }
+    update::start_check(&cfg);
 
     let Ok(client) = OvClient::try_new(cfg.clone()) else {
         return InjectOutput::empty();
@@ -81,7 +84,7 @@ async fn run_inner(parsed: CommonHookInput, cfg: ResolvedConfig) -> InjectOutput
     // When `/health` fails, nothing that the reads bring is used, so nobody waits for them.
     let ((health_res, status_res), startup) =
         tokio::try_join!(probes, reads).unwrap_or_else(|probes| (probes, None));
-    let line = notice(&cfg, &health_res, &status_res);
+    let line = notice(&cfg, &health_res, &status_res).followed_by(update::notice(&cfg));
 
     let mut root_key_403 = cfg.root_key_warning.clone();
     if root_key_403.is_none() && matches!(status_res, Err(Some(403))) {
