@@ -4,6 +4,14 @@ on:
   push:
     tags:
       - "v*"
+  # For a tag that its own run could not publish. That run always uses the workflow as it was at the
+  # tag, this one uses the current workflow for the same sources.
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: A tag that is not published yet, such as v0.5.1
+        required: true
+        type: string
   # Only builds. A dependency can fail on one of the targets, and that must not come up in the
   # middle of a release.
   pull_request:
@@ -19,6 +27,7 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
+  TAG: ${{ inputs.tag || github.ref_name }}
 
 jobs:
   build:
@@ -54,6 +63,9 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          # Empty, and so the commit that the run is about, unless a tag is given.
+          ref: ${{ inputs.tag && format('refs/tags/{0}', inputs.tag) }}
 
       - name: Activate Rust toolchain & target from rust-toolchain.toml
         shell: bash
@@ -95,11 +107,11 @@ jobs:
           codesign --verify --strict --verbose "$program"
 
       - name: Verify tag matches plugin.json version
-        if: github.event_name == 'push'
+        if: github.event_name != 'pull_request'
         shell: bash
         run: |
           set -euo pipefail
-          TAG_VERSION="${GITHUB_REF_NAME#v}"
+          TAG_VERSION="${TAG#v}"
           MANIFEST_VERSION="$(jq -r '.version' .antigravity-plugin/plugin.json)"
           if [ "${TAG_VERSION}" != "${MANIFEST_VERSION}" ]; then
             echo "Release tag v${TAG_VERSION} does not match plugin.json version ${MANIFEST_VERSION}" >&2
@@ -107,11 +119,11 @@ jobs:
           fi
 
       - name: Package flat archive & verify layout
-        if: github.event_name == 'push'
+        if: github.event_name != 'pull_request'
         shell: bash
         run: |
           set -euo pipefail
-          VERSION="${GITHUB_REF_NAME#v}"
+          VERSION="${TAG#v}"
           ARCHIVE="ov-agy-v${VERSION}-${{ matrix.target }}.${{ matrix.archive_ext }}"
           mkdir -p dist
           cp "target/${{ matrix.target }}/release/${{ matrix.bin_name }}" "dist/${{ matrix.bin_name }}"
@@ -133,7 +145,7 @@ jobs:
           rm -rf dist
 
       - name: Upload build artifact
-        if: github.event_name == 'push'
+        if: github.event_name != 'pull_request'
         uses: actions/upload-artifact@v4
         with:
           name: archive-${{ matrix.target }}
@@ -142,14 +154,30 @@ jobs:
   publish:
     name: Publish Release & Checksums
     needs: build
-    if: github.event_name == 'push'
+    if: github.event_name != 'pull_request'
     runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
+      # Its files may be in use already, and those of a second build have other checksums.
+      - name: Stop if the release is published already
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          published="$(gh release list --exclude-drafts --limit 100 --json tagName --jq '.[].tagName')"
+          if grep -qxF "$TAG" <<< "$published"; then
+            echo "$TAG is published already, so its files stay as they are." >&2
+            exit 1
+          fi
+
       # Before the download: checkout cleans the workspace.
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          # Empty, and so the commit that the run is about, unless a tag is given.
+          ref: ${{ inputs.tag && format('refs/tags/{0}', inputs.tag) }}
 
       - name: Download all archives
         uses: actions/download-artifact@v4
@@ -164,11 +192,12 @@ jobs:
           cat checksums.txt
 
       - name: Extract release notes from CHANGELOG.md
-        run: sh .github/scripts/release-notes.sh "${GITHUB_REF_NAME#v}" > release-notes.md
+        run: sh .github/scripts/release-notes.sh "${TAG#v}" > release-notes.md
 
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
+          tag_name: ${{ env.TAG }}
           files: |
             artifacts/ov-agy-v*
             artifacts/checksums.txt
