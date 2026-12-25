@@ -38,8 +38,10 @@ jobs:
             use_zigbuild: true
             bin_name: ov-agy
             archive_ext: tar.gz
+          # On an Intel machine, because GitHub runs out of the arm64 ones more often (see
+          # release-retry.yml). Apple's tools build for either.
           - target: aarch64-apple-darwin
-            os: macos-15
+            os: macos-15-intel
             use_zigbuild: false
             bin_name: ov-agy
             archive_ext: tar.gz
@@ -83,6 +85,14 @@ jobs:
       - name: Build release binary (macOS / Windows)
         if: ${{ !matrix.use_zigbuild }}
         run: cargo build --locked --release --target ${{ matrix.target }}
+
+      # An arm64 Mac refuses a program without a valid signature, and this machine cannot run it.
+      - name: Check the architecture and the signature (macOS)
+        if: matrix.target == 'aarch64-apple-darwin'
+        run: |
+          program="target/${{ matrix.target }}/release/${{ matrix.bin_name }}"
+          test "$(lipo -archs "$program")" = arm64
+          codesign --verify --strict --verbose "$program"
 
       - name: Verify tag matches plugin.json version
         if: github.event_name == 'push'

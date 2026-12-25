@@ -1,0 +1,44 @@
+name: Release Retry
+
+# GitHub is short of macOS machines and cancels a job that has waited 15 minutes for one. The release is
+# not published then, while a new installation of `main` already asks for its files.
+on:
+  workflow_run:
+    workflows: [Release]
+    types: [completed]
+
+permissions:
+  actions: write
+  checks: read
+
+jobs:
+  rerun:
+    name: Ask for a Machine Again
+    # Not for forks. After 12 attempts, which are three hours, a person has to look at it.
+    if: >-
+      github.event.workflow_run.conclusion != 'success' &&
+      github.event.workflow_run.run_attempt < 12 &&
+      github.event.workflow_run.head_repository.full_name == github.repository
+    runs-on: ubuntu-latest
+    steps:
+      - name: Start the jobs again that got no machine
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
+        run: |
+          set -euo pipefail
+          jobs="$(gh api "repos/$GH_REPO/actions/runs/$RUN_ID/jobs?per_page=100" \
+            --jq '.jobs[] | select(.conclusion != "success" and .conclusion != "skipped") | .id')"
+          if [ -z "$jobs" ]; then
+            echo "No job has failed."
+            exit 0
+          fi
+          for job in $jobs; do
+            why="$(gh api "repos/$GH_REPO/check-runs/$job/annotations" --jq '.[].message')"
+            if [[ "$why" != *"not acquired by Runner"* ]]; then
+              echo "Job $job ended for another reason, so nothing is started again."
+              exit 0
+            fi
+          done
+          gh run rerun "$RUN_ID" --failed
