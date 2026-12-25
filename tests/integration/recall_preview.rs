@@ -809,8 +809,8 @@ async fn a_search_that_failed_in_part_says_so() {
     assert!(note.contains("500"), "{note}");
 }
 
-/// The deadline is that of the hook for the same message, and an answer that comes later is an
-/// error.
+/// The deadline is that of the hook for the same message, unless a recall timed out before, and an
+/// answer that comes later is an error.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_deadline_is_that_of_the_hook() {
     let bench = Bench::start().await;
@@ -822,15 +822,24 @@ async fn the_deadline_is_that_of_the_hook() {
         bench.hook(question, &extra);
         bench.last_recall()["deadline_ms"].as_u64().unwrap()
     };
-    let rewrite = [("OPENVIKING_RECALL_REWRITE", "server")];
+    let short = ("OPENVIKING_RECALL_TIMEOUT_MS", "3800");
+    let rewrite = ("OPENVIKING_RECALL_REWRITE", "server");
     for (question, extra, deadline) in [
-        (QUESTION, &[][..], 3_800),
-        (&"a".repeat(2_250), &[], 9_400),
-        (&"a".repeat(5_000), &[], 15_000),
-        (QUESTION, &rewrite, 15_000),
+        (QUESTION, &[][..], 15_000),
+        (QUESTION, &[short], 3_800),
+        (&"a".repeat(2_250), &[short], 9_400),
+        (&"a".repeat(5_000), &[short], 15_000),
+        (QUESTION, &[short, rewrite], 15_000),
     ] {
         assert_eq!(same(question, extra, deadline), deadline);
     }
+    // After a recall that timed out, the hook waits less. No conversation waits for this one.
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+    let mut last = bench.last_recall();
+    last["timed_out_at_ms"] = json!(u64::try_from(now.unwrap().as_millis()).unwrap());
+    let path = bench.paths.plugin_data.join("last-recall.json");
+    fs::write(path, last.to_string()).unwrap();
+    assert_eq!(same(QUESTION, &[], 15_000), 3_800);
     // The hook has to answer agy in time, whatever the settings allow.
     let longest = [("OPENVIKING_RECALL_TIMEOUT_MS", "25000")];
     assert!(same(QUESTION, &longest, 26_000) <= 26_000);

@@ -13,6 +13,10 @@ that section as the GitHub release notes.
 
 ### Changed
 
+- Recall waits longer for a slow server. A short prompt gave up after 3.8 s and now has the
+  15 s of a long one. For five minutes after a recall that timed out, or until the server
+  answers one, short prompts wait 3.8 s as before, so a server that hangs does not hold up
+  every prompt. `recallTimeoutMs`, when set, limits short prompts at all times.
 - `ov-bench` compares with agent-hook-plugin 1.0.10, which came with OpenViking 0.6.0. With
   `--upstream`, every connection a plugin opens gets a connection of its own to the real
   server, so the times of a hook include connecting.

@@ -205,6 +205,7 @@ async fn build_report(args: &DoctorArgs) -> Result<DoctorReport, String> {
         .collect();
     let ok = !f.all().any(|finding| finding.level == DoctorLevel::Fail);
     let non_empty = |value: &str| (!value.is_empty()).then(|| value.to_string());
+    let recall_timed_out = cfg.recent_recall_timeout().is_some();
 
     Ok(DoctorReport {
         plugin_version: env!("CARGO_PKG_VERSION").to_string(),
@@ -235,10 +236,10 @@ async fn build_report(args: &DoctorArgs) -> Result<DoctorReport, String> {
         pending_wal_entries: wal_stats.entry_count,
         pending_wal_bytes: wal_stats.byte_size,
         data_dirs,
-        recall_timeout_ms: cfg.recall_timeout_ms,
+        recall_timeout_ms: cfg.short_recall_deadline_ms(recall_timed_out),
         recall_long_timeout_ms: cfg.recall_long_timeout_ms,
         recall_context_timeout_ms: cfg.recall_context_timeout_ms,
-        recall_deadline: cfg.recall_deadline_summary(),
+        recall_deadline: cfg.recall_deadline_summary(recall_timed_out),
         recall_query_expansion: cfg.effective_query_expansion().map(str::to_string),
         redact_secrets: cfg.redact_secrets,
         private_marker: cfg.private_marker.clone(),
@@ -752,7 +753,7 @@ fn toggles(cfg: &ResolvedConfig) -> String {
         "recall {} (limit {}, {}, query_expansion={}, peer scope {}, event decay protection {}, failed-command recall {}, skill experiences {}) · capture {} (tool calls {}, subagents {}, secret redaction {}) · {} · usage {}/{} · resource index {} · compaction re-inject, commit {} · idle sweep {} · private marker {}",
         on_off(cfg.auto_recall),
         cfg.recall_limit,
-        cfg.recall_deadline_summary(),
+        cfg.recall_deadline_summary(cfg.recent_recall_timeout().is_some()),
         cfg.effective_query_expansion().unwrap_or("server default"),
         cfg.recall_peer_scope,
         cfg.recall_events_decay_protection.as_deref().unwrap_or("off"),
@@ -1730,7 +1731,7 @@ async fn assess_health(
     if health.latency_ms > 1000 {
         f.warn(
             format!("/health took {} ms", health.latency_ms),
-            "SessionStart has OPENVIKING_SESSION_START_TIMEOUT_MS for all of its reads, and recall has OPENVIKING_RECALL_TIMEOUT_MS",
+            "SessionStart has OPENVIKING_SESSION_START_TIMEOUT_MS for all of its reads, and recall has OPENVIKING_RECALL_LONG_TIMEOUT_MS",
             "check the network path to the server",
         );
     }
@@ -2273,7 +2274,7 @@ fn check_activity(f: &mut Findings, dir: &DataDirReport) {
                 f.warn(
                     line,
                     recall.error.as_deref().unwrap_or(""),
-                    "check the server with the Server section above; a timeout means OPENVIKING_RECALL_TIMEOUT_MS is too short for this server",
+                    "check the server with the Server section above; after a timeout, a slow server needs a higher OPENVIKING_RECALL_LONG_TIMEOUT_MS, and OPENVIKING_RECALL_TIMEOUT_MS if you set it",
                 );
             } else if let Some(via) = fallback {
                 let (why, fix) = if via == "recall" {

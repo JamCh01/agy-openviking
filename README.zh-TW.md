@@ -313,11 +313,11 @@ OpenViking 0.6.0 起可以刪除若干天沒有使用的工作階段，但只在
 | `OPENVIKING_RECALL_MAX_TOKENS` | 伺服器預設 | 脈絡檢索的 token 預算（64–32000）。以每個 token 4 個字元換算（未設定時以 1600 token 計），也限制回退到 `/recall` 與 `find` 時注入的長度。 |
 | `OPENVIKING_RECALL_COMPRESS` / `OPENVIKING_RECALL_REWRITE` | 關閉 | 設為 `server` 或 `auto` 啟用伺服器端改寫（設定鍵為上游使用的 `recallCompress`，或舊名 `recallRewrite`；agy 沒有本機壓縮器，因此 `client` 不會啟用改寫）。改寫一律使用長提示的檢索時限。 |
 | `OPENVIKING_RECALL_COMPRESS_MAX_BULLETS` | 伺服器預設 | 改寫的要點數上限（`1`–`20`），僅在啟用改寫時以 `rewrite_max_bullets` 送出。 |
-| `OPENVIKING_RECALL_TIMEOUT_MS` | `3800` | `PreInvocation` 中短提示的檢索時限（`1000`–`25000`）。每個新提示都要等待檢索，因此短提示維持這個較短的時限。 |
-| `OPENVIKING_RECALL_LONG_TIMEOUT_MS` | `15000` | 長提示的檢索時限（`1000`–`25000`，不低於短提示的時限）。時限從 500 字元時的短時限線性增加到 4000 字元時的此值；一個 CJK 字元以三個字元計。伺服器需要這些時間：在正式環境的伺服器上，4000 字元以上的提示需要 4–7 秒，曾有一次達 9.4 秒。提示一律整段搜尋，因為每次測試中，截短後的查詢檢索到的記憶都不同。 |
+| `OPENVIKING_RECALL_TIMEOUT_MS` | *（未設定）* | `PreInvocation` 中短提示最多等待檢索多久（`1000`–`25000`）。未設定時與長提示一樣久，伺服器較慢時也等得到結果。檢索逾時後的五分鐘內是 3.8 秒，伺服器一有回應就恢復，因此卡住的伺服器不會拖住每個提示。 |
+| `OPENVIKING_RECALL_LONG_TIMEOUT_MS` | `15000` | 長提示的檢索時限（`1000`–`25000`，不低於已設定的短提示時限）。伺服器經常超過此時間時，可以調大。短提示的時限較短時，時限從 500 字元時的短時限線性增加到 4000 字元時的此值；一個 CJK 字元以三個字元計。伺服器需要這些時間：在正式環境的伺服器上，4000 字元以上的提示需要 4–7 秒，曾有一次達 9.4 秒。提示一律整段搜尋，因為每次測試中，截短後的查詢檢索到的記憶都不同。 |
 | `OPENVIKING_RECALL_CONTEXT_TIMEOUT_MS` | *（未設定）* | 所有提示共用的固定時限（上游名稱為 `recallContextTimeoutMs`；`1000`–`25000`，`0` 表示沿用上述規則）。任何時限都會在掛鉤 27 秒的預算耗盡前 1 秒截止。 |
 | `OPENVIKING_RECALL_EVENTS_DECAY_PROTECTION` | `30d` | 事件記憶在最後一次更新後的此時長內維持完整分數，之後才開始衰減（`off`，或 `7d`、`12h` 等時長）。 |
-| `OPENVIKING_RECALL_QUERY_EXPANSION` | 預算低於 10 秒時為 `off` | `auto` 或 `off`。伺服器的查詢擴展在短預算內跑不完，因此除非你指定模式，或把短提示的時限調到 10 秒以上，檢索都會送出 `off`。啟用擴展時，檢索會多等 5 秒，這是伺服器為這一步設定的上限。 |
+| `OPENVIKING_RECALL_QUERY_EXPANSION` | `off` | `auto` 或 `off`。伺服器的查詢擴展會讓每次檢索變慢，因此除非你指定模式，或把 `OPENVIKING_RECALL_TIMEOUT_MS` 設為 10 秒以上，檢索都會送出 `off`。啟用擴展時，檢索會多等 5 秒，這是伺服器為這一步設定的上限。 |
 | `OPENVIKING_RECALL_ON_ERROR` | `false` | 實驗性功能（個人設定中的 `recallOnError`；儲存庫內的設定檔不能設定它）。模型執行的指令以非零碼結束並輸出錯誤訊息時，`ov-agy` 會在模型進行下一步之前，以這條指令和其中的錯誤行搜尋你的經驗記憶，把提到相同詞語的最多 3 筆提供給模型。每個對話最多搜尋 5 次，同一個錯誤只搜尋一次，每次最多等 2 秒；子代理、私密輪次，以及關閉自動檢索時都不搜尋。指令與其中的錯誤行會送到你的 OpenViking 伺服器；啟用 `redactSecrets` 時會先去除憑證。 |
 | `OPENVIKING_SKILL_EXPERIENCE` | `false` | 實驗性功能（個人設定中的 `skillExperience`；儲存庫內的設定檔不能設定它）。模型開啟某個技能的 `SKILL.md` 時，`ov-agy` 會在模型進行下一步之前，為這個技能搜尋你的經驗記憶，把提到這個技能、或與其名稱和描述有兩個相同特徵詞的最多 3 筆提供給模型。每個對話最多搜尋 5 次，同一個技能只搜尋一次，每次最多等 2 秒；子代理、私密輪次，以及關閉自動檢索時都不搜尋。技能的名稱和描述會送到你的 OpenViking 伺服器；啟用 `redactSecrets` 時會先去除憑證。 |
 | `OPENVIKING_NO_AUTO_INJECT` | `false` | 略過啟動區塊（使用者與專案設定檔、記憶索引、技能清單）。每個提示的檢索仍維持啟用。 |
@@ -413,7 +413,7 @@ flowchart LR
 ### `PreInvocation`
 
 - 它依 `lastUserInput` 和對話紀錄（優先讀取 `transcript_full.jsonl`）辨識目前是哪一輪提問，為這一輪檢索程式開發所需的脈絡。子代理和 `/compact` 這類單獨的斜線指令不會觸發檢索。
-- 搜尋用的一律是完整的提示。檢索時限隨提示變長而增加，短提示是 3.8 秒，4000 字元以上是 15 秒。
+- 搜尋用的一律是完整的提示，檢索最多等待伺服器 15 秒。檢索逾時後的五分鐘內，短提示最多等 3.8 秒。
 - 事件記憶在 30 天內維持完整分數（`events_time_decay_protection`）。
 - 脈絡搜尋在伺服器出錯時（5xx），檢索改以 `find` 搜尋記憶和技能。如果伺服器不認得這種搜尋或其中某個欄位（404、405，或錯誤訊息指出該欄位的 400/422），例如 0.4.23 之前的 OpenViking，檢索會先試它舊的 `/api/v1/search/recall` 預設集。以 `OPENVIKING_RECALL_PEER_SCOPE=actor` 或 `OPENVIKING_RECALL_EXCLUDE_URIS` 限縮過範圍的檢索會直接停止，不會擴大搜尋範圍。
 - 啟用 `OPENVIKING_RECALL_ON_ERROR` 後，指令執行失敗時，它也會搜尋你的經驗記憶；啟用 `OPENVIKING_SKILL_EXPERIENCE` 後，模型開啟技能時也會。

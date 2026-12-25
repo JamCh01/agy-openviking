@@ -313,11 +313,11 @@ OpenViking 0.6.0 起可以删除若干天没有使用的会话，但只在有人
 | `OPENVIKING_RECALL_MAX_TOKENS` | 服务端默认 | 上下文召回的 token 预算（64–32000）。按每个 token 4 个字符换算（未设置时按 1600 token），也限制回退到 `/recall` 和 `find` 时注入的长度。 |
 | `OPENVIKING_RECALL_COMPRESS` / `OPENVIKING_RECALL_REWRITE` | 关闭 | 设为 `server` 或 `auto` 启用服务端改写（配置项为上游使用的 `recallCompress`，或旧名 `recallRewrite`；agy 没有本地压缩器，所以 `client` 不会启用改写）。改写总是使用长提示的召回时限。 |
 | `OPENVIKING_RECALL_COMPRESS_MAX_BULLETS` | 服务端默认 | 改写的要点条数上限（`1`–`20`），仅在启用改写时作为 `rewrite_max_bullets` 发送。 |
-| `OPENVIKING_RECALL_TIMEOUT_MS` | `3800` | `PreInvocation` 中短提示的召回时限（`1000`–`25000`）。每个新提示都要等待召回，所以短提示保持这个较短的时限。 |
-| `OPENVIKING_RECALL_LONG_TIMEOUT_MS` | `15000` | 长提示的召回时限（`1000`–`25000`，不低于短提示的时限）。时限从 500 字符时的短时限线性增加到 4000 字符时的这个值；一个 CJK 字符按三个字符计。服务端需要这些时间：在生产服务端上，4000 字符以上的提示要 4–7 秒，有一次达到 9.4 秒。提示总是整段搜索，因为每次测试中，截短后的查询召回的记忆都不一样。 |
+| `OPENVIKING_RECALL_TIMEOUT_MS` | *（未设置）* | `PreInvocation` 中短提示最多等召回多久（`1000`–`25000`）。不设置时和长提示一样久，服务端慢也等得到结果。召回超时后的五分钟内是 3.8 秒，服务端一有应答就恢复，所以卡死的服务端不会拖住每个提示。 |
+| `OPENVIKING_RECALL_LONG_TIMEOUT_MS` | `15000` | 长提示的召回时限（`1000`–`25000`，不低于已设置的短提示时限）。服务端经常超过这个时间时，可以调大。短提示的时限更短时，时限从 500 字符时的短时限线性增加到 4000 字符时的这个值；一个 CJK 字符按三个字符计。服务端需要这些时间：在生产服务端上，4000 字符以上的提示要 4–7 秒，有一次达到 9.4 秒。提示总是整段搜索，因为每次测试中，截短后的查询召回的记忆都不一样。 |
 | `OPENVIKING_RECALL_CONTEXT_TIMEOUT_MS` | *（未设置）* | 所有提示共用的固定时限（上游名称为 `recallContextTimeoutMs`；`1000`–`25000`，`0` 表示沿用上面的规则）。任何时限都会在钩子 27 秒的预算耗尽前 1 秒截止。 |
 | `OPENVIKING_RECALL_EVENTS_DECAY_PROTECTION` | `30d` | 事件记忆在最后一次更新后的这段时间内分数不衰减，之后才开始衰减（取值为 `off`，或 `7d`、`12h` 这样的时长）。 |
-| `OPENVIKING_RECALL_QUERY_EXPANSION` | 预算低于 10 秒时为 `off` | `auto` 或 `off`。服务端的查询扩展在短预算内跑不完，所以除非你指定模式，或把短提示的时限调到 10 秒以上，召回都会发送 `off`。开启扩展时，召回会多等 5 秒，这是服务端给这一步设定的上限。 |
+| `OPENVIKING_RECALL_QUERY_EXPANSION` | `off` | `auto` 或 `off`。服务端的查询扩展会让每次召回变慢，所以除非你指定模式，或把 `OPENVIKING_RECALL_TIMEOUT_MS` 设为 10 秒以上，召回都会发送 `off`。开启扩展时，召回会多等 5 秒，这是服务端给这一步设定的上限。 |
 | `OPENVIKING_RECALL_ON_ERROR` | `false` | 实验性功能（个人配置中的 `recallOnError`；仓库内的配置文件不能设置它）。模型执行的命令以非零码退出并输出了错误信息时，`ov-agy` 会在模型进行下一步之前，用这条命令和其中的错误行搜索你的经验记忆，把提到相同词语的最多 3 条给模型看。每个对话最多搜索 5 次，同一个错误只搜一次，每次最多等 2 秒；子 Agent、私密轮次，以及关闭自动召回时都不搜索。命令和其中的错误行会发送到你的 OpenViking 服务端；开启 `redactSecrets` 时会先去掉凭证。 |
 | `OPENVIKING_SKILL_EXPERIENCE` | `false` | 实验性功能（个人配置中的 `skillExperience`；仓库内的配置文件不能设置它）。模型打开某个技能的 `SKILL.md` 时，`ov-agy` 会在模型进行下一步之前，为这个技能搜索你的经验记忆，把提到这个技能、或与其名称和描述有两个相同特征词的最多 3 条给模型看。每个对话最多搜索 5 次，同一个技能只搜一次，每次最多等 2 秒；子 Agent、私密轮次，以及关闭自动召回时都不搜索。技能的名称和描述会发送到你的 OpenViking 服务端；开启 `redactSecrets` 时会先去掉凭证。 |
 | `OPENVIKING_NO_AUTO_INJECT` | `false` | 跳过启动块（画像、记忆索引、技能清单）。逐轮召回仍保持开启。 |
@@ -413,7 +413,7 @@ flowchart LR
 ### `PreInvocation`
 
 - 它根据 `lastUserInput` 和对话日志（优先读 `transcript_full.jsonl`）确定当前是哪一轮提问，为这一轮召回编程所需的上下文。子 Agent 和 `/compact` 这类单独的斜杠命令不触发召回。
-- 搜索用的总是完整的提示。召回时限随提示变长而增加，短提示是 3.8 秒，4000 字符及以上是 15 秒。
+- 搜索用的总是完整的提示，召回最多等服务端 15 秒。召回超时后的五分钟内，短提示最多等 3.8 秒。
 - 事件记忆在 30 天内分数不衰减（`events_time_decay_protection`）。
 - 上下文搜索在服务端出错时（5xx），召回改用 `find` 搜索记忆和技能。如果服务端不认识这种搜索或其中某个字段（返回 404、405，或返回指出该字段的 400/422），例如 0.4.23 之前的 OpenViking，召回先试它旧的 `/api/v1/search/recall` 预设。用 `OPENVIKING_RECALL_PEER_SCOPE=actor` 或 `OPENVIKING_RECALL_EXCLUDE_URIS` 收窄过范围的召回会直接停止，不会扩大搜索范围。
 - 开启 `OPENVIKING_RECALL_ON_ERROR` 后，命令执行失败时，它也会搜索你的经验记忆；开启 `OPENVIKING_SKILL_EXPERIENCE` 后，模型打开技能时也会。

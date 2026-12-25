@@ -14,7 +14,7 @@ use serde::Serialize;
 use serde_json::{json, Map, Value};
 
 use crate::git_peer::{self, PeerResolution};
-use crate::wire::ConversationState;
+use crate::wire::{ConversationState, LastRecallSnapshot};
 
 pub const DEFAULT_BASE_URL: &str = "http://127.0.0.1:1933";
 pub const DEFAULT_RECALL_LIMIT: usize = 6;
@@ -37,15 +37,18 @@ pub const IDLE_FALLBACK_GRACE_SECONDS: u64 = 1_800;
 pub const DEFAULT_RECALL_EVENTS_DECAY_PROTECTION: &str = "30d";
 /// Guard against pathological tool payloads; the server externalizes large tool output.
 pub const DEFAULT_CAPTURE_TOOL_MAX_CHARS: usize = 1_000_000;
-/// Recall deadline for a short prompt: a v0.5.8 server answers one in 1 to 2 s, and a short
-/// deadline keeps a stalled server from holding up every new prompt.
+/// Recall deadline for a short prompt after a recall that timed out. A v0.5.8 server answers one
+/// in 1 to 2 s, and a server that does not answer at all must not hold up every new prompt.
 pub const DEFAULT_RECALL_TIMEOUT_MS: u64 = 3_800;
-/// Recall deadline for a long prompt. On a v0.5.8 server the search took 3.9 s for 4,000
-/// characters and 3.7 to 9.4 s for 8,000 to 18,600, so 3.8 s dropped recall for every long
-/// prompt.
+/// For how long after such a recall. Then one prompt waits longer again, because a slow server
+/// may have been busy.
+pub const RECALL_TIMEOUT_MEMORY_MS: u64 = 300_000;
+/// Recall deadline for a long prompt, and usually for a short one. On a v0.5.8 server the search
+/// took 3.9 s for 4,000 characters and 3.7 to 9.4 s for 8,000 to 18,600, and there are servers
+/// that take as long for a short prompt.
 pub const DEFAULT_RECALL_LONG_TIMEOUT_MS: u64 = 15_000;
 /// Prompt weights (characters, a non-ASCII one counting `NON_ASCII_CHAR_WEIGHT`) between which
-/// the recall deadline rises linearly from `recallTimeoutMs` to `recallLongTimeoutMs`.
+/// the recall deadline rises linearly from that of a short prompt to `recallLongTimeoutMs`.
 pub const RECALL_SHORT_PROMPT_CHARS: usize = 500;
 pub const RECALL_LONG_PROMPT_CHARS: usize = 4_000;
 /// A CJK character costs the embedding and rerank models about as much as three ASCII ones.
@@ -53,8 +56,8 @@ pub const NON_ASCII_CHAR_WEIGHT: usize = 3;
 /// The server's query-expansion step runs before retrieval with a 5 s fuse
 /// (`retrieval.recall_intent_timeout_s`); a recall that lets it run gets this much more time.
 pub const QUERY_EXPANSION_ALLOWANCE_MS: u64 = 5_000;
-/// Below this short-prompt deadline recall asks for `query_expansion: "off"` unless the user
-/// chose a mode, so a short prompt is not held up by the expansion step.
+/// Unless `recallTimeoutMs` is at least this or the user chose a mode, recall asks for
+/// `query_expansion: "off"`, so a short prompt is not held up by the expansion step.
 pub const QUERY_EXPANSION_MIN_BUDGET_MS: u64 = 10_000;
 pub const DEFAULT_TIMEOUT_MS: u64 = 15_000;
 /// What a user writes into a message to keep its turn out of `OpenViking` (`privateMarker`).
@@ -191,13 +194,14 @@ pub struct ResolvedConfig {
     pub resume_archive_max_chars: usize,
     /// `SessionStart` starts the idle sweep unless `OPENVIKING_IDLE_SWEEP=0`.
     pub idle_sweep: bool,
-    /// Recall deadline for a short prompt (`recallTimeoutMs`).
-    pub recall_timeout_ms: u64,
+    /// Recall deadline for a short prompt (`recallTimeoutMs`). `None` gives it that of a long
+    /// one, except shortly after a recall that timed out.
+    pub recall_timeout_ms: Option<u64>,
     /// Recall deadline for a long prompt (`recallLongTimeoutMs`), never below
     /// `recall_timeout_ms`.
     pub recall_long_timeout_ms: u64,
     /// One fixed recall deadline for every prompt (`recallContextTimeoutMs`, the upstream
-    /// key); `None` lets the deadline follow the prompt.
+    /// key); `None` leaves it to the two above.
     pub recall_context_timeout_ms: Option<u64>,
     /// `auto` or `off` when configured; otherwise derived from `recall_timeout_ms`.
     pub recall_query_expansion: Option<String>,
@@ -911,14 +915,13 @@ impl ResolvedConfig {
 
         let recall_timeout_ms = env_u64(env, "OPENVIKING_RECALL_TIMEOUT_MS")
             .or_else(|| layer_u64(&layers, &["recallTimeoutMs"]))
-            .unwrap_or(DEFAULT_RECALL_TIMEOUT_MS)
-            .clamp(1_000, 25_000);
+            .map(|ms| ms.clamp(1_000, 25_000));
         let recall_long_timeout_ms = env_u64(env, "OPENVIKING_RECALL_LONG_TIMEOUT_MS")
             .or_else(|| layer_u64(&layers, &["recallLongTimeoutMs"]))
             .unwrap_or(DEFAULT_RECALL_LONG_TIMEOUT_MS)
             .clamp(1_000, 25_000)
-            .max(recall_timeout_ms);
-        // Upstream's key; 0 keeps the deadline that follows the prompt.
+            .max(recall_timeout_ms.unwrap_or_default());
+        // Upstream's key; 0 leaves the deadline to the two above.
         let recall_context_timeout_ms = env_u64(env, "OPENVIKING_RECALL_CONTEXT_TIMEOUT_MS")
             .or_else(|| layer_u64(&layers, &["recallContextTimeoutMs"]))
             .filter(|ms| *ms > 0)
@@ -1083,32 +1086,55 @@ impl ResolvedConfig {
             .join(format!("{safe_name}.lock"))
     }
 
-    /// `query_expansion` to send with recall: the configured mode, or `off` when the recall
-    /// budget is too short for the server's expansion step to finish.
+    /// `query_expansion` to send with recall: the configured mode, or `off` unless the user gave
+    /// a short prompt enough time for the server's expansion step.
     #[must_use]
     pub fn effective_query_expansion(&self) -> Option<&str> {
         match self.recall_query_expansion.as_deref() {
             Some(mode) => Some(mode),
-            None if self.recall_timeout_ms < QUERY_EXPANSION_MIN_BUDGET_MS => Some("off"),
-            None => None,
+            None if self.recall_timeout_ms >= Some(QUERY_EXPANSION_MIN_BUDGET_MS) => None,
+            None => Some("off"),
+        }
+    }
+
+    /// When a recall last timed out, if that was a short while ago and the server has not
+    /// answered one since.
+    #[must_use]
+    pub fn recent_recall_timeout(&self) -> Option<u64> {
+        let last = read_json_optional::<LastRecallSnapshot>(&self.last_recall_path())?;
+        let at = last.timed_out_at_ms?;
+        (now_epoch_ms().abs_diff(at) < RECALL_TIMEOUT_MEMORY_MS).then_some(at)
+    }
+
+    /// The recall deadline of a short prompt. `timed_out` says that a recall did, a short while
+    /// ago.
+    #[must_use]
+    pub fn short_recall_deadline_ms(&self, timed_out: bool) -> u64 {
+        let long = self.recall_long_timeout_ms;
+        match self.recall_timeout_ms {
+            Some(own) => own,
+            None if timed_out => DEFAULT_RECALL_TIMEOUT_MS.min(long),
+            None => long,
         }
     }
 
     /// How long recall may take for `query`, before the `PreInvocation` budget caps it.
+    /// `timed_out` says that a recall ran out of time a short while ago
+    /// ([`Self::recent_recall_timeout`]).
     ///
     /// `recallContextTimeoutMs` fixes one deadline for every prompt. Otherwise the deadline
-    /// rises linearly from `recallTimeoutMs` at `RECALL_SHORT_PROMPT_CHARS` to
+    /// rises linearly from that of a short prompt at `RECALL_SHORT_PROMPT_CHARS` to
     /// `recallLongTimeoutMs` at `RECALL_LONG_PROMPT_CHARS`, a rewrite always gets the long
     /// deadline, and a recall that lets the server expand the query gets
     /// `QUERY_EXPANSION_ALLOWANCE_MS` on top. The query itself is never shortened: a cut
     /// query returns different memories.
     #[must_use]
-    pub fn recall_deadline(&self, query: &str) -> Duration {
+    pub fn recall_deadline(&self, query: &str, timed_out: bool) -> Duration {
         if let Some(fixed) = self.recall_context_timeout_ms {
             return Duration::from_millis(fixed);
         }
-        let short = self.recall_timeout_ms;
-        let long = self.recall_long_timeout_ms.max(short);
+        let short = self.short_recall_deadline_ms(timed_out);
+        let long = self.recall_long_timeout_ms;
         let retrieval = if self.recall_rewrite.is_some() {
             long
         } else {
@@ -1133,18 +1159,20 @@ impl ResolvedConfig {
 
     /// `recall_deadline` in words, for `doctor` and `status`.
     #[must_use]
-    pub fn recall_deadline_summary(&self) -> String {
+    pub fn recall_deadline_summary(&self, timed_out: bool) -> String {
         if let Some(fixed) = self.recall_context_timeout_ms {
             return format!("{fixed} ms fixed");
         }
-        let short = self.recall_timeout_ms;
-        let long = self.recall_long_timeout_ms.max(short);
+        let short = self.short_recall_deadline_ms(timed_out);
+        let long = self.recall_long_timeout_ms;
         let base = if self.recall_rewrite.is_some() {
             format!("{long} ms (rewrite)")
         } else if long == short {
             format!("{short} ms")
-        } else {
+        } else if self.recall_timeout_ms.is_some() {
             format!("{short}–{long} ms by prompt length")
+        } else {
+            format!("{short}–{long} ms by prompt length (after a timeout)")
         };
         if self.effective_query_expansion() == Some("off") {
             base
@@ -2524,10 +2552,57 @@ mod tests {
         ResolvedConfig::load_with_env(Some(temp.path()), &map)
     }
 
+    /// A slow server gets the time it needs, a stuck one holds up few prompts.
+    #[test]
+    fn a_short_prompt_gets_less_time_only_after_a_recall_timed_out() {
+        let both = |plugin: Value, env: &[(&str, &str)]| {
+            let cfg = plugin_config(&plugin, env);
+            [false, true].map(|timed_out| cfg.recall_deadline("short", timed_out).as_millis())
+        };
+        let env = |ms| [("OPENVIKING_RECALL_TIMEOUT_MS", ms)];
+        assert_eq!(both(serde_json::json!({}), &[]), [15_000, 3_800]);
+        let long = serde_json::json!({"recallLongTimeoutMs": 20_000});
+        assert_eq!(both(long, &[]), [20_000, 3_800]);
+        // The user's own limit for a short prompt holds at all times, the default one as well.
+        let own = serde_json::json!({"recallTimeoutMs": 3_800});
+        assert_eq!(both(own, &[]), [3_800, 3_800]);
+        assert_eq!(both(serde_json::json!({}), &env("5000")), [5_000, 5_000]);
+        // A limit for long prompts is one for short prompts too.
+        let less = serde_json::json!({"recallLongTimeoutMs": 2_000});
+        assert_eq!(both(less, &[]), [2_000, 2_000]);
+        // One deadline for every prompt and that of a rewrite do not depend on it.
+        let fixed = serde_json::json!({"recallContextTimeoutMs": 9_000});
+        assert_eq!(both(fixed, &[]), [9_000, 9_000]);
+        let rewrite = serde_json::json!({"recallCompress": "server"});
+        assert_eq!(both(rewrite, &[]), [15_000, 15_000]);
+        // The longer wait does not bring the server's query expansion back.
+        let cfg = plugin_config(&serde_json::json!({}), &[]);
+        assert_eq!(cfg.effective_query_expansion(), Some("off"));
+
+        assert_eq!(cfg.recall_deadline_summary(false), "15000 ms");
+        assert_eq!(
+            cfg.recall_deadline_summary(true),
+            "3800–15000 ms by prompt length (after a timeout)"
+        );
+        let cfg = plugin_config(&serde_json::json!({"recallTimeoutMs": 3_800}), &[]);
+        for timed_out in [false, true] {
+            assert_eq!(
+                cfg.recall_deadline_summary(timed_out),
+                "3800–15000 ms by prompt length"
+            );
+        }
+    }
+
     #[test]
     fn recall_deadline_follows_the_prompt_length() {
+        let plugin_config = |plugin: &Value, env: &[(&str, &str)]| {
+            let mut plugin = plugin.clone();
+            let own = plugin.as_object_mut().unwrap();
+            own.entry("recallTimeoutMs").or_insert(3_800.into());
+            plugin_config(&plugin, env)
+        };
         let cfg = plugin_config(&serde_json::json!({}), &[]);
-        let ms = |chars: usize| cfg.recall_deadline(&"a".repeat(chars)).as_millis();
+        let ms = |chars: usize| cfg.recall_deadline(&"a".repeat(chars), false).as_millis();
         assert_eq!(ms(40), 3_800);
         assert_eq!(ms(RECALL_SHORT_PROMPT_CHARS), 3_800);
         assert_eq!(ms(2_250), 9_400, "halfway between 500 and 4000 characters");
@@ -2535,29 +2610,35 @@ mod tests {
         assert_eq!(ms(8_448), 15_000);
         assert_eq!(ms(10_169), 15_000);
         // A CJK character carries about three ASCII characters' worth of text.
-        assert_eq!(cfg.recall_deadline(&"记".repeat(1_400)).as_millis(), 15_000);
+        assert_eq!(
+            cfg.recall_deadline(&"记".repeat(1_400), false).as_millis(),
+            15_000
+        );
         assert_eq!(prompt_weight("ab记"), 5);
         assert_eq!(cfg.effective_query_expansion(), Some("off"));
         assert_eq!(
-            cfg.recall_deadline_summary(),
+            cfg.recall_deadline_summary(false),
             "3800–15000 ms by prompt length"
         );
 
         // Expansion gets its server-side fuse on top; a rewrite always gets the long deadline.
         let auto = plugin_config(&serde_json::json!({"recallQueryExpansion": "auto"}), &[]);
-        assert_eq!(auto.recall_deadline("short").as_millis(), 8_800);
+        assert_eq!(auto.recall_deadline("short", false).as_millis(), 8_800);
         assert_eq!(
-            auto.recall_deadline_summary(),
+            auto.recall_deadline_summary(false),
             "3800–15000 ms by prompt length + 5000 ms query expansion"
         );
         let rewrite = plugin_config(&serde_json::json!({"recallCompress": "server"}), &[]);
-        assert_eq!(rewrite.recall_deadline("short").as_millis(), 15_000);
-        assert_eq!(rewrite.recall_deadline_summary(), "15000 ms (rewrite)");
+        assert_eq!(rewrite.recall_deadline("short", false).as_millis(), 15_000);
+        assert_eq!(rewrite.recall_deadline_summary(false), "15000 ms (rewrite)");
 
         // Upstream's fixed deadline wins; 0 keeps the rule above.
         let fixed = plugin_config(&serde_json::json!({"recallContextTimeoutMs": 9_000}), &[]);
-        assert_eq!(fixed.recall_deadline(&"a".repeat(9_000)).as_millis(), 9_000);
-        assert_eq!(fixed.recall_deadline_summary(), "9000 ms fixed");
+        assert_eq!(
+            fixed.recall_deadline(&"a".repeat(9_000), false).as_millis(),
+            9_000
+        );
+        assert_eq!(fixed.recall_deadline_summary(false), "9000 ms fixed");
         let zero = plugin_config(&serde_json::json!({"recallContextTimeoutMs": 0}), &[]);
         assert_eq!(zero.recall_context_timeout_ms, None);
 
@@ -2568,14 +2649,17 @@ mod tests {
         );
         assert_eq!(slow.recall_long_timeout_ms, 12_000);
         assert_eq!(
-            slow.recall_deadline(&"a".repeat(9_000)).as_millis(),
+            slow.recall_deadline(&"a".repeat(9_000), false).as_millis(),
             12_000 + 5_000
         );
         let env = plugin_config(
             &serde_json::json!({}),
             &[("OPENVIKING_RECALL_LONG_TIMEOUT_MS", "20000")],
         );
-        assert_eq!(env.recall_deadline(&"a".repeat(9_000)).as_millis(), 20_000);
+        assert_eq!(
+            env.recall_deadline(&"a".repeat(9_000), false).as_millis(),
+            20_000
+        );
     }
 
     #[test]

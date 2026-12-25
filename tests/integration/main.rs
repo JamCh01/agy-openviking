@@ -48,6 +48,7 @@ mod server_certificate;
 mod server_conf;
 mod session_config;
 mod skill_experience;
+mod slow_server;
 mod statusline;
 mod updates;
 

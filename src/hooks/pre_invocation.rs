@@ -22,8 +22,8 @@ use crate::wire::{
 };
 
 /// Hard cap below the 30 s hook timeout in `hooks.json`; the recall request itself is bounded
-/// by a deadline that follows the prompt (`ResolvedConfig::recall_deadline`, 3.8 s for a
-/// short prompt and 15 s for a long one by default) and by what is left of this budget.
+/// by `ResolvedConfig::recall_deadline` (15 s by default, less for a short prompt after a recall
+/// that timed out) and by what is left of this budget.
 const PRE_INVOCATION_BUDGET: Duration = Duration::from_secs(27);
 /// Kept free after recall for the state write and the reply.
 const REPLY_MARGIN: Duration = Duration::from_secs(1);
@@ -593,7 +593,11 @@ async fn recall(
         );
         return None;
     }
-    let request_timeout = cfg.recall_deadline(&query).min(left);
+    let timed_out_at_ms = cfg.recent_recall_timeout();
+    let most = cfg.recall_deadline(&query, false).min(left);
+    let request_timeout = cfg
+        .recall_deadline(&query, timed_out_at_ms.is_some())
+        .min(left);
 
     // The server creates the session a search names, to remember what it already returned, so a
     // conversation that must not be captured names none.
@@ -617,6 +621,7 @@ async fn recall(
         error: None,
         via: None,
         deadline_ms: u64::try_from(request_timeout.as_millis()).ok(),
+        timed_out_at_ms: None,
     };
     let recalled = match searched {
         Ok(recalled) => {
@@ -631,6 +636,12 @@ async fn recall(
             );
             snapshot.outcome = "failed".to_string();
             snapshot.error = Some(err.to_string().chars().take(300).collect());
+            // Running out of less time than that does not put the next long wait off.
+            snapshot.timed_out_at_ms = if err.is_timeout() && request_timeout == most {
+                Some(snapshot.timestamp_ms)
+            } else {
+                timed_out_at_ms
+            };
             let _ = config::write_json_atomic(&cfg.last_recall_path(), &snapshot);
             let _ = config::update_conversation_state_with_budget(
                 cfg,

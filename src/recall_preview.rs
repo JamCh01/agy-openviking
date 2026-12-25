@@ -154,7 +154,8 @@ async fn search(cfg: &ResolvedConfig, query: RecallQuery, show: bool, report: &m
     if query.redacted {
         report.note("redactSecrets removed credentials from the question");
     }
-    let deadline = cfg.recall_deadline(&query.text).min(RECALL_BUDGET);
+    // A recall that timed out before does not shorten this one, because no conversation waits.
+    let deadline = cfg.recall_deadline(&query.text, false).min(RECALL_BUDGET);
     let client = OvClient::try_new(cfg.clone());
     let started = Instant::now();
     let searched = match client {

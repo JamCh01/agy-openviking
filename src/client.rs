@@ -68,6 +68,12 @@ impl ClientError {
         }
     }
 
+    /// Whether the time ran out, while connecting or while waiting for the answer.
+    #[must_use]
+    pub fn is_timeout(&self) -> bool {
+        matches!(self, ClientError::Transport(err) if err.is_timeout())
+    }
+
     /// Returns the upstream HTTP status code when available.
     #[must_use]
     pub fn status_code(&self) -> Option<u16> {
