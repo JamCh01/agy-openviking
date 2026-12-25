@@ -17,6 +17,11 @@ that section as the GitHub release notes.
   `--upstream`, every connection a plugin opens gets a connection of its own to the real
   server, so the times of a hook include connecting.
 
+### Fixed
+
+- On Linux, `ov-agy status` and `ov-agy doctor` could show another agy product right after
+  `ov-agy forget --yes`, because its marks in all products got the same file time.
+
 ## [0.5.0] - 2026-12-25
 
 Version 0.4.1 and earlier cannot update themselves. To get this version, run the install
