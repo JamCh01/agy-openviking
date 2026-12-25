@@ -450,27 +450,30 @@ It replays offline queues and removes state that has been idle for 30 days once 
 
 ## Compared with the Official Plugin
 
-OpenViking ships its own Antigravity integration, the `openviking-memory` plugin (see [Install](#install)). On December 14, 2026, v0.3.1 and v0.4.0 of this plugin (v0.4.0 measured as commit 99b93a0, the same code before the version bump) and the official plugin 1.0.4 ran the same sessions in the real agy CLI 1.5.30: 10 launches and 37 turns, with synthetic prompts. Reads went to an OpenViking v0.5.8 server and writes to a local server that recorded them. It was one run on one machine, so treat the timings as rough. The harness is in [`bench/`](bench/README.md#live-runs-in-the-real-agy-ov-bench-live).
+OpenViking ships its own Antigravity integration, the `openviking-memory` plugin (see [Install](#install)). On December 25, 2026, v0.5.0 of this plugin and the official plugin 1.0.10 ran the same sessions in the real agy CLI 1.6.4: 7 launches and 25 turns, with synthetic prompts. Reads went to an OpenViking v0.6.0 server and writes to a local server that recorded them. It was one run on one machine, so treat the timings as rough. The harness is in [`bench/`](bench/README.md#live-runs-in-the-real-agy-ov-bench-live).
 
-| Check | v0.3.1 | v0.4.0 | Official 1.0.4 |
-| :--- | :--- | :--- | :--- |
-| Recall for a 33-character Chinese prompt | 10 memories, 0.7 s | 10 memories, 0.6 s | 10 memories, 2.0 s |
-| Recall for an 8,448-character prompt | 10 memories, 3.1 s | 10 memories, 3.5 s | 10 memories, 3.1 s |
-| Recall for a 10,169-character prompt | none, timed out at 3.8 s | 10 memories, 4.3 s | 10 memories, 5.0 s |
-| Injected at session start | 8,272 characters | 8,272 characters | 27,225 characters |
-| Injected after `/compact`, with recall | 12,309 characters | 12,309 characters | 30,557 characters |
-| Session committed after `/compact` | yes | yes | no |
-| Captured messages with a timestamp | 22 of 22 | 22 of 22 | 0 of 22 |
-| Parts stored per tool call (the call and its result) | 1 | 1 | 2 |
-| `read_file` given a `viking://` path | denied | denied | denied |
-| Queued messages sent to a different server after a switch | 0 | 0 | 1 |
-| Made-up credentials sent with redaction on, of 6 | no such option | 0 | no such option |
-| Hook failures | 0 | 0 | 0 |
+| Check | v0.5.0 | Official 1.0.10 |
+| :--- | :--- | :--- |
+| Recall for a 33-character Chinese prompt | 10 memories, 0.7 s | 10 memories, 0.7 s |
+| Recall for an 8,448-character prompt | 10 memories, 3.5 s | 10 memories, 3.5 s |
+| Recall for a 10,169-character prompt | 10 memories, 3.6 s | 10 memories, 5.6 s |
+| Injected at session start | 7,943 characters | 26,160 characters |
+| Injected after `/compact`, with recall | 12,295 characters | 29,807 characters |
+| Session committed after `/compact` | yes | no |
+| Captured messages with a timestamp | 24 of 24 | 0 of 22 |
+| Parts stored per tool call (the call and its result) | 1 | 2 |
+| `read_file` given a `viking://` path | denied | denied |
+| Queued messages sent to a different server after a switch | 0 | 1 |
+| Made-up credentials sent with redaction on, of 6 | 0 | no such option |
+| Hook failures | 0 | 0 |
 
-- The server answered faster than in earlier replays of the same prompts (3.1–5.0 s, against 3.9–9.4 s), so v0.3.1 missed only the longer prompt, by about 50 ms. v0.4.0 raises the deadline with the prompt's length, up to 15 s.
-- Redaction is off by default (`redactSecrets`). With it off, all three sent all 6 credentials, and 2 of them also went into search queries. With it on, v0.4.0 kept 5 strings that only look like credentials.
-- After a two-turn outage, all three delivered the queued messages on the first turn after it, each once and in order. When the session then moved to another server and API key, the official plugin sent a message queued for the old server to the new one.
-- MCP startup, from `initialize` to `tools/list`, was measured once per plugin (v0.3.1 1.5 s, v0.4.0 1.2 s, official 0.8 s). Server latency varied by more than the pipelining in v0.4.0 saves, so a single sample cannot compare them.
+- Both plugins got the same 10 memories for each of these prompts. Most of the time goes to the server, whose speed varies. In the session with v0.5.0 the model called two more tools, hence 24 messages instead of 22.
+- Redaction is off by default (`redactSecrets`). With it off, both sent all 6 credentials, and 2 of them also went into search queries. With it on, v0.5.0 kept 5 strings that only look like credentials.
+- After a two-turn outage, both delivered the queued messages on the first turn after it, each once and in order. When the session then moved to another server and API key, the official plugin sent a message queued for the old server to the new one.
+- In replays against a local server that answers at once, the hooks of v0.5.0 took 26–58 ms and those of the official plugin 68–200 ms, each a median of 20 runs. The MCP proxies held 8 MB and 93 MB of memory.
+- MCP startup, from `initialize` to `tools/list`, was measured once per plugin: 1.4 s with v0.5.0 and 1.1 s with the official plugin. Nearly all of it is round trips to the server, so a single sample cannot compare them.
+- The official plugin was better in two checks outside this run. For a short prompt it waited for a server that took 5 to 10 s, while v0.5.0 gave up after 3.8 s. It accepted a self-signed certificate made with `openssl req -x509`, which v0.5.0 refused. Both are fixed in this repository since then.
+- The official plugin runs wherever Node.js does. This one needs no runtime, but there is no prebuilt binary for Intel Macs.
 
 ## Related Efforts
 
