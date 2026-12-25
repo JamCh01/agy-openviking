@@ -11,6 +11,24 @@ that section as the GitHub release notes.
 
 ## [Unreleased]
 
+## [0.5.1] - 2026-12-25
+
+Recall now waits for a server that takes longer than 3.8 s, and a server with a self-signed
+certificate works. From 0.5.0, `ov-agy update` installs this version:
+
+```bash
+~/.gemini/config/plugins/openviking/scripts/ov-agy update
+```
+
+Version 0.4.1 and earlier cannot update themselves. They need the install command once more:
+
+```bash
+agy plugin install https://github.com/JamCh01/agy-openviking
+```
+
+These changes ran in tests and in replays of synthetic sessions, not yet in a live agy
+conversation.
+
 ### Changed
 
 - Recall waits longer for a slow server. A short prompt gave up after 3.8 s and now has the
@@ -512,7 +530,8 @@ run against a stand-in server so far. Without `--yes`, both only show what they 
   `scripts/ov-agy` downloads the matching one on first use and checks it against
   `checksums.txt`.
 
-[Unreleased]: https://github.com/JamCh01/agy-openviking/compare/v0.5.0...HEAD
+[Unreleased]: https://github.com/JamCh01/agy-openviking/compare/v0.5.1...HEAD
+[0.5.1]: https://github.com/JamCh01/agy-openviking/compare/v0.5.0...v0.5.1
 [0.5.0]: https://github.com/JamCh01/agy-openviking/compare/v0.4.1...v0.5.0
 [0.4.1]: https://github.com/JamCh01/agy-openviking/compare/v0.4.0...v0.4.1
 [0.4.0]: https://github.com/JamCh01/agy-openviking/compare/v0.3.1...v0.4.0
