@@ -47,7 +47,7 @@
 1. macOS または Linux 上の **Google Antigravity CLI（`agy`）**。Intel Mac 向けのビルド済みバイナリはないため、[ソースからビルド](#ソースからのビルドローカル開発)してください。Windows は未検証です。フックと MCP サーバーは `sh ./scripts/ov-agy` を起動するため、Git for Windows の `sh` が `PATH` 上に必要です（インストール時に「Use Git and optional Unix tools from the Command Prompt」を選んでください）。
 2. **OpenViking サーバー**。ローカル（`http://127.0.0.1:1933`）で動いているか、HTTPS で接続できる必要があります。
    - **アイドル時のコミット**：agy にはセッション終了イベントがないため、アイドル状態になった会話はサーバーにコミットさせます。それには OpenViking 0.4.14 以降と、サーバーの `ov.conf` の `"memory": {"session_auto_commit": {"enabled": true}}` が必要です。
-   - **TLS**：`ov-agy` は rustls を使い、同梱の Mozilla ルート証明書と OS の証明書ストア（macOS のキーチェーン、Linux の CA バンドル、Windows の証明書ストア。`SSL_CERT_FILE` / `SSL_CERT_DIR` を設定するとストアの代わりにそれを使います）を信頼します。ストアにないプライベート CA は、その PEM ファイルを `OPENVIKING_CA_CERTS` に指定してください。
+   - **TLS**：`ov-agy` は rustls を使い、同梱の Mozilla ルート証明書と OS の証明書ストア（macOS のキーチェーン、Linux の CA バンドル、Windows の証明書ストア。`SSL_CERT_FILE` / `SSL_CERT_DIR` を設定するとストアの代わりにそれを使います）を信頼します。ストアにないプライベート CA は、その PEM ファイルを `OPENVIKING_CA_CERTS` に指定してください。サーバーが自己署名証明書を使っている場合は、その証明書を指定します。証明書の `subjectAltName` にサーバーのホスト名が必要です。
 
 ### ワンライナーでのリモートインストール
 
@@ -299,7 +299,7 @@ OpenViking 0.6.0 以降は、数日間使われていないセッションを削
 | `OPENVIKING_USER` | *(空)* | trusted モードで使うユーザー。`X-OpenViking-User` として送信されます。 |
 | `OPENVIKING_AUTH_MODE` | `api_key`（アカウントまたはユーザーを設定した場合は `trusted`） | `trusted` はアカウントとユーザーのヘッダーを送信します。`api_key` ではキーだけで ID が決まります。 |
 | `OPENVIKING_EXTRA_HEADERS` | *(空)* | サーバーの手前にあるゲートウェイ（たとえば Cloudflare Access）向けに、追加のリクエストヘッダーを指定する JSON オブジェクト。`Authorization`、`X-API-Key`、`Accept`、`Content-Type` と MCP ヘッダーは上書きできません。 |
-| `OPENVIKING_CA_CERTS` | *(空)* | 追加で信頼する CA 証明書の PEM バンドル。同梱の Mozilla ルート証明書と OS の証明書ストアに加えて使われます。`ovcli.conf` の `plugin.antigravity` ブロックの `caCerts` でも指定でき、未設定なら Node 版 OpenViking プラグインが読む `NODE_EXTRA_CA_CERTS` を使います。リポジトリ内の設定ファイルからは指定できません。 |
+| `OPENVIKING_CA_CERTS` | *(空)* | 追加で信頼する証明書の PEM バンドル（プライベート CA の証明書、またはサーバー自身の自己署名証明書）。同梱の Mozilla ルート証明書と OS の証明書ストアに加えて使われます。`ovcli.conf` の `plugin.antigravity` ブロックの `caCerts` でも指定でき、未設定なら Node 版 OpenViking プラグインが読む `NODE_EXTRA_CA_CERTS` を使います。リポジトリ内の設定ファイルからは指定できません。 |
 | `OPENVIKING_PEER_ID` | 自動（Git リモートまたはディレクトリ名） | リポジトリの peer ID（`X-OpenViking-Actor-Peer`）を直接指定します。 |
 | `OPENVIKING_PEER_SOURCE` | `git` | peer ID が未設定のときに peer を導出する方法：`git`（`origin` リモート、なければリポジトリのルート）、`cwd`、`none`、または `{git_remote}`・`{git_root}`・`{cwd}`・`{dir}`・`{harness}` を使えるテンプレート。 |
 | `OPENVIKING_HOME` | `~/.openviking` | OpenViking の設定とログのベースディレクトリ。 |

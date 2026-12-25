@@ -21,10 +21,12 @@ fs4 = "0.12"
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
 hex = "0.4"
 regex = "1"
-# rustls with two root sets: the bundled Mozilla roots and the operating system's trust store.
-reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "rustls-tls-native-roots", "json", "stream"] }
+# `src/tls.rs` decides which servers to trust, so reqwest brings no roots of its own.
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-manual-roots", "json", "stream"] }
 # Reads agy's index of conversations. `.cargo/config.toml` leaves out the parts it does not need.
 rusqlite = { version = "0.44", default-features = false, features = ["bundled"] }
+# The version has to be the one that reqwest uses.
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 rustls-native-certs = "0.8"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -32,6 +34,7 @@ sha2 = "0.10"
 thiserror = "2"
 tokio = { version = "1", default-features = false, features = ["rt", "io-std", "io-util", "time", "macros", "net", "sync"] }
 url = "2"
+webpki-roots = "1"
 
 [dev-dependencies]
 axum = "0.8"

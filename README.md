@@ -47,7 +47,7 @@
 1. **Google Antigravity CLI (`agy`)** on macOS or Linux. There is no prebuilt binary for Intel Macs, so [build the plugin from source](#build-from-source-local-development) there. Windows is untested: the hooks and the MCP server start `sh ./scripts/ov-agy`, so `sh` from Git for Windows must be on `PATH` (choose "Use Git and optional Unix tools from the Command Prompt" when installing it).
 2. **OpenViking Server**, running locally (`http://127.0.0.1:1933`) or reachable over HTTPS.
    - **Idle commits**: agy has no session-end event, so let the server commit quiet conversations. This takes OpenViking 0.4.14 or later with `"memory": {"session_auto_commit": {"enabled": true}}` in its `ov.conf`.
-   - **TLS**: `ov-agy` uses rustls and trusts the bundled Mozilla roots plus the operating system's trust store (macOS keychain, the Linux CA bundle, the Windows store; `SSL_CERT_FILE` / `SSL_CERT_DIR` replace that store when set). For a private CA outside the store, point `OPENVIKING_CA_CERTS` at its PEM file.
+   - **TLS**: `ov-agy` uses rustls and trusts the bundled Mozilla roots plus the operating system's trust store (macOS keychain, the Linux CA bundle, the Windows store; `SSL_CERT_FILE` / `SSL_CERT_DIR` replace that store when set). For a private CA outside the store, point `OPENVIKING_CA_CERTS` at its PEM file. For a server with a self-signed certificate, point it at that certificate, which has to name the server's host in its `subjectAltName`.
 
 ### One-Line Remote Install
 
@@ -299,7 +299,7 @@ Filters, debug logging, timeouts and other behavior come from your personal conf
 | `OPENVIKING_USER` | *(empty)* | User for trusted mode, sent as `X-OpenViking-User`. |
 | `OPENVIKING_AUTH_MODE` | `api_key`, or `trusted` when an account or user is set | `trusted` sends the account and user headers; with `api_key` the key alone carries the identity. |
 | `OPENVIKING_EXTRA_HEADERS` | *(empty)* | JSON object of extra request headers for a gateway in front of the server (for example Cloudflare Access). `Authorization`, `X-API-Key`, `Accept`, `Content-Type` and the MCP headers cannot be overridden. |
-| `OPENVIKING_CA_CERTS` | *(empty)* | PEM bundle of extra trusted CA certificates, added to the bundled Mozilla roots and the system store. Also `caCerts` in the `plugin.antigravity` block of `ovcli.conf`; falls back to `NODE_EXTRA_CA_CERTS`, which the Node-based OpenViking plugins read. Repository files cannot set it. |
+| `OPENVIKING_CA_CERTS` | *(empty)* | PEM bundle of extra trusted certificates, added to the bundled Mozilla roots and the system store: those of private CAs, or the self-signed one of the server itself. Also `caCerts` in the `plugin.antigravity` block of `ovcli.conf`; falls back to `NODE_EXTRA_CA_CERTS`, which the Node-based OpenViking plugins read. Repository files cannot set it. |
 | `OPENVIKING_PEER_ID` | Auto (Git remote / dir) | Sets the repository peer identifier (`X-OpenViking-Actor-Peer`) explicitly. |
 | `OPENVIKING_PEER_SOURCE` | `git` | How the peer is derived when none is set: `git` (the `origin` remote, else the repository root), `cwd`, `none`, or a template with `{git_remote}`, `{git_root}`, `{cwd}`, `{dir}` and `{harness}`. |
 | `OPENVIKING_HOME` | `~/.openviking` | Base directory for OpenViking configuration and logs. |

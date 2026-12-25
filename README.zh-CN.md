@@ -47,7 +47,7 @@
 1. macOS 或 Linux 上的 **Google Antigravity CLI（`agy`）**。Intel Mac 没有预编译的二进制文件，需要[从源码构建](#从源码构建本地开发)。Windows 未经测试：钩子和 MCP 服务都通过 `sh ./scripts/ov-agy` 启动，所以 Git for Windows 自带的 `sh` 必须在 `PATH` 中（安装时选择 “Use Git and optional Unix tools from the Command Prompt”）。
 2. **OpenViking 服务端**，在本机运行（`http://127.0.0.1:1933`），或能通过 HTTPS 访问。
    - **空闲提交**：agy 没有会话结束事件，闲置的对话要靠服务端来提交。这需要 OpenViking 0.4.14 或更高版本，并在它的 `ov.conf` 中设置 `"memory": {"session_auto_commit": {"enabled": true}}`。
-   - **TLS**：`ov-agy` 使用 rustls，信任内置的 Mozilla 根证书和操作系统的证书库（macOS 钥匙串、Linux CA 证书包、Windows 证书存储；设置 `SSL_CERT_FILE` / `SSL_CERT_DIR` 后，用它们代替系统证书库）。私有 CA 不在证书库里时，把 `OPENVIKING_CA_CERTS` 指向它的 PEM 文件。
+   - **TLS**：`ov-agy` 使用 rustls，信任内置的 Mozilla 根证书和操作系统的证书库（macOS 钥匙串、Linux CA 证书包、Windows 证书存储；设置 `SSL_CERT_FILE` / `SSL_CERT_DIR` 后，用它们代替系统证书库）。私有 CA 不在证书库里时，把 `OPENVIKING_CA_CERTS` 指向它的 PEM 文件。服务端用自签名证书时，指向这张证书，它的 `subjectAltName` 里要有服务端的主机名。
 
 ### 一行命令远程安装
 
@@ -299,7 +299,7 @@ OpenViking 0.6.0 起可以删除若干天没有使用的会话，但只在有人
 | `OPENVIKING_USER` | *(空)* | trusted 模式使用的用户，以 `X-OpenViking-User` 发送。 |
 | `OPENVIKING_AUTH_MODE` | `api_key`；设置了账号或用户时为 `trusted` | `trusted` 发送账号和用户请求头；`api_key` 模式下身份仅由密钥决定。 |
 | `OPENVIKING_EXTRA_HEADERS` | *(空)* | 额外请求头的 JSON 对象，供服务端前方的网关使用（例如 Cloudflare Access）。`Authorization`、`X-API-Key`、`Accept`、`Content-Type` 和 MCP 请求头不能被覆盖。 |
-| `OPENVIKING_CA_CERTS` | *(空)* | 额外信任的 CA 证书（PEM 证书包），叠加在内置 Mozilla 根证书和系统证书库之上。也可在 `ovcli.conf` 的 `plugin.antigravity` 块中设置 `caCerts`；未设置时回退到 Node 版 OpenViking 插件读取的 `NODE_EXTRA_CA_CERTS`。仓库内的配置文件不能设置它。 |
+| `OPENVIKING_CA_CERTS` | *(空)* | 额外信任的证书（PEM 证书包），叠加在内置 Mozilla 根证书和系统证书库之上：私有 CA 的证书，或服务端自己的自签名证书。也可在 `ovcli.conf` 的 `plugin.antigravity` 块中设置 `caCerts`；未设置时回退到 Node 版 OpenViking 插件读取的 `NODE_EXTRA_CA_CERTS`。仓库内的配置文件不能设置它。 |
 | `OPENVIKING_PEER_ID` | 自动（Git 远端或目录名） | 直接指定仓库的 peer 标识（`X-OpenViking-Actor-Peer`）。 |
 | `OPENVIKING_PEER_SOURCE` | `git` | 未设置 peer 标识时的推导方式：`git`（`origin` 远端，否则取仓库根目录）、`cwd`、`none`，或包含 `{git_remote}`、`{git_root}`、`{cwd}`、`{dir}` 和 `{harness}` 的模板。 |
 | `OPENVIKING_HOME` | `~/.openviking` | OpenViking 配置和日志的根目录。 |

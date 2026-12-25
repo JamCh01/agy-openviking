@@ -997,7 +997,7 @@ fn sweep_env(f: &mut Findings, cfg: &ResolvedConfig) {
 /// The roots TLS is checked against: bundled Mozilla roots, the system store (or what
 /// `SSL_CERT_FILE` / `SSL_CERT_DIR` name instead), and the extra CA bundle.
 fn check_tls(f: &mut Findings, cfg: &ResolvedConfig) {
-    let extra = crate::client::extra_root_certificates(cfg);
+    let extra = crate::tls::extra_certificates(cfg);
     if !cfg.uses_https() {
         if cfg.ca_certs.is_some() {
             f.info(
@@ -1215,6 +1215,12 @@ fn error_chain(err: &reqwest::Error) -> String {
     parts.join(": ")
 }
 
+/// What can be wrong with the server's certificate. Each has a fix of its own.
+const CERT_UNTRUSTED: &str = "TLS verification failed: the server's certificate does not chain to a trusted root (the bundled Mozilla roots, the system store, or OPENVIKING_CA_CERTS)";
+const CERT_OTHER_HOST: &str = "TLS verification failed: the server's certificate does not name this host in its subjectAltName (a common name alone does not count)";
+const CERT_OUT_OF_DATE: &str =
+    "TLS verification failed: the server's certificate is not valid at this time";
+
 fn classify_error(err: &reqwest::Error) -> (&'static str, &'static str) {
     let chain = error_chain(err).to_ascii_lowercase();
     let has = |needles: &[&str]| needles.iter().any(|needle| chain.contains(needle));
@@ -1237,11 +1243,13 @@ fn classify_error(err: &reqwest::Error) -> (&'static str, &'static str) {
             "dns",
             "the hostname does not resolve: a typo in the url, or DNS or the VPN is unavailable",
         )
+    } else if has(&["not valid for name", "unsupportedcertversion"]) {
+        // X.509 v1 certificates cannot have a subjectAltName.
+        ("tls", CERT_OTHER_HOST)
+    } else if has(&["certificate expired", "certificate not valid yet"]) {
+        ("tls", CERT_OUT_OF_DATE)
     } else if has(&["certificate", "unknownissuer", "invalid peer certificate"]) {
-        (
-            "tls",
-            "TLS verification failed: the server's certificate does not chain to a trusted root (the bundled Mozilla roots, the system store, or OPENVIKING_CA_CERTS)",
-        )
+        ("tls", CERT_UNTRUSTED)
     } else if has(&[
         "corrupt message",
         "wrong version number",
@@ -1636,10 +1644,11 @@ async fn assess_health(
 ) -> bool {
     if let Some(ref error) = health.error {
         facts.health_ok = Some(false);
-        let fix = if health.error_kind == "tls" && health.hint.starts_with("TLS verification") {
-            "add the server's CA to the system trust store, or set OPENVIKING_CA_CERTS=/path/to/ca.pem"
-        } else {
-            "check that the server runs and that the url and port are right; compare with `curl -sS <url>/health`"
+        let fix = match health.hint {
+            CERT_UNTRUSTED => "add the server's CA (for a self-signed certificate, the certificate itself) to the system trust store, or set OPENVIKING_CA_CERTS=/path/to/ca.pem",
+            CERT_OTHER_HOST => "use a host name from the certificate in the url, or give the server a certificate whose subjectAltName has this one",
+            CERT_OUT_OF_DATE => "renew the server's certificate, or correct this machine's clock",
+            _ => "check that the server runs and that the url and port are right; compare with `curl -sS <url>/health`",
         };
         f.fail(
             format!("server unreachable: {base}"),

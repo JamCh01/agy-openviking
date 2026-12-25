@@ -47,7 +47,7 @@
 1. macOS 或 Linux 上的 **Google Antigravity CLI（`agy`）**。Intel Mac 沒有預先編譯的執行檔，需要[從原始碼建置](#從原始碼建置本機開發)。Windows 尚未測試：掛鉤和 MCP 伺服器都以 `sh ./scripts/ov-agy` 啟動，因此 Git for Windows 內附的 `sh` 必須在 `PATH` 中（安裝時請選擇「Use Git and optional Unix tools from the Command Prompt」）。
 2. **OpenViking 伺服器**，在本機執行（`http://127.0.0.1:1933`），或可透過 HTTPS 連線。
    - **閒置提交**：agy 沒有工作階段結束事件，閒置的對話要靠伺服器提交。這需要 OpenViking 0.4.14 或更新版本，並在其 `ov.conf` 中設定 `"memory": {"session_auto_commit": {"enabled": true}}`。
-   - **TLS**：`ov-agy` 使用 rustls，信任內建的 Mozilla 根憑證和作業系統的憑證存放區（macOS 鑰匙圈、Linux CA 憑證包、Windows 憑證存放區；設定 `SSL_CERT_FILE` / `SSL_CERT_DIR` 後，會以其取代系統憑證存放區）。私有 CA 不在憑證存放區時，請將 `OPENVIKING_CA_CERTS` 指向其 PEM 檔案。
+   - **TLS**：`ov-agy` 使用 rustls，信任內建的 Mozilla 根憑證和作業系統的憑證存放區（macOS 鑰匙圈、Linux CA 憑證包、Windows 憑證存放區；設定 `SSL_CERT_FILE` / `SSL_CERT_DIR` 後，會以其取代系統憑證存放區）。私有 CA 不在憑證存放區時，請將 `OPENVIKING_CA_CERTS` 指向其 PEM 檔案。伺服器使用自簽憑證時，請指向該憑證，其 `subjectAltName` 必須包含伺服器的主機名稱。
 
 ### 一行指令遠端安裝
 
@@ -299,7 +299,7 @@ OpenViking 0.6.0 起可以刪除若干天沒有使用的工作階段，但只在
 | `OPENVIKING_USER` | *(空)* | trusted 模式使用的使用者，以 `X-OpenViking-User` 標頭送出。 |
 | `OPENVIKING_AUTH_MODE` | `api_key`；設定帳號或使用者時為 `trusted` | `trusted` 會送出帳號與使用者標頭；`api_key` 則僅由金鑰本身帶出身分。 |
 | `OPENVIKING_EXTRA_HEADERS` | *(空)* | 額外請求標頭的 JSON 物件，供置於伺服器前方的閘道使用（例如 Cloudflare Access）。`Authorization`、`X-API-Key`、`Accept`、`Content-Type` 與 MCP 標頭不可被覆寫。 |
-| `OPENVIKING_CA_CERTS` | *(空)* | 額外信任的 CA 憑證（PEM 憑證包），疊加在內建 Mozilla 根憑證與系統憑證存放區之上。也可在 `ovcli.conf` 的 `plugin.antigravity` 區塊設定 `caCerts`；未設定時回退到 Node 版 OpenViking 外掛讀取的 `NODE_EXTRA_CA_CERTS`。儲存庫內的設定檔不能設定它。 |
+| `OPENVIKING_CA_CERTS` | *(空)* | 額外信任的憑證（PEM 憑證包），疊加在內建 Mozilla 根憑證與系統憑證存放區之上：私有 CA 的憑證，或伺服器自己的自簽憑證。也可在 `ovcli.conf` 的 `plugin.antigravity` 區塊設定 `caCerts`；未設定時回退到 Node 版 OpenViking 外掛讀取的 `NODE_EXTRA_CA_CERTS`。儲存庫內的設定檔不能設定它。 |
 | `OPENVIKING_PEER_ID` | 自動（Git 遠端網址或目錄名） | 直接指定儲存庫的 peer 識別碼（`X-OpenViking-Actor-Peer`）。 |
 | `OPENVIKING_PEER_SOURCE` | `git` | 未設定 peer 時的推導方式：`git`（`origin` 遠端，否則為儲存庫根目錄）、`cwd`、`none`，或含有 `{git_remote}`、`{git_root}`、`{cwd}`、`{dir}` 與 `{harness}` 的範本。 |
 | `OPENVIKING_HOME` | `~/.openviking` | OpenViking 設定和日誌的根目錄。 |
