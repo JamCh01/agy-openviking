@@ -159,6 +159,21 @@ def test_hybrid_forwards_reads(hybrid_on: tuple[Running, Upstream]) -> None:
     assert [s["path"].split("?")[0] for s in up.seen] == ["/api/v1/content/read", "/health"]
 
 
+def test_each_client_connection_has_its_own_connection_upstream(hybrid_on: tuple[Running, Upstream]) -> None:
+    running, up = hybrid_on
+    for _ in range(2):
+        with httpx.Client(timeout=10) as hook:
+            hook.get(f"{running.url}/health")
+            hook.get(f"{running.url}/health")
+    first, second = up.seen[0]["port"], up.seen[2]["port"]
+    assert [s["port"] for s in up.seen] == [first, first, second, second]
+    assert first != second
+    deadline = time.monotonic() + 5
+    while len(up.closed) < 2 and time.monotonic() < deadline:
+        time.sleep(0.02)
+    assert sorted(up.closed) == sorted([first, second])
+
+
 def test_hybrid_never_forwards_writes(hybrid_on: tuple[Running, Upstream]) -> None:
     running, up = hybrid_on
     url = running.url
