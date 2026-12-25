@@ -1916,10 +1916,21 @@ async fn the_product_of_the_conversation_stays_the_active_one() {
         put_state(&t.product_data(product), &id, used);
         t.store.session(&format!("agy-{id}"), 1, Vec::new());
     }
-    for (id, name) in [("c1", "cli"), ("c0", "desktop"), ("c2", "ide")] {
+    for (at, id, name) in [(1, "c1", "cli"), (0, "c0", "desktop"), (2, "c2", "ide")] {
         let out = run_with(&["forget", id, "--yes"], &in_terminal);
         assert_eq!(out.exit_code, 0, "{}", out.stderr);
         assert_eq!(host(), name, "after {id}");
+
+        // Linux gives files that are written within 10 ms of each other the same time.
+        let written = products.map(|product| {
+            let mark = t.product_data(product).join(format!("state/{id}.json"));
+            fs::metadata(mark).unwrap().modified().unwrap()
+        });
+        for (other, time) in written.iter().enumerate().filter(|(other, _)| *other != at) {
+            let ahead = written[at].duration_since(*time).unwrap_or_default();
+            let least = Duration::from_millis(10);
+            assert!(ahead > least, "{id}: {ahead:?} after {}", products[other]);
+        }
     }
 }
 
