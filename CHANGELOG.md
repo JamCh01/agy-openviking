@@ -11,6 +11,27 @@ that section as the GitHub release notes.
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-25
+
+Version 0.4.1 and earlier cannot update themselves. To get this version, run the install
+command once more:
+
+```bash
+agy plugin install https://github.com/JamCh01/agy-openviking
+```
+
+After that, a line in agy says when there is a newer version, and `ov-agy update` installs
+it.
+
+There are more new commands: `ov-agy recall` shows what a recall finds, `learned` what a
+conversation left in memory, `retry` repeats failed extractions, `forget` deletes what
+OpenViking keeps of a conversation, and `import` sends it conversations from before the
+plugin was installed. `#nomem` in a message keeps that turn private. Intel Macs no longer get
+a prebuilt binary.
+
+Checked with agy CLI 1.6.4 and OpenViking 0.6.0. `forget --yes` and `import --yes` have only
+run against a stand-in server so far. Without `--yes`, both only show what they would do.
+
 ### Added
 
 - `ov-agy status` and `ov-agy doctor` take `--host cli|desktop|ide|all` to look at another
@@ -202,7 +223,7 @@ that section as the GitHub release notes.
   the first messages after a day, and with the first messages to another server.
 - A deleted session is no longer mistaken for a server without commit policies. After such a
   mistake the rest of the conversation went without the policy and the event tags.
-- The idle sweep no longer tries for good to commit what is left of a session that the server
+- The idle sweep no longer keeps trying to commit what is left of a session that the server
   has deleted. `ov-agy doctor` showed each try as a commit that the server refused.
 - `ov-agy doctor` no longer says that `openviking-server` rejects a top-level `antigravity`
   block and `server.url` in its `ov.conf`. The server ignores them since 0.4.22, so they are a
@@ -469,7 +490,8 @@ that section as the GitHub release notes.
   `scripts/ov-agy` downloads the matching one on first use and checks it against
   `checksums.txt`.
 
-[Unreleased]: https://github.com/JamCh01/agy-openviking/compare/v0.4.1...HEAD
+[Unreleased]: https://github.com/JamCh01/agy-openviking/compare/v0.5.0...HEAD
+[0.5.0]: https://github.com/JamCh01/agy-openviking/compare/v0.4.1...v0.5.0
 [0.4.1]: https://github.com/JamCh01/agy-openviking/compare/v0.4.0...v0.4.1
 [0.4.0]: https://github.com/JamCh01/agy-openviking/compare/v0.3.1...v0.4.0
 [0.3.1]: https://github.com/JamCh01/agy-openviking/compare/v0.3.0...v0.3.1
