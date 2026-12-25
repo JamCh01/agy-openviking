@@ -28,6 +28,10 @@ const REASON: &str = "forgotten";
 /// How long it waits for each lock, as long as one worker waits for another.
 const LOCK_WAIT: Duration = Duration::from_mins(1);
 
+/// Linux takes the time of a file from a clock that moves every 1 to 10 ms, so files that are
+/// written faster than this can have the same time.
+const FILE_TIME_STEP: Duration = Duration::from_millis(20);
+
 /// Previews what would be deleted, or with `--yes` deletes it. Returns 0 when every step worked,
 /// 1 when one failed or nothing was found, and 2 for a missing or wrong id.
 pub async fn run(args: ForgetArgs) -> i32 {
@@ -93,7 +97,11 @@ impl Local {
             let newest = data_dirs::conversations(&dir.path).1;
             (own.map(|found| found.active_ms), newest)
         });
-        for dir in dirs.iter().filter(|dir| dir.path.is_dir()) {
+        dirs.retain(|dir| dir.path.is_dir());
+        for (at, dir) in dirs.iter().enumerate() {
+            if at > 0 && at + 1 == dirs.len() {
+                std::thread::sleep(FILE_TIME_STEP);
+            }
             mark(&dir.path, &self.id)?;
         }
         // The worker of a subagent writes down which conversation it belongs to before it looks for
