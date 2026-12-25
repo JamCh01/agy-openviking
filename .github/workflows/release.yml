@@ -38,8 +38,8 @@ jobs:
             use_zigbuild: true
             bin_name: ov-agy
             archive_ext: tar.gz
-          # On an Intel machine: GitHub has too few arm64 ones and cancels a job that has waited
-          # 15 minutes for one. Apple's tools build for either.
+          # On an Intel machine, because GitHub runs out of the arm64 ones more often (see
+          # release-retry.yml). Apple's tools build for either.
           - target: aarch64-apple-darwin
             os: macos-15-intel
             use_zigbuild: false
