@@ -1625,14 +1625,24 @@ fn test_7_marketplace_layout_and_launcher_contract() {
             .mode();
         assert_ne!(mode & 0o111, 0, "scripts/ov-agy must be executable (0755)");
 
+        // The launcher starts a plugin folder's own build. This one is outside the checkout, whose
+        // `target` can be elsewhere: the launcher would then download the release of this
+        // version, which may not exist yet, into the data folder of whoever runs the tests.
+        let plugin = TempDir::new().unwrap();
+        let build = plugin.path().join("target/debug");
+        fs::create_dir_all(&build).unwrap();
+        std::os::unix::fs::symlink(ov_agy_bin(), build.join("ov-agy")).unwrap();
         let version_out = Command::new(&launcher_script)
             .arg("--version")
-            .current_dir(&manifest_dir)
+            .env("PLUGIN_ROOT", plugin.path())
+            .env("HOME", plugin.path())
             .output()
             .expect("scripts/ov-agy --version should execute");
-        assert!(
-            version_out.status.success(),
-            "scripts/ov-agy --version must exit 0"
+        assert_eq!(
+            String::from_utf8_lossy(&version_out.stdout),
+            concat!("ov-agy ", env!("CARGO_PKG_VERSION"), "\n"),
+            "{}",
+            String::from_utf8_lossy(&version_out.stderr)
         );
     }
 
