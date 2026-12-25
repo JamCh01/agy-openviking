@@ -866,6 +866,10 @@ pub struct LastRecallSnapshot {
     /// The deadline recall had for this query, after the hook budget capped it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub deadline_ms: Option<u64>,
+    /// When recall last ran out of the most time it can have for its query. Kept until the
+    /// server answers one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timed_out_at_ms: Option<u64>,
 }
 
 impl LastRecallSnapshot {
@@ -1035,6 +1039,7 @@ pub struct DoctorReport {
     pub pending_wal_entries: usize,
     pub pending_wal_bytes: u64,
     pub data_dirs: Vec<DataDirReport>,
+    /// The deadline that a short prompt has now.
     pub recall_timeout_ms: u64,
     /// The deadline a long prompt gets (`recallLongTimeoutMs`).
     #[serde(default)]
@@ -1042,7 +1047,7 @@ pub struct DoctorReport {
     /// `recallContextTimeoutMs`: one deadline for every prompt, when set.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recall_context_timeout_ms: Option<u64>,
-    /// The deadline rule in words, e.g. `3800–15000 ms by prompt length`.
+    /// The deadline that applies now, in words, e.g. `3800–15000 ms by prompt length`.
     #[serde(default)]
     pub recall_deadline: String,
     pub recall_query_expansion: Option<String>,

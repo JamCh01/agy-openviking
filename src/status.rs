@@ -57,8 +57,9 @@ struct StatusReport {
     peer_source: String,
     auto_recall: bool,
     recall_limit: usize,
+    /// The deadline that a short prompt has now.
     recall_timeout_ms: u64,
-    /// The deadline rule in words, e.g. `3800–15000 ms by prompt length`.
+    /// The deadline of every prompt in words, e.g. `3800–15000 ms by prompt length`.
     recall_deadline: String,
     recall_on_error: bool,
     resource_index: bool,
@@ -138,6 +139,7 @@ fn build_report(
     bypassed: bool,
     server: ServerStatus,
 ) -> StatusReport {
+    let timed_out = cfg.recent_recall_timeout().is_some();
     StatusReport {
         version: env!("CARGO_PKG_VERSION").to_string(),
         enabled: cfg.enabled,
@@ -148,8 +150,8 @@ fn build_report(
         peer_source: cfg.peer_origin.clone(),
         auto_recall: cfg.auto_recall,
         recall_limit: cfg.recall_limit,
-        recall_timeout_ms: cfg.recall_timeout_ms,
-        recall_deadline: cfg.recall_deadline_summary(),
+        recall_timeout_ms: cfg.short_recall_deadline_ms(timed_out),
+        recall_deadline: cfg.recall_deadline_summary(timed_out),
         recall_on_error: cfg.recall_on_error,
         resource_index: cfg.resource_index,
         skill_experience: cfg.skill_experience,
@@ -422,6 +424,7 @@ mod tests {
                 error: Some("timed out".into()),
                 via: None,
                 deadline_ms: Some(3800),
+                timed_out_at_ms: None,
             }),
             last_capture: Some(LastCaptureSnapshot {
                 timestamp_ms: config::now_epoch_ms(),
