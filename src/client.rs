@@ -8,13 +8,14 @@ use std::time::{Duration, Instant};
 use reqwest::header::{
     HeaderMap, HeaderName, HeaderValue, AUTHORIZATION, CONTENT_TYPE, USER_AGENT,
 };
-use reqwest::{Certificate, Client, ClientBuilder, RequestBuilder, Response};
+use reqwest::{Client, ClientBuilder, RequestBuilder, Response};
 use serde::{de::DeserializeOwned, Serialize};
 use serde_json::{json, Value};
 use thiserror::Error;
 use url::Url;
 
 use crate::config::ResolvedConfig;
+use crate::tls;
 use crate::wire::{
     OvAddMessageRequest, OvApiError, OvArchiveRetry, OvArchiveRetryRequest,
     OvBatchAddMessagesRequest, OvCommitRequest, OvContextEntry, OvContextSearchRequest,
@@ -871,36 +872,21 @@ pub fn http_client_builder(cfg: &ResolvedConfig) -> ClientBuilder {
 /// [`http_client_builder`] for a server other than the configured one (`setup` checks a new
 /// url before saving it).
 pub fn tls_client_builder(cfg: &ResolvedConfig, https: bool) -> ClientBuilder {
-    // `SSL_CERT_FILE` / `SSL_CERT_DIR` replace the system store when set (rustls-native-certs).
-    let mut builder = Client::builder().tls_built_in_native_certs(https);
-    match extra_root_certificates(cfg) {
-        Ok(certs) => {
-            for cert in certs {
-                builder = builder.add_root_certificate(cert);
-            }
+    let mut own = tls::extra_certificates(cfg).unwrap_or_else(|err| {
+        cfg.log_debug("client", "ca_certs_error", json!({ "error": err }));
+        Vec::new()
+    });
+    if https {
+        // `SSL_CERT_FILE` / `SSL_CERT_DIR` replace the system store when set.
+        own.extend(rustls_native_certs::load_native_certs().certs);
+    }
+    match tls::client_config(own) {
+        Ok(config) => Client::builder().use_preconfigured_tls(config),
+        Err(err) => {
+            cfg.log_debug("client", "tls_error", json!({ "error": err }));
+            Client::builder()
         }
-        Err(err) => cfg.log_debug("client", "ca_certs_error", json!({ "error": err })),
     }
-    builder
-}
-
-/// The certificates of the extra CA bundle; empty when none is configured.
-///
-/// # Errors
-///
-/// The configured file cannot be read or holds no PEM certificate.
-pub fn extra_root_certificates(cfg: &ResolvedConfig) -> Result<Vec<Certificate>, String> {
-    let Some(path) = cfg.ca_certs.as_ref() else {
-        return Ok(Vec::new());
-    };
-    let pem =
-        std::fs::read(path).map_err(|err| format!("cannot read {}: {err}", path.display()))?;
-    let certs = Certificate::from_pem_bundle(&pem)
-        .map_err(|err| format!("{} is not a PEM bundle: {err}", path.display()))?;
-    if certs.is_empty() {
-        return Err(format!("{} holds no PEM certificate", path.display()));
-    }
-    Ok(certs)
 }
 
 /// `RequestBuilder::send` routed through [`OvClient::execute`].

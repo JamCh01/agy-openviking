@@ -19,6 +19,13 @@ that section as the GitHub release notes.
 
 ### Fixed
 
+- A server with a self-signed certificate works once `OPENVIKING_CA_CERTS` or the system
+  store names that certificate. `openssl req -x509` marks its certificates as CAs, and those
+  were refused whatever was trusted. The certificate still has to name the server's host in
+  its `subjectAltName` and has to be within its dates.
+- `ov-agy doctor` tells a certificate for another host and one outside its dates from one
+  that nothing trusts, and says what to do about each. It used to advise adding a CA for all
+  three.
 - On Linux, `ov-agy status` and `ov-agy doctor` could show another agy product right after
   `ov-agy forget --yes`, because its marks in all products got the same file time.
 

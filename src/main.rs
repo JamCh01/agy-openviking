@@ -24,6 +24,7 @@ mod startup;
 mod status;
 mod statusline;
 mod sweep;
+mod tls;
 mod update;
 mod wal;
 mod wire;
