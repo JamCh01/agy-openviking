@@ -5,9 +5,10 @@ mode=hybrid  forward an allowlist of read-only endpoints to a real server with a
              answer every write locally, and record everything.
 
 The real key is read from a config file and never logged or echoed. Searches forwarded upstream
-lose `session_id`, so the real server never sees a test session. Session writes are checked
-against OpenViking v0.5.8's request models, so a field that server would reject shows up as a
-422 here.
+lose `session_id`, so the real server never sees a test session. Each connection from a client
+gets a connection upstream of its own, so a hook's times include connecting, as in normal use.
+Session writes are checked against OpenViking v0.5.8's request models, so a field that server
+would reject shows up as a 422 here.
 
 Run as `python -m ov_bench.mock.server --port 0 --log FILE`; the first line on stdout is
 `listening <port>`. Control endpoints live under `/__ctl/`.
@@ -18,6 +19,7 @@ from __future__ import annotations
 import argparse
 import contextlib
 import json
+import ssl
 import threading
 import time
 import uuid
@@ -241,7 +243,7 @@ class State:
     active: int = 0  # requests being answered, also those whose client gave up
     sessions: dict[str, dict[str, Any]] = field(default_factory=dict)
     lock: threading.Lock = field(default_factory=threading.Lock)
-    http: httpx.Client = field(default_factory=lambda: httpx.Client(timeout=60.0))
+    tls: ssl.SSLContext = field(default_factory=httpx.create_ssl_context)  # reading the CA bundle takes a while
 
     def record(self, entry: dict[str, Any]) -> None:
         entry.setdefault("label", self.label)
@@ -271,6 +273,9 @@ class Handler(BaseHTTPRequestHandler):
     # A logged request's reply is held here until its log line is written (see `_handle`).
     _holding = False
     _held: tuple[int, bytes, str, dict[str, str]] | None = None
+    # The connection upstream that belongs to this client's connection. Round trips differ from one
+    # connection to the next: one that a server kept for a whole run would favour a plugin.
+    _upstream: httpx.Client | None = None
 
     @property
     def state(self) -> State:
@@ -280,6 +285,11 @@ class Handler(BaseHTTPRequestHandler):
         """Quiet: every request is recorded in the JSON log instead."""
 
     # ---- plumbing -------------------------------------------------------------------
+    def finish(self) -> None:
+        if self._upstream is not None:
+            self._upstream.close()
+        super().finish()
+
     def _body(self) -> bytes:
         length = int(self.headers.get("Content-Length") or 0)
         return self.rfile.read(length) if length else b""
@@ -479,9 +489,11 @@ class Handler(BaseHTTPRequestHandler):
             info["stripped_session_id"] = True
         headers = {"Authorization": f"Bearer {st.key}"}
         headers.update({k: self.headers[k] for k in FORWARDED_HEADERS if self.headers.get(k)})
+        if self._upstream is None:
+            self._upstream = httpx.Client(timeout=60.0, verify=st.tls)
         t0 = time.time()
         try:
-            resp = st.http.request(
+            resp = self._upstream.request(
                 method, st.upstream.rstrip("/") + self.path, content=data if method != "GET" else None, headers=headers
             )
         except httpx.HTTPError as exc:

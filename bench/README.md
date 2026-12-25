@@ -94,6 +94,11 @@ The proxy forwards read-only calls only:
 Everything else is answered locally, so no session, message, commit or tool call reaches the
 server. The redaction suite always runs against the mock.
 
+Each connection a plugin opens to the proxy gets a connection of its own to the real server. The
+times of a hook therefore include connecting, as in normal use. Round trips differ from one
+connection to the next, by tens of milliseconds on a distant server, and this way the difference
+falls on all plugins alike.
+
 ## Recall quality (`ov-bench quality`)
 
 `ov-bench quality` asks every plugin the same questions and compares which of the expected memories

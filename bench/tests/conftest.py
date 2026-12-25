@@ -43,11 +43,13 @@ class Running:
 class Upstream:
     url: str
     seen: list[dict[str, Any]] = field(default_factory=list)
+    closed: list[int] = field(default_factory=list)  # the client ports of the connections that ended
 
 
 class _UpstreamServer(ThreadingHTTPServer):
     daemon_threads = True
     seen: list[dict[str, Any]]
+    closed: list[int]
 
 
 class _UpstreamHandler(BaseHTTPRequestHandler):
@@ -55,6 +57,10 @@ class _UpstreamHandler(BaseHTTPRequestHandler):
 
     def log_message(self, format: str, *args: Any) -> None:
         """Quiet."""
+
+    def finish(self) -> None:
+        super().finish()
+        cast(_UpstreamServer, self.server).closed.append(self.client_address[1])
 
     def _any(self) -> None:
         length = int(self.headers.get("Content-Length") or 0)
@@ -65,6 +71,7 @@ class _UpstreamHandler(BaseHTTPRequestHandler):
                 "path": self.path,
                 "headers": {k.lower(): v for k, v in self.headers.items()},
                 "body": json.loads(raw) if raw else None,
+                "port": self.client_address[1],
             }
         )
         data = json.dumps({"status": "ok", "result": {"from": "upstream"}}).encode()
@@ -93,9 +100,9 @@ def serving(server: ThreadingHTTPServer) -> Iterator[None]:
 def upstream() -> Iterator[Upstream]:
     """A stand-in for the real server that records every request reaching it."""
     server = _UpstreamServer(("127.0.0.1", 0), _UpstreamHandler)
-    server.seen = []
+    server.seen, server.closed = [], []
     with serving(server):
-        yield Upstream(f"http://127.0.0.1:{server.server_address[1]}", server.seen)
+        yield Upstream(f"http://127.0.0.1:{server.server_address[1]}", server.seen, server.closed)
 
 
 @contextlib.contextmanager
@@ -106,7 +113,6 @@ def running(log: Path, upstream: str = "", key_file: str = "") -> Iterator[Runni
             yield Running(f"http://127.0.0.1:{server.server_address[1]}", server, log, http)
     finally:
         server.state.log.close()
-        server.state.http.close()
 
 
 @pytest.fixture

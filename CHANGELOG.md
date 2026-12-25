@@ -11,6 +11,12 @@ that section as the GitHub release notes.
 
 ## [Unreleased]
 
+### Changed
+
+- `ov-bench` compares with agent-hook-plugin 1.0.10, which came with OpenViking 0.6.0. With
+  `--upstream`, every connection a plugin opens gets a connection of its own to the real
+  server, so the times of a hook include connecting.
+
 ## [0.5.0] - 2026-12-25
 
 Version 0.4.1 and earlier cannot update themselves. To get this version, run the install

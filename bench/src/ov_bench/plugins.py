@@ -35,8 +35,8 @@ from ov_bench.paths import Paths
 # What agy installs from this repository, besides the binary.
 PLUGIN_FILES = (".antigravity-plugin", "hooks.json", "mcp_config.json", "scripts", "rules", "skills", "agents")
 OFFICIAL_REPO = "https://github.com/volcengine/OpenViking.git"
-# The upstream commit the first comparison ran against (agent-hook-plugin 1.0.4).
-OFFICIAL_REF = "f83afcacdbd3dbc957bc88087931eec30e7e9860"
+# The upstream commit to compare with: OpenViking v0.6.0, with agent-hook-plugin 1.0.10.
+OFFICIAL_REF = "b8340cc3dbd13414f71f79cd7104233f03887222"
 OFFICIAL_SUBDIR = "examples/agent-hook-plugin"
 OFFICIAL_CLIENT = "antigravity"
 EVENTS = ("SessionStart", "PreInvocation", "PostInvocation", "PreToolUse", "Stop")
